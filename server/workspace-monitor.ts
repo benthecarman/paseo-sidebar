@@ -1,4 +1,7 @@
-import type { PaseoApi, PaseoWorkspace } from "@getpaseo/client";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+type PaseoWorkspace = Awaited<ReturnType<PaseoApi["workspaces"]["list"]>>["entries"][number];
 import { parseGitHubUrl } from "../shared/github-url";
 import {
   PR_META_KEY,
