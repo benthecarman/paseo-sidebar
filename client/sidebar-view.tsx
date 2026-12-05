@@ -10,6 +10,7 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
@@ -18,7 +19,7 @@ import {
   readWorkspaceSnooze,
   resolveEffectiveGitHubTarget,
 } from "../shared/metadata";
-import { ensureMonitorRpc } from "../shared/rpc";
+import { ensureMonitorRpc, projectIconsRpc, type ProjectIconPayload } from "../shared/rpc";
 import { classifyWorkspaces, type ClassifiedWorkspace, type SidebarSection } from "../shared/sections";
 import {
   DEFAULT_HOST_SETTINGS,
@@ -56,6 +57,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const paseo = usePaseo();
   const toast = useToast();
   const ensureMonitor = useRpc(ensureMonitorRpc);
+  const fetchProjectIcons = useRpc(projectIconsRpc);
   const hosts = useHosts();
   const layoutSettings = useSettings(sidebarLayoutSettings);
   const hostSettings = useSettings(sidebarHostSettings);
@@ -140,7 +142,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const toggleShowProjectName = useCallback(() => {
     updateLayout((current) => ({
       ...current,
-      showProjectName: !current.showProjectName,
+      hideProjectName: !current.hideProjectName,
     }));
   }, [updateLayout]);
 
@@ -152,6 +154,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           view={view}
           paseo={paseo}
           toast={toast}
+          fetchProjectIcons={fetchProjectIcons}
           snapshots={snapshots}
           nowMs={nowMs}
           setNowMs={setNowMs}
@@ -244,6 +247,7 @@ function InboxSidebarBody({
   view,
   paseo,
   toast,
+  fetchProjectIcons,
   snapshots,
   nowMs,
   setNowMs,
@@ -268,6 +272,7 @@ function InboxSidebarBody({
   readonly view: PluginSidebarViewProps;
   readonly paseo: ReturnType<typeof usePaseo>;
   readonly toast: ReturnType<typeof useToast>;
+  readonly fetchProjectIcons: (input: Record<string, never>) => Promise<{ icons: Record<string, ProjectIconPayload> }>;
   readonly snapshots: ReadonlyArray<PluginWorkspaceSnapshot>;
   readonly nowMs: number;
   readonly setNowMs: (ms: number) => void;
@@ -289,6 +294,19 @@ function InboxSidebarBody({
   readonly toggleWorkingShelfEnabled: () => void;
   readonly toggleShowProjectName: () => void;
 }) {
+  const projectIdsKey = useMemo(() => {
+    const ids = Array.from(new Set(snapshots.map((s) => s.projectId))).sort();
+    return ids.join(",");
+  }, [snapshots]);
+
+  const projectIconsQuery = useQuery({
+    queryKey: ["paseo-sidebar.project-icons", projectIdsKey],
+    queryFn: () => fetchProjectIcons({}),
+    enabled: projectIdsKey.length > 0,
+    staleTime: 5 * 60_000,
+  });
+  const projectIcons = projectIconsQuery.data?.icons ?? null;
+
   const buckets = useMemo(
     () =>
       classifyWorkspaces(snapshots, {
@@ -423,13 +441,16 @@ function InboxSidebarBody({
   const visibleSettled = buckets.settled.slice(0, settledLimit);
   const remainingSettled = buckets.settled.length - visibleSettled.length;
 
+  const showProjectName = !layoutValues.hideProjectName;
+
   const renderRow = (item: ClassifiedWorkspace, section: SidebarSection) => (
     <WorkspaceRow
       key={item.snapshot.ref.key}
       reference={item.snapshot.ref}
       section={section}
       hostLabel={hostLabelsById.get(item.snapshot.hostId) ?? null}
-      showProjectName={layoutValues.showProjectName}
+      projectIcon={projectIcons?.[item.snapshot.projectId] ?? null}
+      showProjectName={showProjectName}
       view={view}
       callbacks={callbacks}
     />
@@ -491,21 +512,19 @@ function InboxSidebarBody({
 
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={
-              layoutValues.showProjectName ? "Hide project names" : "Show project names"
-            }
+            accessibilityLabel={showProjectName ? "Hide project names" : "Show project names"}
             onPress={toggleShowProjectName}
             style={{
               paddingHorizontal: 6,
               paddingVertical: 3,
               borderRadius: 4,
-              backgroundColor: layoutValues.showProjectName ? colors.surface2 : "transparent",
+              backgroundColor: showProjectName ? colors.surface2 : "transparent",
             }}
           >
             <Icon
               name="Folder"
               size={12}
-              color={layoutValues.showProjectName ? colors.accent : colors.foregroundMuted}
+              color={showProjectName ? colors.accent : colors.foregroundMuted}
             />
           </Pressable>
         </View>

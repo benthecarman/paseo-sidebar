@@ -36,7 +36,9 @@ import {
   toProbeMemoryState,
   type ProbeMemoryState,
 } from "./github-watcher";
+import type { ProjectIconPayload } from "../shared/rpc";
 import { normalizeRuntimePrSummary } from "./pr-sync";
+import { ProjectIconStore, type ProjectIconTarget } from "./project-icons";
 import { cancelTimer, logError, scheduleTimer, type TimerHandle } from "./runtime-globals";
 
 const MAX_TIMER_SLEEP_MS = 60 * 60_000;
@@ -48,6 +50,7 @@ export class WorkspaceMonitor {
   private readonly probeMemory = new Map<string, ProbeMemoryState>();
   private readonly lastCheckRequestHandled = new Map<string, string>();
   private readonly branchResolver = new BranchPrResolver();
+  private readonly projectIconStore = new ProjectIconStore();
 
   private settings: SidebarHostValues = DEFAULT_HOST_SETTINGS;
   private disposed = false;
@@ -73,6 +76,39 @@ export class WorkspaceMonitor {
 
   getSettings(): SidebarHostValues {
     return this.settings;
+  }
+
+  async resolveProjectIcons(): Promise<Record<string, ProjectIconPayload>> {
+    const targets: ProjectIconTarget[] = [];
+    const seen = new Set<string>();
+    for (const ws of this.workspaces.values()) {
+      if (ws.background || ws.archivingAt != null) continue;
+      if (seen.has(ws.projectId)) continue;
+      seen.add(ws.projectId);
+      targets.push({
+        projectId: ws.projectId,
+        rootPath: ws.projectRootPath,
+        customIconRevision: ws.projectCustomIconRevision ?? null,
+      });
+    }
+    if (targets.length === 0) {
+      try {
+        const listed = await this.paseo.workspaces.list();
+        for (const ws of listed.entries) {
+          if (ws.background || ws.archivingAt != null) continue;
+          if (seen.has(ws.projectId)) continue;
+          seen.add(ws.projectId);
+          targets.push({
+            projectId: ws.projectId,
+            rootPath: ws.projectRootPath,
+            customIconRevision: ws.projectCustomIconRevision ?? null,
+          });
+        }
+      } catch {
+        // Ignore; return empty icons if directory isn't ready yet.
+      }
+    }
+    return this.projectIconStore.resolveMany(targets);
   }
 
   async start(): Promise<void> {

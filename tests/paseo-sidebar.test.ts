@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import { parseGitHubRemoteUrl, parseGitHubUrl } from "../shared/github-url";
@@ -41,6 +45,7 @@ import {
   isActorIgnored,
 } from "../server/github-watcher";
 import { deriveChecksState, normalizeRuntimePrSummary } from "../server/pr-sync";
+import { ProjectIconStore } from "../server/project-icons";
 
 function makeWorkspace(
   id: string,
@@ -652,5 +657,42 @@ describe("Auto-settle guards & PR summary normalization", () => {
     expect(prSummariesEqual(pr1, pr2)).toBe(true);
     expect(PR_META_KEY).toBe("paseo-sidebar.pr");
     expect(SNOOZE_META_KEY).toBe("paseo-sidebar.snooze");
+  });
+});
+
+describe("ProjectIconStore", () => {
+  it("resolves automatic repo SVG icons and custom cached Paseo icons", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sidebar-icons-"));
+    try {
+      const repoDir = join(tempRoot, "repo");
+      await mkdir(join(repoDir, "public"), { recursive: true });
+      const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"></svg>';
+      await writeFile(join(repoDir, "public", "favicon.svg"), svgMarkup, "utf8");
+
+      const paseoHome = join(tempRoot, "paseo-home");
+      await mkdir(join(paseoHome, "projects", "icons"), { recursive: true });
+      const customProjectId = "proj-custom";
+      const hash = createHash("sha256").update(customProjectId).digest("hex");
+      // Minimal valid 1x1 PNG bytes
+      const pngBytes = Buffer.from(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489",
+        "hex",
+      );
+      await writeFile(join(paseoHome, "projects", "icons", `${hash}.bin`), pngBytes);
+
+      const store = new ProjectIconStore(paseoHome);
+      const icons = await store.resolveMany([
+        { projectId: "proj-auto", rootPath: repoDir, customIconRevision: null },
+        { projectId: customProjectId, rootPath: "/nonexistent", customIconRevision: "rev-1" },
+      ]);
+
+      expect(icons["proj-auto"]).toEqual({ kind: "svg", svg: svgMarkup });
+      expect(icons[customProjectId]?.kind).toBe("image");
+      if (icons[customProjectId]?.kind === "image") {
+        expect(icons[customProjectId].dataUri.startsWith("data:image/png;base64,")).toBe(true);
+      }
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
   });
 });

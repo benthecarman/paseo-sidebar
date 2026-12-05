@@ -6,16 +6,27 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { Fragment, useCallback, useMemo, useState, type ReactNode } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Image, Pressable, Text, View } from "react-native";
 import {
   readSidebarState,
   readWorkspacePr,
   readWorkspaceSnooze,
   type WorkspacePrSummary,
 } from "../shared/metadata";
+import type { ProjectIconPayload } from "../shared/rpc";
 import type { SidebarSection } from "../shared/sections";
 import { RelativeAgeText, SnoozeBadgeText } from "./time-labels";
 import { openExternal } from "./web";
+
+function projectInitials(displayName: string): string {
+  const words = displayName
+    .trim()
+    .split(/[\s._/-]+/)
+    .filter((w) => w.length > 0);
+  if (words.length === 0) return "?";
+  if (words.length === 1) return words[0]!.slice(0, 2).toUpperCase();
+  return `${words[0]![0] ?? ""}${words[1]![0] ?? ""}`.toUpperCase();
+}
 
 function indicatorColor(
   indicator: WorkspaceIndicator,
@@ -91,6 +102,7 @@ export function WorkspaceRow({
   reference,
   section,
   hostLabel,
+  projectIcon,
   showProjectName,
   view,
   callbacks,
@@ -98,6 +110,7 @@ export function WorkspaceRow({
   readonly reference: WorkspaceRef;
   readonly section: SidebarSection;
   readonly hostLabel: string | null;
+  readonly projectIcon: ProjectIconPayload | null;
   readonly showProjectName: boolean;
   readonly view: PluginSidebarViewProps;
   readonly callbacks: WorkspaceRowCallbacks;
@@ -140,6 +153,8 @@ export function WorkspaceRow({
   if (!row || !state) return null;
 
   const dotColor = indicatorColor(row.indicator, colors);
+  const showStatusCornerDot = row.indicator !== "done";
+  const rowBgColor = isSelected ? colors.surface2 : hovered ? colors.surface1 : colors.surface0;
   const showQuickActions = !compact && hovered;
   const hasDiffStat =
     row.diffStat !== null && (row.diffStat.additions > 0 || row.diffStat.deletions > 0);
@@ -147,7 +162,22 @@ export function WorkspaceRow({
   const snoozeHasError = snooze?.github?.status === "error";
 
   // Build flat Paseo-native meta row items separated by "·"
+  // Project name sits first (matching Paseo's status view), followed by PR, CI, review, and snooze.
   const metaNodes: Array<{ readonly key: string; readonly node: ReactNode }> = [];
+
+  if (showProjectName && row.projectDisplayName) {
+    metaNodes.push({
+      key: "project",
+      node: (
+        <Text
+          numberOfLines={1}
+          style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
+        >
+          {row.projectDisplayName}
+        </Text>
+      ),
+    });
+  }
 
   if (pr) {
     const prVisual = prIconAndColor(pr, colors);
@@ -245,20 +275,6 @@ export function WorkspaceRow({
     });
   }
 
-  if (showProjectName && row.projectDisplayName) {
-    metaNodes.push({
-      key: "project",
-      node: (
-        <Text
-          numberOfLines={1}
-          style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
-        >
-          {row.projectDisplayName}
-        </Text>
-      ),
-    });
-  }
-
   if (hostLabel) {
     metaNodes.push({
       key: "host",
@@ -280,18 +296,60 @@ export function WorkspaceRow({
       onHoverOut={handleHoverOut}
       style={rowContainerStyle}
     >
-      {/* Line 1: status dot + title + right-aligned diffstat / hover actions */}
+      {/* Line 1: project logo + corner status badge + title + right-aligned diffstat / hover actions */}
       <View style={titleLineStyle}>
-        <View
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: 4,
-            backgroundColor: dotColor,
-            marginRight: 8,
-            flexShrink: 0,
-          }}
-        />
+        <View style={projectIconSlotStyle}>
+          <View
+            style={{
+              width: 18,
+              height: 18,
+              borderRadius: 4,
+              alignItems: "center",
+              justifyContent: "center",
+              overflow: "hidden",
+              backgroundColor: projectIcon ? "transparent" : colors.surface2,
+              borderWidth: projectIcon ? 0 : 1,
+              borderColor: colors.border,
+            }}
+          >
+            {projectIcon?.kind === "svg" ? (
+              <Icon icon={{ svg: projectIcon.svg }} size={16} color={colors.foreground} />
+            ) : projectIcon?.kind === "image" ? (
+              <Image
+                source={{ uri: projectIcon.dataUri }}
+                style={{ width: 16, height: 16, borderRadius: 3 }}
+                resizeMode="contain"
+              />
+            ) : (
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: 9,
+                  fontWeight: "700",
+                  lineHeight: 11,
+                }}
+              >
+                {projectInitials(row.projectDisplayName || row.title)}
+              </Text>
+            )}
+          </View>
+          {showStatusCornerDot ? (
+            <View
+              style={{
+                position: "absolute",
+                right: -3,
+                bottom: -3,
+                width: 9,
+                height: 9,
+                borderRadius: 5,
+                backgroundColor: dotColor,
+                borderWidth: 1.5,
+                borderColor: rowBgColor,
+              }}
+            />
+          ) : null}
+        </View>
         <Text
           numberOfLines={1}
           style={{
@@ -477,12 +535,20 @@ const iconButtonStyle = {
   borderRadius: 4,
 } as const;
 
+const projectIconSlotStyle = {
+  width: 18,
+  height: 18,
+  marginRight: 8,
+  flexShrink: 0,
+  position: "relative",
+} as const;
+
 const metaLineStyle = {
   flexDirection: "row",
   alignItems: "center",
   flexWrap: "nowrap",
   gap: 5,
-  paddingLeft: 15,
+  paddingLeft: 26,
   marginTop: 2,
   minWidth: 0,
 } as const;
@@ -498,7 +564,7 @@ const wokeLineStyle = {
   flexDirection: "row",
   alignItems: "center",
   gap: 4,
-  paddingLeft: 15,
+  paddingLeft: 26,
   marginTop: 2,
   minWidth: 0,
 } as const;
