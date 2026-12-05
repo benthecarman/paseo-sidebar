@@ -1,0 +1,8 @@
+{
+  "id": "paseo-sidebar",
+  "name": "Better Sidebar",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.19.2"
+  }
+}

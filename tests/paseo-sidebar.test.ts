@@ -1,0 +1,656 @@
+import { describe, expect, it } from "vitest";
+import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import { parseGitHubRemoteUrl, parseGitHubUrl } from "../shared/github-url";
+import {
+  DEFAULT_GITHUB_TRIGGERS,
+  DEFAULT_SIDEBAR_STATE,
+  PR_META_KEY,
+  prSummariesEqual,
+  SNOOZE_META_KEY,
+  STATE_META_KEY,
+  type GitHubSnooze,
+  type WorkspacePrSummary,
+  type WorkspaceSidebarState,
+  type WorkspaceSnooze,
+} from "../shared/metadata";
+import {
+  classifyWorkspaces,
+  computeReorderAssignments,
+  resolveWorkspaceSection,
+} from "../shared/sections";
+import { DEFAULT_HOST_SETTINGS } from "../shared/settings";
+import {
+  formatSnoozeBadge,
+  formatSnoozeCountdown,
+  formatTimeAmPm,
+  nextSnoozeWakeMs,
+  resolveCustomSnooze,
+  resolveSnoozePresets,
+} from "../shared/snooze";
+import { evaluateAutoSettleCandidate } from "../server/auto-settle";
+import {
+  extractCheckoutGitHubRemotes,
+  selectPreferredBranchPr,
+  type BranchPrCandidate,
+  type TargetDetailSnapshot,
+} from "../server/github-client";
+import {
+  buildBaselineFromDetail,
+  evaluateGitHubActivity,
+  hasProbeChanged,
+  isActorIgnored,
+} from "../server/github-watcher";
+import { deriveChecksState, normalizeRuntimePrSummary } from "../server/pr-sync";
+
+function makeWorkspace(
+  id: string,
+  overrides: Partial<PluginWorkspaceSnapshot> = {},
+): PluginWorkspaceSnapshot {
+  return {
+    ref: { kind: "workspace", hostId: "host-1", id, key: `host-1:${id}` },
+    hostId: "host-1",
+    project: { kind: "project", hostId: "host-1", id: "proj-1", key: "host-1:proj-1" },
+    pinnedAt: null,
+    labels: [],
+    background: false,
+    branch: "feat/test",
+    createdAt: "2026-12-01T10:00:00.000Z",
+    lastPromptAt: "2026-12-01T10:05:00.000Z",
+    parentAgent: null,
+    parentWorkspace: null,
+    indicator: "done",
+    indicatorLabel: "Done",
+    id,
+    projectId: "proj-1",
+    projectDisplayName: "paseo",
+    projectRootPath: "/repo",
+    directory: "/repo",
+    projectKind: "git",
+    kind: "worktree",
+    name: id,
+    title: id,
+    status: "done",
+    statusEnteredAt: "2026-12-01T10:10:00.000Z",
+    archivingAt: null,
+    diffStat: null,
+    metadata: {},
+    ...overrides,
+  };
+}
+
+describe("GitHub URL & remote parsing", () => {
+  it("parses PR and issue URLs including enterprise hosts and strips query/hash", () => {
+    expect(parseGitHubUrl("https://github.com/GetPaseo/Paseo/pull/11644?w=1#discussion")).toEqual({
+      kind: "pr",
+      host: "github.com",
+      owner: "getpaseo",
+      repo: "paseo",
+      number: 11644,
+      url: "https://github.com/getpaseo/paseo/pull/11644",
+    });
+
+    expect(parseGitHubUrl("https://git.corp.example/Org/Repo/issues/42")).toEqual({
+      kind: "issue",
+      host: "git.corp.example",
+      owner: "org",
+      repo: "repo",
+      number: 42,
+      url: "https://git.corp.example/org/repo/issues/42",
+    });
+
+    expect(parseGitHubUrl("https://github.com/owner/repo/commits/main")).toBeNull();
+    expect(parseGitHubUrl("not a url")).toBeNull();
+  });
+
+  it("parses SSH, SCP, and HTTPS git remotes", () => {
+    expect(parseGitHubRemoteUrl("git@github.com:benthecarman/paseo.git")).toEqual({
+      host: "github.com",
+      owner: "benthecarman",
+      repo: "paseo",
+    });
+    expect(parseGitHubRemoteUrl("https://github.com/getpaseo/paseo.git")).toEqual({
+      host: "github.com",
+      owner: "getpaseo",
+      repo: "paseo",
+    });
+    expect(parseGitHubRemoteUrl("ssh://git@git.corp.example:22/team/app.git")).toEqual({
+      host: "git.corp.example",
+      owner: "team",
+      repo: "app",
+    });
+  });
+});
+
+describe("Snooze presets, AM/PM formatting, and countdowns", () => {
+  it("formats AM/PM times and collapses Next week on Sunday when identical to Tomorrow", () => {
+    // 2026-12-06 is a Sunday at 10:00 AM local time
+    const sunday = new Date(2026, 11, 6, 10, 0, 0);
+    const presets = resolveSnoozePresets(sunday);
+    expect(presets.map((p) => p.id)).toEqual(["hour", "three-hours", "evening", "tomorrow"]);
+    expect(formatTimeAmPm(new Date(2026, 11, 6, 0, 5))).toBe("12:05 AM");
+    expect(formatTimeAmPm(new Date(2026, 11, 6, 18, 0))).toBe("6:00 PM");
+  });
+
+  it("hides This evening when less than 1 hour before 6:00 PM", () => {
+    const wednesday530 = new Date(2026, 11, 2, 17, 30, 0);
+    const presets = resolveSnoozePresets(wednesday530);
+    expect(presets.map((p) => p.id)).toEqual(["hour", "three-hours", "tomorrow", "next-week"]);
+  });
+
+  it("validates custom snooze durations and rejects past dates", () => {
+    const now = new Date(2026, 11, 5, 16, 0, 0);
+    const plus2h = resolveCustomSnooze({ mode: "duration", amount: "2", unit: "hours" }, now);
+    expect(plus2h).toBe(new Date(now.getTime() + 2 * 3_600_000).toISOString());
+    expect(resolveCustomSnooze({ mode: "duration", amount: "0", unit: "hours" }, now)).toBeNull();
+    expect(resolveCustomSnooze({ mode: "date", date: "2020-01-01", time: "09:00" }, now)).toBeNull();
+  });
+
+  it("computes countdowns, badges, and soonest wake time cleanly", () => {
+    const nowMs = Date.parse("2026-12-05T16:00:00.000Z");
+    expect(formatSnoozeCountdown("2026-12-05T16:00:10.000Z", nowMs)).toBe("1m");
+    expect(formatSnoozeCountdown("2026-12-05T18:00:00.000Z", nowMs)).toBe("2h");
+
+    const ghSnooze: WorkspaceSnooze = {
+      mode: "github+time",
+      snoozedAt: "2026-12-05T15:00:00.000Z",
+      snoozedUntil: "2026-12-07T16:00:00.000Z",
+      github: {
+        target: {
+          kind: "pr",
+          host: "github.com",
+          owner: "o",
+          repo: "r",
+          number: 266,
+          url: "https://github.com/o/r/pull/266",
+        },
+        triggers: DEFAULT_GITHUB_TRIGGERS,
+        baseline: null,
+        status: "watching",
+        checkRequestedAt: null,
+        lastError: null,
+      },
+    };
+    expect(formatSnoozeBadge(ghSnooze, nowMs)).toBe("#266 · 2d");
+    expect(
+      nextSnoozeWakeMs(
+        [
+          ghSnooze,
+          { mode: "time", snoozedAt: "2026-12-05T15:00:00.000Z", snoozedUntil: "2026-12-05T17:00:00.000Z", github: null },
+        ],
+        nowMs,
+      ),
+    ).toBe(Date.parse("2026-12-05T17:00:00.000Z"));
+  });
+});
+
+describe("Section classification & ordering", () => {
+  it("enforces snoozed > settled > pinned > working > active precedence", () => {
+    const nowMs = Date.parse("2026-12-05T16:00:00.000Z");
+    const futureSnooze: WorkspaceSnooze = {
+      mode: "time",
+      snoozedAt: "2026-12-05T15:00:00.000Z",
+      snoozedUntil: "2026-12-05T18:00:00.000Z",
+      github: null,
+    };
+
+    // Snoozed wins over pinned & running
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: "2026-12-01T00:00:00.000Z", indicator: "running" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: futureSnooze,
+        nowMs,
+        showWorkingShelf: true,
+      }),
+    ).toBe("snoozed");
+
+    // Pinned stays in Pinned even when Working shelf is enabled and indicator is running
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: "2026-12-01T00:00:00.000Z", indicator: "running" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: null,
+        nowMs,
+        showWorkingShelf: true,
+      }),
+    ).toBe("pinned");
+
+    // Unpinned running folds into Working when enabled
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "running" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: null,
+        nowMs,
+        showWorkingShelf: true,
+      }),
+    ).toBe("working");
+  });
+
+  it("filters background/archiving workspaces and computes minimal reorder assignments", () => {
+    const nowMs = Date.parse("2026-12-05T16:00:00.000Z");
+    const buckets = classifyWorkspaces(
+      [
+        makeWorkspace("bg", { background: true }),
+        makeWorkspace("arch", { archivingAt: "2026-12-05T15:00:00.000Z" }),
+        makeWorkspace("a", {
+          metadata: { [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, activeOrderKey: "00001000" } },
+        }),
+        makeWorkspace("b", {
+          metadata: { [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, activeOrderKey: "00002000" } },
+        }),
+        makeWorkspace("settled", {
+          metadata: {
+            [STATE_META_KEY]: {
+              ...DEFAULT_SIDEBAR_STATE,
+              settled: true,
+              settledAt: "2026-12-05T12:00:00.000Z",
+            },
+          },
+        }),
+      ],
+      { nowMs, showWorkingShelf: false },
+    );
+
+    expect(buckets.active.map((x) => x.snapshot.id)).toEqual(["a", "b"]);
+    expect(buckets.settled.map((x) => x.snapshot.id)).toEqual(["settled"]);
+
+    const assignments = computeReorderAssignments(
+      [
+        { key: "host-1:a", currentOrderKey: "00001000" },
+        { key: "host-1:b", currentOrderKey: "00002000" },
+      ],
+      1,
+      0,
+    );
+    expect(assignments).toEqual([
+      { key: "host-1:b", orderKey: "00001000" },
+      { key: "host-1:a", orderKey: "00002000" },
+    ]);
+  });
+});
+
+describe("getpaseo/paseo#11644 regression guard — multi-owner open PR preference", () => {
+  const mkCandidate = (overrides: Partial<BranchPrCandidate>): BranchPrCandidate => ({
+    number: 1,
+    url: "https://github.com/upstream/repo/pull/1",
+    state: "OPEN",
+    isDraft: false,
+    updatedAt: "2026-12-05T10:00:00.000Z",
+    headRefOid: "abc",
+    headRepositoryOwner: "forkowner",
+    checksState: "passed",
+    reviewDecision: null,
+    ...overrides,
+  });
+
+  it("prefers open upstream PR when primary fork owner only has a closed PR", () => {
+    const selected = selectPreferredBranchPr(
+      [
+        mkCandidate({ number: 10, state: "CLOSED", headRepositoryOwner: "forkowner", updatedAt: "2026-12-05T12:00:00.000Z" }),
+        mkCandidate({ number: 11, state: "OPEN", headRepositoryOwner: "upstream", updatedAt: "2026-12-05T11:00:00.000Z" }),
+      ],
+      { primaryOwner: "forkowner", allowedOwners: new Set(["forkowner", "upstream"]) },
+    );
+    expect(selected?.number).toBe(11);
+  });
+
+  it("keeps primary owner precedence when both owners have open PRs and ignores strangers", () => {
+    const selected = selectPreferredBranchPr(
+      [
+        mkCandidate({ number: 12, state: "OPEN", headRepositoryOwner: "stranger", updatedAt: "2026-12-05T15:00:00.000Z" }),
+        mkCandidate({ number: 11, state: "OPEN", headRepositoryOwner: "upstream", updatedAt: "2026-12-05T14:00:00.000Z" }),
+        mkCandidate({ number: 10, state: "OPEN", headRepositoryOwner: "forkowner", updatedAt: "2026-12-05T13:00:00.000Z" }),
+      ],
+      { primaryOwner: "forkowner", allowedOwners: new Set(["forkowner", "upstream"]) },
+    );
+    expect(selected?.number).toBe(10);
+  });
+
+  it("excludes ephemeral paseo-pr-* remotes when collecting checkout owners", () => {
+    const remoteOut = [
+      "origin\tgit@github.com:benthecarman/paseo.git (fetch)",
+      "upstream\thttps://github.com/getpaseo/paseo.git (fetch)",
+      "paseo-pr-999\thttps://github.com/stranger/paseo.git (fetch)",
+    ].join("\n");
+    const { allowedOwners } = extractCheckoutGitHubRemotes(remoteOut, "github.com");
+    expect([...allowedOwners].sort()).toEqual(["benthecarman", "getpaseo"]);
+  });
+});
+
+describe("GitHub watcher activity diffing, bot filtering, and 2-stage probe", () => {
+  const target = {
+    kind: "pr" as const,
+    host: "github.com",
+    owner: "getpaseo",
+    repo: "paseo",
+    number: 266,
+    url: "https://github.com/getpaseo/paseo/pull/266",
+  };
+
+  const baseDetail: TargetDetailSnapshot = {
+    target,
+    state: "OPEN",
+    isDraft: false,
+    updatedAt: "2026-12-05T15:00:00.000Z",
+    headSha: "sha-1",
+    checksState: "passed",
+    reviewDecision: null,
+    comments: [
+      {
+        id: "c0",
+        createdAt: "2026-12-05T14:50:00.000Z",
+        url: "https://github.com/getpaseo/paseo/pull/266#issuecomment-0",
+        actor: { login: "alice", isBot: false, email: null },
+      },
+    ],
+    reviews: [],
+    commits: [
+      {
+        oid: "sha-1",
+        committedDate: "2026-12-05T14:00:00.000Z",
+        url: null,
+        actor: { login: "benthecarman", isBot: false, email: "ben@example.com" },
+      },
+    ],
+  };
+
+  const baseline = buildBaselineFromDetail(
+    baseDetail,
+    "2026-12-05T15:00:00.000Z",
+    "2026-12-05T15:00:05.000Z",
+  );
+
+  const githubSnooze: GitHubSnooze = {
+    target,
+    triggers: DEFAULT_GITHUB_TRIGGERS,
+    baseline,
+    status: "watching",
+    checkRequestedAt: null,
+    lastError: null,
+  };
+
+  const snooze: WorkspaceSnooze = {
+    mode: "github",
+    snoozedAt: "2026-12-05T15:00:00.000Z",
+    snoozedUntil: null,
+    github: githubSnooze,
+  };
+
+  it("ignores self activity and configured bots, but wakes on non-ignored review bots unless ignoreAllBots is on", () => {
+    expect(
+      isActorIgnored(
+        { login: "benthecarman", isBot: false, email: null },
+        { selfLogin: "benthecarman", settings: DEFAULT_HOST_SETTINGS },
+      ),
+    ).toBe(true);
+    expect(
+      isActorIgnored(
+        { login: "dependabot[bot]", isBot: true, email: null },
+        { selfLogin: "benthecarman", settings: DEFAULT_HOST_SETTINGS },
+      ),
+    ).toBe(true);
+    expect(
+      isActorIgnored(
+        { login: "coderabbitai[bot]", isBot: true, email: null },
+        { selfLogin: "benthecarman", settings: DEFAULT_HOST_SETTINGS },
+      ),
+    ).toBe(false);
+    expect(
+      isActorIgnored(
+        { login: "coderabbitai[bot]", isBot: true, email: null },
+        {
+          selfLogin: "benthecarman",
+          settings: { ...DEFAULT_HOST_SETTINGS, ignoreAllBots: true },
+        },
+      ),
+    ).toBe(true);
+  });
+
+  it("wakes with highest-signal summary on changes requested over comment", () => {
+    const outcome = evaluateGitHubActivity({
+      snooze,
+      github: githubSnooze,
+      state: DEFAULT_SIDEBAR_STATE,
+      detail: {
+        ...baseDetail,
+        updatedAt: "2026-12-05T15:10:00.000Z",
+        comments: [
+          ...baseDetail.comments,
+          {
+            id: "c1",
+            createdAt: "2026-12-05T15:09:00.000Z",
+            url: null,
+            actor: { login: "alice", isBot: false, email: null },
+          },
+        ],
+        reviews: [
+          {
+            id: "r1",
+            state: "CHANGES_REQUESTED",
+            submittedAt: "2026-12-05T15:10:00.000Z",
+            url: "https://github.com/getpaseo/paseo/pull/266#pullrequestreview-1",
+            actor: { login: "bob", isBot: false, email: null },
+          },
+        ],
+      },
+      selfLogin: "benthecarman",
+      settings: DEFAULT_HOST_SETTINGS,
+      nowIso: "2026-12-05T15:11:00.000Z",
+    });
+
+    expect(outcome).toEqual({
+      kind: "wake",
+      woke: {
+        at: "2026-12-05T15:10:00.000Z",
+        reason: "github_review",
+        summary: "Changes requested by @bob",
+        actor: "bob",
+        url: "https://github.com/getpaseo/paseo/pull/266#pullrequestreview-1",
+      },
+    });
+  });
+
+  it("wakes on new commits from others, ignores commits matching self email", () => {
+    const selfCommitOutcome = evaluateGitHubActivity({
+      snooze,
+      github: githubSnooze,
+      state: DEFAULT_SIDEBAR_STATE,
+      detail: {
+        ...baseDetail,
+        headSha: "sha-2",
+        commits: [
+          ...baseDetail.commits,
+          {
+            oid: "sha-2",
+            committedDate: "2026-12-05T15:05:00.000Z",
+            url: null,
+            actor: { login: null, isBot: false, email: "ben@example.com" },
+          },
+        ],
+      },
+      selfLogin: "benthecarman",
+      selfEmails: new Set(["ben@example.com"]),
+      settings: DEFAULT_HOST_SETTINGS,
+      nowIso: "2026-12-05T15:06:00.000Z",
+    });
+    expect(selfCommitOutcome).toEqual({ kind: "noop" });
+
+    const otherCommitOutcome = evaluateGitHubActivity({
+      snooze,
+      github: githubSnooze,
+      state: DEFAULT_SIDEBAR_STATE,
+      detail: {
+        ...baseDetail,
+        headSha: "sha-3",
+        commits: [
+          ...baseDetail.commits,
+          {
+            oid: "sha-3",
+            committedDate: "2026-12-05T15:07:00.000Z",
+            url: null,
+            actor: { login: "carol", isBot: false, email: "carol@example.com" },
+          },
+        ],
+      },
+      selfLogin: "benthecarman",
+      selfEmails: new Set(["ben@example.com"]),
+      settings: DEFAULT_HOST_SETTINGS,
+      nowIso: "2026-12-05T15:08:00.000Z",
+    });
+    expect(otherCommitOutcome.kind).toBe("wake");
+    if (otherCommitOutcome.kind === "wake") {
+      expect(otherCommitOutcome.woke.summary).toBe("New commit by @carol");
+    }
+  });
+
+  it("auto-settles when snoozed PR merges (or wakes if auto-settle disabled)", () => {
+    const mergedDetail: TargetDetailSnapshot = {
+      ...baseDetail,
+      state: "MERGED",
+      updatedAt: "2026-12-05T16:00:00.000Z",
+    };
+    expect(
+      evaluateGitHubActivity({
+        snooze,
+        github: githubSnooze,
+        state: DEFAULT_SIDEBAR_STATE,
+        detail: mergedDetail,
+        selfLogin: "benthecarman",
+        settings: DEFAULT_HOST_SETTINGS,
+        nowIso: "2026-12-05T16:01:00.000Z",
+      }),
+    ).toEqual({ kind: "auto_settle", reason: "pr_merged" });
+
+    const wakeInstead = evaluateGitHubActivity({
+      snooze,
+      github: githubSnooze,
+      state: { ...DEFAULT_SIDEBAR_STATE, autoSettleDisabled: true },
+      detail: mergedDetail,
+      selfLogin: "benthecarman",
+      settings: DEFAULT_HOST_SETTINGS,
+      nowIso: "2026-12-05T16:01:00.000Z",
+    });
+    expect(wakeInstead.kind).toBe("wake");
+  });
+
+  it("detects Stage-1 probe deltas accurately", () => {
+    const unchanged = {
+      target,
+      state: "OPEN",
+      isDraft: false,
+      updatedAt: "2026-12-05T15:00:00.000Z",
+      headSha: "sha-1",
+      commentsCount: 1,
+      reviewsCount: 0,
+      reviewThreadsCount: 0,
+      checksState: "passed" as const,
+    };
+    expect(hasProbeChanged(unchanged, undefined, baseline, false)).toBe(false);
+    expect(
+      hasProbeChanged({ ...unchanged, updatedAt: "2026-12-05T15:05:00.000Z" }, undefined, baseline, false),
+    ).toBe(true);
+  });
+});
+
+describe("Auto-settle guards & PR summary normalization", () => {
+  it("never settles running/needs_input/failed/disabled or snoozed-inactivity workspaces", () => {
+    const nowMs = Date.parse("2026-12-10T16:00:00.000Z");
+    const mergedPr: WorkspacePrSummary = {
+      number: 266,
+      url: "https://github.com/o/r/pull/266",
+      state: "MERGED",
+      isDraft: false,
+      isMerged: true,
+      checksState: "passed",
+      reviewDecision: "approved",
+      repoOwner: "o",
+      repoName: "r",
+      isManualOverride: false,
+    };
+
+    expect(
+      evaluateAutoSettleCandidate({
+        workspace: { id: "1", status: "running" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: null,
+        pr: mergedPr,
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+      }).shouldSettle,
+    ).toBe(false);
+
+    expect(
+      evaluateAutoSettleCandidate({
+        workspace: { id: "1", status: "done", prRefreshedAt: "2026-12-10T15:00:00.000Z" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: null,
+        pr: mergedPr,
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+      }),
+    ).toEqual({ shouldSettle: true, reason: "pr_merged", verifyClosedPrNotMasked: false });
+
+    expect(
+      evaluateAutoSettleCandidate({
+        workspace: { id: "1", status: "done", prRefreshedAt: "2026-12-10T15:00:00.000Z" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: null,
+        pr: { ...mergedPr, isMerged: false, state: "CLOSED" },
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+      }),
+    ).toEqual({ shouldSettle: true, reason: "pr_closed", verifyClosedPrNotMasked: true });
+
+    // Snoozed workspace must NOT auto-settle for inactivity
+    const activeSnooze: WorkspaceSnooze = {
+      mode: "github",
+      snoozedAt: "2026-12-01T00:00:00.000Z",
+      snoozedUntil: null,
+      github: null,
+    };
+    expect(
+      evaluateAutoSettleCandidate({
+        workspace: { id: "1", status: "done", createdAt: "2026-12-01T00:00:00.000Z" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: activeSnooze,
+        pr: null,
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+      }).shouldSettle,
+    ).toBe(false);
+  });
+
+  it("normalizes Paseo runtime PR checks without churning on individual check counts", () => {
+    expect(
+      deriveChecksState({
+        checks: [{ status: "success" }, { status: "pending" }],
+        checksStatus: "pending",
+      }),
+    ).toBe("running");
+
+    const pr1 = normalizeRuntimePrSummary({
+      number: 266,
+      url: "https://github.com/o/r/pull/266",
+      state: "open",
+      isMerged: false,
+      checks: [{ status: "success" }, { status: "pending" }],
+      checksStatus: "pending",
+      repoOwner: "o",
+      repoName: "r",
+    });
+    const pr2 = normalizeRuntimePrSummary({
+      number: 266,
+      url: "https://github.com/o/r/pull/266",
+      state: "open",
+      isMerged: false,
+      checks: [{ status: "success" }, { status: "success" }, { status: "pending" }],
+      checksStatus: "pending",
+      repoOwner: "o",
+      repoName: "r",
+    });
+    expect(prSummariesEqual(pr1, pr2)).toBe(true);
+    expect(PR_META_KEY).toBe("paseo-sidebar.pr");
+    expect(SNOOZE_META_KEY).toBe("paseo-sidebar.snooze");
+  });
+});

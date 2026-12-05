@@ -1,0 +1,86 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { checkGitHubAuthRpc, ensureMonitorRpc } from "./shared/rpc";
+import { DEFAULT_HOST_SETTINGS, sidebarHostSettings } from "./shared/settings";
+import { GitHubAuthStore } from "./server/github-auth";
+import { logError } from "./server/runtime-globals";
+import { WorkspaceMonitor } from "./server/workspace-monitor";
+
+export default function contribute(server: PluginServerContext) {
+  const hostSettings = server.registerSettings(sidebarHostSettings);
+  const authStore = new GitHubAuthStore();
+  let currentSettings = DEFAULT_HOST_SETTINGS;
+  let monitor: WorkspaceMonitor | null = null;
+  let unsubscribeSettings: (() => void) | null = null;
+  let started = false;
+
+  const ensureMonitor = (paseo: Parameters<typeof createMonitor>[0]) => {
+    if (!monitor) {
+      monitor = createMonitor(paseo, authStore);
+      monitor.updateSettings(currentSettings);
+    }
+    if (!started) {
+      started = true;
+      void monitor.start();
+    }
+    return monitor;
+  };
+
+  void hostSettings
+    .read()
+    .then((state) => {
+      if (state.status === "ready") {
+        currentSettings = state.values;
+        authStore.updateSettings(currentSettings);
+        monitor?.updateSettings(currentSettings);
+      }
+    })
+    .catch((error) => logError("Failed to read host settings", error));
+
+  unsubscribeSettings = hostSettings.subscribe((state) => {
+    if (state.status === "ready") {
+      currentSettings = state.values;
+      authStore.updateSettings(currentSettings);
+      monitor?.updateSettings(currentSettings);
+    }
+  });
+
+  server.handle(ensureMonitorRpc, async (_input, { paseo }) => {
+    ensureMonitor(paseo);
+    return { started: true };
+  });
+
+  server.handle(checkGitHubAuthRpc, async ({ host }, { paseo }) => {
+    ensureMonitor(paseo);
+    return authStore.checkAuth(host, currentSettings);
+  });
+
+  // Bootstrap the workspace monitor from lifecycle notifications too, so even
+  // before Settings is opened, the daemon watches workspaces immediately on any event.
+  server.addHook("workspace.create.after", async (_payload, { paseo }) => {
+    ensureMonitor(paseo);
+  });
+
+  server.addHook("workspace.archive.after", async ({ workspace }, { paseo }) => {
+    ensureMonitor(paseo).onWorkspaceArchived(workspace.id);
+  });
+
+  server.addHook("agent.turn.after", async (_payload, { paseo }) => {
+    ensureMonitor(paseo);
+  });
+
+  return async () => {
+    unsubscribeSettings?.();
+    unsubscribeSettings = null;
+    if (monitor) {
+      await monitor.stop();
+      monitor = null;
+    }
+  };
+}
+
+function createMonitor(
+  paseo: ConstructorParameters<typeof WorkspaceMonitor>[0],
+  authStore: GitHubAuthStore,
+): WorkspaceMonitor {
+  return new WorkspaceMonitor(paseo, authStore);
+}

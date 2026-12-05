@@ -1,0 +1,43 @@
+// Minimal Node runtime global declarations so server/ typechecks cleanly
+// without adding "DOM" or "@types/node" to the shared plugin tsconfig.
+
+export interface FetchResponseLike {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly statusText: string;
+  readonly headers: { get(name: string): string | null };
+  json(): Promise<unknown>;
+  text(): Promise<string>;
+}
+
+export interface FetchInitLike {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal;
+}
+
+export type TimerHandle = ReturnType<typeof setTimeout>;
+
+declare global {
+  function fetch(url: string, init?: FetchInitLike): Promise<FetchResponseLike>;
+  function setTimeout(handler: () => void, timeoutMs: number): unknown;
+  function clearTimeout(handle: unknown): void;
+}
+
+export const runtimeFetch: (url: string, init?: FetchInitLike) => Promise<FetchResponseLike> = (
+  url,
+  init,
+) => fetch(url, init);
+
+export const scheduleTimer = (handler: () => void, timeoutMs: number): TimerHandle =>
+  setTimeout(handler, timeoutMs);
+
+export const cancelTimer = (handle: TimerHandle | null | undefined): void => {
+  if (handle != null) clearTimeout(handle);
+};
+
+export const logError = (prefix: string, error: unknown): void => {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`[paseo-sidebar] ${prefix}: ${message}`);
+};

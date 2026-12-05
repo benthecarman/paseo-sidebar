@@ -1,0 +1,760 @@
+import type { PaseoApi, PaseoWorkspace } from "@getpaseo/client";
+import { parseGitHubUrl } from "../shared/github-url";
+import {
+  PR_META_KEY,
+  prSummariesEqual,
+  readSidebarState,
+  readWorkspacePr,
+  readWorkspaceSnooze,
+  SNOOZE_META_KEY,
+  STATE_META_KEY,
+  type GitHubSnooze,
+  type GitHubTarget,
+  type SettledReason,
+  type WokeInfo,
+  type WorkspacePrSummary,
+  type WorkspaceSidebarState,
+  type WorkspaceSnooze,
+} from "../shared/metadata";
+import { DEFAULT_HOST_SETTINGS, type SidebarHostValues } from "../shared/settings";
+import { isTimerElapsed, nextSnoozeWakeMs } from "../shared/snooze";
+import { evaluateAutoSettleCandidate } from "./auto-settle";
+import { GitHubAuthStore } from "./github-auth";
+import {
+  BranchPrResolver,
+  fetchTargetDetail,
+  probeTargetsBatch,
+  type BranchPrCandidate,
+} from "./github-client";
+import {
+  buildBaselineFromDetail,
+  evaluateGitHubActivity,
+  hasProbeChanged,
+  toProbeMemoryState,
+  type ProbeMemoryState,
+} from "./github-watcher";
+import { normalizeRuntimePrSummary } from "./pr-sync";
+import { cancelTimer, logError, scheduleTimer, type TimerHandle } from "./runtime-globals";
+
+const MAX_TIMER_SLEEP_MS = 60 * 60_000;
+const AUTO_SETTLE_SWEEP_MS = 5 * 60_000;
+const MAX_BACKOFF_MS = 15 * 60_000;
+
+export class WorkspaceMonitor {
+  private readonly workspaces = new Map<string, PaseoWorkspace>();
+  private readonly probeMemory = new Map<string, ProbeMemoryState>();
+  private readonly lastCheckRequestHandled = new Map<string, string>();
+  private readonly branchResolver = new BranchPrResolver();
+
+  private settings: SidebarHostValues = DEFAULT_HOST_SETTINGS;
+  private disposed = false;
+  private unsubscribeDirectory: (() => void) | null = null;
+  private unsubscribeUpdates: (() => void) | null = null;
+  private githubPollTimer: TimerHandle | null = null;
+  private timeWakeTimer: TimerHandle | null = null;
+  private autoSettleTimer: TimerHandle | null = null;
+  private pollInFlight = false;
+  private consecutivePollErrors = 0;
+
+  constructor(
+    private readonly paseo: PaseoApi,
+    public readonly authStore: GitHubAuthStore,
+  ) {}
+
+  updateSettings(next: SidebarHostValues): void {
+    this.settings = next;
+    this.authStore.updateSettings(next);
+    this.scheduleGitHubPoll();
+    this.scheduleTimeWake();
+  }
+
+  getSettings(): SidebarHostValues {
+    return this.settings;
+  }
+
+  async start(): Promise<void> {
+    if (this.disposed) return;
+
+    this.unsubscribeUpdates = this.paseo.workspaces.subscribe((update) => {
+      if (this.disposed) return;
+      if (update.kind === "remove") {
+        this.onWorkspaceRemoved(update.id);
+        return;
+      }
+      this.onWorkspaceUpsert(update.workspace);
+    });
+
+    try {
+      const result = await this.paseo.workspaces.list({ subscribe: {} });
+      if (this.disposed) {
+        await result.subscription?.release().catch(() => {});
+        return;
+      }
+      this.unsubscribeDirectory = () => {
+        void result.subscription?.release().catch(() => {});
+      };
+      for (const workspace of result.entries) {
+        this.workspaces.set(workspace.id, workspace);
+      }
+      // Coalesced startup pass: sync PR pills gently, initialize any pending snoozes, schedule timers.
+      void this.runStartupSync();
+    } catch (error) {
+      logError("Failed to subscribe to workspaces", error);
+    }
+
+    this.scheduleAutoSettleSweep();
+  }
+
+  async stop(): Promise<void> {
+    this.disposed = true;
+    cancelTimer(this.githubPollTimer);
+    cancelTimer(this.timeWakeTimer);
+    cancelTimer(this.autoSettleTimer);
+    this.githubPollTimer = null;
+    this.timeWakeTimer = null;
+    this.autoSettleTimer = null;
+    this.unsubscribeUpdates?.();
+    this.unsubscribeUpdates = null;
+    this.unsubscribeDirectory?.();
+    this.unsubscribeDirectory = null;
+  }
+
+  onWorkspaceArchived(workspaceId: string): void {
+    this.onWorkspaceRemoved(workspaceId);
+  }
+
+  private onWorkspaceRemoved(workspaceId: string): void {
+    this.workspaces.delete(workspaceId);
+    this.probeMemory.delete(workspaceId);
+    this.lastCheckRequestHandled.delete(workspaceId);
+    this.branchResolver.clearForWorkspace(workspaceId);
+    this.scheduleGitHubPoll();
+    this.scheduleTimeWake();
+  }
+
+  private onWorkspaceUpsert(workspace: PaseoWorkspace): void {
+    this.workspaces.set(workspace.id, workspace);
+    if (workspace.background || workspace.archivingAt != null) {
+      this.probeMemory.delete(workspace.id);
+      return;
+    }
+
+    void this.syncWorkspacePrMetadata(workspace);
+
+    const snooze = readWorkspaceSnooze(workspace.metadata);
+    if (!snooze || !snooze.github) {
+      this.probeMemory.delete(workspace.id);
+      this.lastCheckRequestHandled.delete(workspace.id);
+    } else if (snooze.github.status === "pending_baseline" && !snooze.github.baseline) {
+      void this.captureBaselineForWorkspace(workspace.id);
+    } else if (
+      snooze.github.checkRequestedAt &&
+      this.lastCheckRequestHandled.get(workspace.id) !== snooze.github.checkRequestedAt
+    ) {
+      this.lastCheckRequestHandled.set(workspace.id, snooze.github.checkRequestedAt);
+      void this.checkSingleGitHubSnooze(workspace.id, true);
+    }
+
+    void this.evaluateAutoSettleForWorkspace(workspace);
+    this.scheduleGitHubPoll();
+    this.scheduleTimeWake();
+  }
+
+  private async runStartupSync(): Promise<void> {
+    for (const workspace of this.workspaces.values()) {
+      if (this.disposed) return;
+      if (workspace.background || workspace.archivingAt != null) continue;
+      await this.syncWorkspacePrMetadata(workspace);
+      const snooze = readWorkspaceSnooze(workspace.metadata);
+      if (snooze?.github && snooze.github.status === "pending_baseline" && !snooze.github.baseline) {
+        await this.captureBaselineForWorkspace(workspace.id);
+      }
+    }
+    this.scheduleGitHubPoll();
+    this.scheduleTimeWake();
+    await this.runAutoSettleSweep();
+  }
+
+  private async syncWorkspacePrMetadata(workspace: PaseoWorkspace): Promise<void> {
+    if (this.disposed || workspace.background || workspace.archivingAt != null) return;
+    const state = readSidebarState(workspace.metadata);
+    const currentMirrored = readWorkspacePr(workspace.metadata);
+
+    // If user pinned a manual GitHub PR/Issue override, don't overwrite it with branch PR.
+    if (state.githubTarget) {
+      if (state.githubTarget.kind === "pr" && !currentMirrored?.isManualOverride) {
+        const manualSummary: WorkspacePrSummary = {
+          number: state.githubTarget.number,
+          url: state.githubTarget.url,
+          state: "OPEN",
+          isDraft: false,
+          isMerged: false,
+          checksState: null,
+          reviewDecision: null,
+          repoOwner: state.githubTarget.owner,
+          repoName: state.githubTarget.repo,
+          isManualOverride: true,
+        };
+        if (!prSummariesEqual(currentMirrored, manualSummary)) {
+          await this.safeSetMetadata(workspace.id, { [PR_META_KEY]: manualSummary });
+        }
+      }
+      return;
+    }
+
+    let nextPr = normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest);
+
+    // Guard against getpaseo/paseo#11644: if Paseo reports a CLOSED unmerged PR,
+    // check whether another checkout-owned head (e.g. upstream vs fork) has an OPEN PR.
+    if (nextPr && !nextPr.isMerged && nextPr.state === "CLOSED") {
+      const openReplacement = await this.findOpenPrGuard(workspace, nextPr);
+      if (openReplacement) {
+        nextPr = openReplacement;
+      }
+    }
+
+    if (prSummariesEqual(currentMirrored, nextPr)) return;
+    await this.safeSetMetadata(workspace.id, { [PR_META_KEY]: nextPr });
+  }
+
+  private async findOpenPrGuard(
+    workspace: PaseoWorkspace,
+    closedPr: WorkspacePrSummary,
+  ): Promise<WorkspacePrSummary | null> {
+    const branch = workspace.gitRuntime?.currentBranch ?? null;
+    const cwd = workspace.workspaceDirectory ?? workspace.projectRootPath;
+    if (!branch || !cwd || workspace.projectKind !== "git") return null;
+
+    const parsed = parseGitHubUrl(closedPr.url);
+    const host = parsed?.host ?? "github.com";
+    const baseOwner = parsed?.owner ?? closedPr.repoOwner;
+    const baseRepo = parsed?.repo ?? closedPr.repoName;
+    if (!baseOwner || !baseRepo) return null;
+
+    const preferred = await this.branchResolver.resolvePreferredPr({
+      workspaceId: workspace.id,
+      cwd,
+      branch,
+      host,
+      baseOwner,
+      baseRepo,
+      closedPrNumber: closedPr.number,
+      authStore: this.authStore,
+      settings: this.settings,
+    });
+    if (!preferred || preferred.state !== "OPEN") return null;
+    return this.candidateToPrSummary(preferred, baseOwner, baseRepo);
+  }
+
+  private candidateToPrSummary(
+    candidate: BranchPrCandidate,
+    baseOwner: string,
+    baseRepo: string,
+  ): WorkspacePrSummary {
+    return {
+      number: candidate.number,
+      url: candidate.url,
+      state: candidate.state,
+      isDraft: candidate.isDraft,
+      isMerged: candidate.state === "MERGED",
+      checksState: candidate.checksState,
+      reviewDecision: candidate.reviewDecision,
+      repoOwner: baseOwner,
+      repoName: baseRepo,
+      isManualOverride: false,
+    };
+  }
+
+  private listActiveGitHubSnoozes(): Array<{
+    readonly workspace: PaseoWorkspace;
+    readonly state: WorkspaceSidebarState;
+    readonly snooze: WorkspaceSnooze;
+    readonly github: GitHubSnooze;
+  }> {
+    const result: Array<{
+      workspace: PaseoWorkspace;
+      state: WorkspaceSidebarState;
+      snooze: WorkspaceSnooze;
+      github: GitHubSnooze;
+    }> = [];
+    for (const workspace of this.workspaces.values()) {
+      if (workspace.background || workspace.archivingAt != null) continue;
+      const snooze = readWorkspaceSnooze(workspace.metadata);
+      if (!snooze || (snooze.mode !== "github" && snooze.mode !== "github+time") || !snooze.github) {
+        continue;
+      }
+      result.push({
+        workspace,
+        state: readSidebarState(workspace.metadata),
+        snooze,
+        github: snooze.github,
+      });
+    }
+    return result;
+  }
+
+  private scheduleGitHubPoll(): void {
+    cancelTimer(this.githubPollTimer);
+    this.githubPollTimer = null;
+    if (this.disposed) return;
+
+    const active = this.listActiveGitHubSnoozes();
+    if (active.length === 0) {
+      // Zero idle work when no workspace is GitHub-snoozed.
+      this.consecutivePollErrors = 0;
+      return;
+    }
+
+    const baseMs = Math.max(30, this.settings.pollIntervalSeconds) * 1_000;
+    const delayMs =
+      this.consecutivePollErrors > 0
+        ? Math.min(MAX_BACKOFF_MS, baseMs * 2 ** Math.min(this.consecutivePollErrors, 4))
+        : baseMs;
+
+    this.githubPollTimer = scheduleTimer(() => {
+      this.githubPollTimer = null;
+      void this.pollAllGitHubSnoozes();
+    }, delayMs);
+  }
+
+  private scheduleTimeWake(): void {
+    cancelTimer(this.timeWakeTimer);
+    this.timeWakeTimer = null;
+    if (this.disposed) return;
+
+    const nowMs = Date.now();
+    const snoozes: Array<WorkspaceSnooze | null> = [];
+    let hasAlreadyElapsed = false;
+
+    for (const workspace of this.workspaces.values()) {
+      if (workspace.background || workspace.archivingAt != null) continue;
+      const snooze = readWorkspaceSnooze(workspace.metadata);
+      if (!snooze?.snoozedUntil) continue;
+      if (isTimerElapsed(snooze, nowMs)) {
+        hasAlreadyElapsed = true;
+      } else {
+        snoozes.push(snooze);
+      }
+    }
+
+    if (hasAlreadyElapsed) {
+      this.timeWakeTimer = scheduleTimer(() => {
+        this.timeWakeTimer = null;
+        void this.processElapsedTimeSnoozes();
+      }, 250);
+      return;
+    }
+
+    const soonestMs = nextSnoozeWakeMs(snoozes, nowMs);
+    if (soonestMs === null) return;
+
+    const delayMs = Math.min(MAX_TIMER_SLEEP_MS, Math.max(500, soonestMs - nowMs + 250));
+    this.timeWakeTimer = scheduleTimer(() => {
+      this.timeWakeTimer = null;
+      void this.processElapsedTimeSnoozes();
+    }, delayMs);
+  }
+
+  private async processElapsedTimeSnoozes(): Promise<void> {
+    if (this.disposed) return;
+    const nowMs = Date.now();
+
+    for (const workspace of this.workspaces.values()) {
+      if (workspace.background || workspace.archivingAt != null) continue;
+      const snooze = readWorkspaceSnooze(workspace.metadata);
+      if (!snooze || !isTimerElapsed(snooze, nowMs)) continue;
+
+      const state = readSidebarState(workspace.metadata);
+      const isFallback = snooze.mode === "github+time";
+      const woke: WokeInfo = {
+        at: snooze.snoozedUntil ?? new Date(nowMs).toISOString(),
+        reason: isFallback ? "fallback_timer" : "timer",
+        summary: isFallback ? "No GitHub activity (timer ended)" : "Snooze ended",
+        actor: null,
+        url: snooze.github?.target.url ?? null,
+      };
+      await this.wakeWorkspace(workspace.id, state, woke);
+    }
+
+    this.scheduleTimeWake();
+    this.scheduleGitHubPoll();
+  }
+
+  private async captureBaselineForWorkspace(workspaceId: string): Promise<void> {
+    if (this.disposed) return;
+    const workspace = this.workspaces.get(workspaceId);
+    if (!workspace) return;
+    const snooze = readWorkspaceSnooze(workspace.metadata);
+    if (!snooze?.github || snooze.github.baseline) return;
+
+    const target = snooze.github.target;
+    const result = await fetchTargetDetail(
+      target,
+      { includeChecks: snooze.github.triggers.checks },
+      this.authStore,
+      this.settings,
+    );
+
+    if (!result.data) {
+      await this.safeSetMetadata(workspaceId, {
+        [SNOOZE_META_KEY]: {
+          ...snooze,
+          github: {
+            ...snooze.github,
+            status: "error",
+            lastError: result.error ?? "Could not fetch GitHub target",
+          },
+        } satisfies WorkspaceSnooze,
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const baseline = buildBaselineFromDetail(result.data, snooze.snoozedAt, nowIso);
+    this.probeMemory.set(workspaceId, {
+      updatedAt: result.data.updatedAt,
+      headSha: result.data.headSha,
+      state: result.data.state,
+      commentsCount: result.data.comments.length,
+      reviewsCount: result.data.reviews.length,
+      reviewThreadsCount: 0,
+      checksState: result.data.checksState,
+    });
+
+    await this.safeSetMetadata(workspaceId, {
+      [SNOOZE_META_KEY]: {
+        ...snooze,
+        github: {
+          ...snooze.github,
+          baseline,
+          status: "watching",
+          lastError: null,
+        },
+      } satisfies WorkspaceSnooze,
+    });
+  }
+
+  private async pollAllGitHubSnoozes(): Promise<void> {
+    if (this.disposed || this.pollInFlight) return;
+    this.pollInFlight = true;
+    try {
+      const active = this.listActiveGitHubSnoozes();
+      if (active.length === 0) return;
+
+      // Initialize any snoozes missing a baseline first.
+      const ready: typeof active = [];
+      for (const entry of active) {
+        if (!entry.github.baseline) {
+          await this.captureBaselineForWorkspace(entry.workspace.id);
+        } else {
+          ready.push(entry);
+        }
+      }
+      if (ready.length === 0) return;
+
+      // Group ready targets by GitHub hostname for Stage-1 batched probe.
+      const byHost = new Map<string, typeof ready>();
+      for (const entry of ready) {
+        const host = entry.github.target.host.toLowerCase();
+        let list = byHost.get(host);
+        if (!list) {
+          list = [];
+          byHost.set(host, list);
+        }
+        list.push(entry);
+      }
+
+      let hadTransportError = false;
+      for (const [host, entries] of byHost) {
+        if (this.disposed) return;
+        const probeResult = await probeTargetsBatch(
+          host,
+          entries.map((e) => ({
+            key: e.workspace.id,
+            target: e.github.target,
+            includeChecks: e.github.triggers.checks,
+          })),
+          this.authStore,
+          this.settings,
+        );
+
+        if (probeResult.error && probeResult.snapshots.size === 0) {
+          hadTransportError = true;
+          logError(`GitHub probe failed for ${host}`, probeResult.error);
+          continue;
+        }
+
+        for (const entry of entries) {
+          if (this.disposed) return;
+          const workspaceId = entry.workspace.id;
+          const probe = probeResult.snapshots.get(workspaceId);
+          if (!probe) {
+            if (probeResult.missingKeys.has(workspaceId) && entry.github.status !== "error") {
+              await this.safeSetMetadata(workspaceId, {
+                [SNOOZE_META_KEY]: {
+                  ...entry.snooze,
+                  github: {
+                    ...entry.github,
+                    status: "error",
+                    lastError: `${entry.github.target.kind === "pr" ? "PR" : "Issue"} #${entry.github.target.number} not found`,
+                  },
+                } satisfies WorkspaceSnooze,
+              });
+            }
+            continue;
+          }
+
+          // Clear transient error status if probe succeeded.
+          if (entry.github.status === "error") {
+            await this.safeSetMetadata(workspaceId, {
+              [SNOOZE_META_KEY]: {
+                ...entry.snooze,
+                github: { ...entry.github, status: "watching", lastError: null },
+              } satisfies WorkspaceSnooze,
+            });
+          }
+
+          const previous = this.probeMemory.get(workspaceId);
+          const changed = hasProbeChanged(
+            probe,
+            previous,
+            entry.github.baseline!,
+            entry.github.triggers.checks,
+          );
+          this.probeMemory.set(workspaceId, toProbeMemoryState(probe));
+
+          if (!changed) continue;
+
+          // Stage 2: fetch detail ONLY for this workspace whose probe changed!
+          await this.checkSingleGitHubSnooze(workspaceId, false);
+        }
+      }
+
+      this.consecutivePollErrors = hadTransportError ? this.consecutivePollErrors + 1 : 0;
+    } catch (error) {
+      this.consecutivePollErrors += 1;
+      logError("Unexpected error in GitHub poll loop", error);
+    } finally {
+      this.pollInFlight = false;
+      this.scheduleGitHubPoll();
+    }
+  }
+
+  private async checkSingleGitHubSnooze(workspaceId: string, clearRequest: boolean): Promise<void> {
+    if (this.disposed) return;
+    const workspace = this.workspaces.get(workspaceId);
+    if (!workspace) return;
+    const snooze = readWorkspaceSnooze(workspace.metadata);
+    const state = readSidebarState(workspace.metadata);
+    if (!snooze?.github) return;
+
+    if (!snooze.github.baseline) {
+      await this.captureBaselineForWorkspace(workspaceId);
+      return;
+    }
+
+    const target: GitHubTarget = snooze.github.target;
+    const detailResult = await fetchTargetDetail(
+      target,
+      { includeChecks: snooze.github.triggers.checks },
+      this.authStore,
+      this.settings,
+    );
+
+    if (!detailResult.data) {
+      await this.safeSetMetadata(workspaceId, {
+        [SNOOZE_META_KEY]: {
+          ...snooze,
+          github: {
+            ...snooze.github,
+            status: "error",
+            checkRequestedAt: clearRequest ? null : snooze.github.checkRequestedAt,
+            lastError: detailResult.error ?? "Failed to check GitHub",
+          },
+        } satisfies WorkspaceSnooze,
+      });
+      return;
+    }
+
+    const selfLogin = await this.authStore.resolveSelfLogin(target.host, this.settings);
+    const cwd = workspace.workspaceDirectory ?? workspace.projectRootPath;
+    const selfEmail = cwd ? await this.authStore.resolveGitEmail(cwd) : null;
+    const selfEmails = selfEmail ? new Set([selfEmail]) : undefined;
+
+    const outcome = evaluateGitHubActivity({
+      snooze,
+      github: snooze.github,
+      state,
+      detail: detailResult.data,
+      selfLogin,
+      selfEmails,
+      settings: this.settings,
+      nowIso: new Date().toISOString(),
+    });
+
+    if (outcome.kind === "wake") {
+      await this.wakeWorkspace(workspaceId, state, outcome.woke);
+      return;
+    }
+
+    if (outcome.kind === "auto_settle") {
+      await this.settleWorkspace(workspaceId, state, outcome.reason, Boolean(workspace.pinnedAt));
+      return;
+    }
+
+    // No wake event (e.g. self or ignored bot): keep baseline quiet in memory; only write if clearing error/checkRequest.
+    if (clearRequest || snooze.github.status === "error") {
+      await this.safeSetMetadata(workspaceId, {
+        [SNOOZE_META_KEY]: {
+          ...snooze,
+          github: {
+            ...snooze.github,
+            status: "watching",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        } satisfies WorkspaceSnooze,
+      });
+    }
+  }
+
+  private scheduleAutoSettleSweep(): void {
+    cancelTimer(this.autoSettleTimer);
+    this.autoSettleTimer = null;
+    if (this.disposed) return;
+    this.autoSettleTimer = scheduleTimer(() => {
+      this.autoSettleTimer = null;
+      void this.runAutoSettleSweep().finally(() => this.scheduleAutoSettleSweep());
+    }, AUTO_SETTLE_SWEEP_MS);
+  }
+
+  private async runAutoSettleSweep(): Promise<void> {
+    if (this.disposed) return;
+    for (const workspace of this.workspaces.values()) {
+      if (this.disposed) return;
+      await this.evaluateAutoSettleForWorkspace(workspace);
+    }
+  }
+
+  private async evaluateAutoSettleForWorkspace(workspace: PaseoWorkspace): Promise<void> {
+    if (this.disposed || workspace.background || workspace.archivingAt != null) return;
+    const state = readSidebarState(workspace.metadata);
+    const snooze = readWorkspaceSnooze(workspace.metadata);
+    const pr = readWorkspacePr(workspace.metadata) ?? normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest);
+
+    const decision = evaluateAutoSettleCandidate({
+      workspace: {
+        id: workspace.id,
+        status: workspace.status,
+        background: workspace.background,
+        archivingAt: workspace.archivingAt,
+        createdAt: workspace.createdAt,
+        lastPromptAt: workspace.lastUserMessageAt,
+        statusEnteredAt: workspace.statusEnteredAt,
+        activityAt: workspace.activityAt,
+        prRefreshedAt: workspace.githubRuntime?.refreshedAt ?? null,
+      },
+      state,
+      snooze,
+      pr,
+      settings: this.settings,
+      nowMs: Date.now(),
+    });
+
+    if (!decision.shouldSettle || !decision.reason) return;
+
+    // Safeguard against #11644 before settling on a closed PR.
+    if (decision.verifyClosedPrNotMasked && pr && !state.githubTarget) {
+      const openReplacement = await this.findOpenPrGuard(workspace, pr);
+      if (openReplacement) {
+        await this.safeSetMetadata(workspace.id, { [PR_META_KEY]: openReplacement });
+        return;
+      }
+    }
+
+    // Lazy backgroundWork check: only query agents when a workspace passes all other auto-settle rules.
+    try {
+      const agentsResult = await this.paseo.agents.list({
+        scope: "active",
+        filter: { includeArchived: false, includeBackground: false },
+      });
+      const wsDir = workspace.workspaceDirectory ?? workspace.projectRootPath;
+      const hasLiveBackgroundWork = agentsResult.entries.some(({ agent }) => {
+        if (agent.background || agent.archivedAt != null) return false;
+        const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
+        const belongsToWorkspace = agentWsId ? agentWsId === workspace.id : agent.cwd === wsDir;
+        if (!belongsToWorkspace) return false;
+        const count =
+          (agent as { backgroundWork?: { count?: number } }).backgroundWork?.count ?? 0;
+        return count > 0 || agent.status === "running" || agent.status === "initializing";
+      });
+      if (hasLiveBackgroundWork) return;
+    } catch (error) {
+      logError(`Skipped auto-settle agent check for ${workspace.id}`, error);
+      return;
+    }
+
+    await this.settleWorkspace(workspace.id, state, decision.reason, Boolean(workspace.pinnedAt));
+  }
+
+  private async wakeWorkspace(
+    workspaceId: string,
+    state: WorkspaceSidebarState,
+    woke: WokeInfo,
+  ): Promise<void> {
+    this.probeMemory.delete(workspaceId);
+    this.lastCheckRequestHandled.delete(workspaceId);
+    const nextState: WorkspaceSidebarState = {
+      ...state,
+      woke,
+    };
+    await this.safeSetMetadata(workspaceId, {
+      [SNOOZE_META_KEY]: null,
+      [STATE_META_KEY]: nextState,
+    });
+  }
+
+  private async settleWorkspace(
+    workspaceId: string,
+    state: WorkspaceSidebarState,
+    reason: Exclude<SettledReason, "manual">,
+    isPinned: boolean,
+  ): Promise<void> {
+    this.probeMemory.delete(workspaceId);
+    this.lastCheckRequestHandled.delete(workspaceId);
+    if (isPinned) {
+      try {
+        await this.paseo.workspaces.ref(workspaceId).setPinned(false);
+      } catch (error) {
+        logError(`Failed to unpin workspace ${workspaceId} on auto-settle`, error);
+      }
+    }
+    const nextState: WorkspaceSidebarState = {
+      ...state,
+      settled: true,
+      settledAt: new Date().toISOString(),
+      settledReason: reason,
+      pinOrderKey: null,
+      activeOrderKey: null,
+      woke: null,
+    };
+    await this.safeSetMetadata(workspaceId, {
+      [SNOOZE_META_KEY]: null,
+      [STATE_META_KEY]: nextState,
+    });
+  }
+
+  private async safeSetMetadata(
+    workspaceId: string,
+    patch: Record<string, unknown>,
+  ): Promise<void> {
+    if (this.disposed) return;
+    try {
+      await this.paseo.workspaces
+        .ref(workspaceId)
+        .setMetadata(patch as Parameters<ReturnType<PaseoApi["workspaces"]["ref"]>["setMetadata"]>[0]);
+    } catch (error) {
+      logError(`Failed to write metadata for workspace ${workspaceId}`, error);
+    }
+  }
+}
