@@ -11,12 +11,12 @@ import {
   readSidebarState,
   readWorkspacePr,
   readWorkspaceSnooze,
+  type ProjectIconPayload,
   type WorkspacePrSummary,
 } from "../shared/metadata";
-import type { ProjectIconPayload } from "../shared/rpc";
 import type { SidebarSection } from "../shared/sections";
 import { RelativeAgeText, SnoozeBadgeText } from "./time-labels";
-import { openExternal } from "./web";
+import { openExternal, webRowContainerProps } from "./web";
 
 function projectInitials(displayName: string): string {
   const words = displayName
@@ -103,7 +103,6 @@ export function WorkspaceRow({
   section,
   hostLabel,
   projectIcon,
-  showProjectName,
   view,
   callbacks,
 }: {
@@ -111,7 +110,6 @@ export function WorkspaceRow({
   readonly section: SidebarSection;
   readonly hostLabel: string | null;
   readonly projectIcon: ProjectIconPayload | null;
-  readonly showProjectName: boolean;
   readonly view: PluginSidebarViewProps;
   readonly callbacks: WorkspaceRowCallbacks;
 }) {
@@ -135,8 +133,15 @@ export function WorkspaceRow({
   const handleOpenPr = useCallback(() => {
     if (pr?.url) void openExternal(pr.url);
   }, [pr?.url]);
-  const handleHoverIn = useCallback(() => setHovered(true), []);
-  const handleHoverOut = useCallback(() => setHovered(false), []);
+
+  const webProps = useMemo(
+    () =>
+      webRowContainerProps({
+        onHoverChange: setHovered,
+        onContextMenu: handleOpenMenu,
+      }),
+    [handleOpenMenu],
+  );
 
   const rowContainerStyle = useMemo(
     () => ({
@@ -161,20 +166,21 @@ export function WorkspaceRow({
   const woke = state.woke;
   const snoozeHasError = snooze?.github?.status === "error";
 
-  // Build flat Paseo-native meta row items separated by "·"
-  // Project name sits first (matching Paseo's status view), followed by PR, CI, review, and snooze.
+  // Build flat Paseo-native meta row items separated by "·" (project name always first).
   const metaNodes: Array<{ readonly key: string; readonly node: ReactNode }> = [];
 
-  if (showProjectName && row.projectDisplayName) {
+  if (row.projectDisplayName) {
     metaNodes.push({
       key: "project",
       node: (
-        <Text
-          numberOfLines={1}
-          style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
-        >
-          {row.projectDisplayName}
-        </Text>
+        <Pressable accessibilityRole="button" onPress={handleOpen} style={{ flexShrink: 1, minWidth: 0 }}>
+          <Text
+            numberOfLines={1}
+            style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
+          >
+            {row.projectDisplayName}
+          </Text>
+        </Pressable>
       ),
     });
   }
@@ -204,12 +210,12 @@ export function WorkspaceRow({
       metaNodes.push({
         key: "checks",
         node: (
-          <View style={metaItemStyle}>
+          <Pressable accessibilityRole="button" onPress={handleOpen} style={metaItemStyle}>
             <Icon name={checks.icon} size={12} color={checks.color} />
             <Text numberOfLines={1} style={{ color: checks.color, fontSize: 11, lineHeight: 15 }}>
               {checks.label}
             </Text>
-          </View>
+          </Pressable>
         ),
       });
     }
@@ -218,18 +224,22 @@ export function WorkspaceRow({
       metaNodes.push({
         key: "review",
         node: (
-          <Text numberOfLines={1} style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15 }}>
-            changes requested
-          </Text>
+          <Pressable accessibilityRole="button" onPress={handleOpen}>
+            <Text numberOfLines={1} style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15 }}>
+              changes requested
+            </Text>
+          </Pressable>
         ),
       });
     } else if (pr.reviewDecision === "approved" && pr.state === "OPEN") {
       metaNodes.push({
         key: "review",
         node: (
-          <Text numberOfLines={1} style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15 }}>
-            approved
-          </Text>
+          <Pressable accessibilityRole="button" onPress={handleOpen}>
+            <Text numberOfLines={1} style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15 }}>
+              approved
+            </Text>
+          </Pressable>
         ),
       });
     }
@@ -256,7 +266,7 @@ export function WorkspaceRow({
     metaNodes.push({
       key: "snooze",
       node: (
-        <View style={metaItemStyle}>
+        <Pressable accessibilityRole="button" onPress={handleOpen} style={metaItemStyle}>
           <Icon
             name={snoozeHasError ? "AlertTriangle" : snooze.mode === "time" ? "Clock" : "BellOff"}
             size={11}
@@ -270,7 +280,7 @@ export function WorkspaceRow({
               lineHeight: 15,
             }}
           />
-        </View>
+        </Pressable>
       ),
     });
   }
@@ -279,92 +289,94 @@ export function WorkspaceRow({
     metaNodes.push({
       key: "host",
       node: (
-        <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-          {hostLabel}
-        </Text>
+        <Pressable accessibilityRole="button" onPress={handleOpen}>
+          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+            {hostLabel}
+          </Text>
+        </Pressable>
       ),
     });
   }
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`${row.title}${row.indicatorLabel ? `, ${row.indicatorLabel}` : ""}`}
-      onPress={handleOpen}
-      onLongPress={handleOpenMenu}
-      onHoverIn={handleHoverIn}
-      onHoverOut={handleHoverOut}
-      style={rowContainerStyle}
-    >
-      {/* Line 1: project logo + corner status badge + title + right-aligned diffstat / hover actions */}
+    <View {...webProps} style={rowContainerStyle}>
+      {/* Line 1: clickable left area + SIBLING trailing action slot (never nested Pressables!) */}
       <View style={titleLineStyle}>
-        <View style={projectIconSlotStyle}>
-          <View
-            style={{
-              width: 18,
-              height: 18,
-              borderRadius: 4,
-              alignItems: "center",
-              justifyContent: "center",
-              overflow: "hidden",
-              backgroundColor: projectIcon ? "transparent" : colors.surface2,
-              borderWidth: projectIcon ? 0 : 1,
-              borderColor: colors.border,
-            }}
-          >
-            {projectIcon?.kind === "svg" ? (
-              <Icon icon={{ svg: projectIcon.svg }} size={16} color={colors.foreground} />
-            ) : projectIcon?.kind === "image" ? (
-              <Image
-                source={{ uri: projectIcon.dataUri }}
-                style={{ width: 16, height: 16, borderRadius: 3 }}
-                resizeMode="contain"
-              />
-            ) : (
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: colors.foregroundMuted,
-                  fontSize: 9,
-                  fontWeight: "700",
-                  lineHeight: 11,
-                }}
-              >
-                {projectInitials(row.projectDisplayName || row.title)}
-              </Text>
-            )}
-          </View>
-          {showStatusCornerDot ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${row.title}${row.indicatorLabel ? `, ${row.indicatorLabel}` : ""}`}
+          onPress={handleOpen}
+          onLongPress={handleOpenMenu}
+          style={titlePressAreaStyle}
+        >
+          <View style={projectIconSlotStyle}>
             <View
               style={{
-                position: "absolute",
-                right: -3,
-                bottom: -3,
-                width: 9,
-                height: 9,
-                borderRadius: 5,
-                backgroundColor: dotColor,
-                borderWidth: 1.5,
-                borderColor: rowBgColor,
+                width: 18,
+                height: 18,
+                borderRadius: 4,
+                alignItems: "center",
+                justifyContent: "center",
+                overflow: "hidden",
+                backgroundColor: projectIcon ? "transparent" : colors.surface2,
+                borderWidth: projectIcon ? 0 : 1,
+                borderColor: colors.border,
               }}
-            />
-          ) : null}
-        </View>
-        <Text
-          numberOfLines={1}
-          style={{
-            color: colors.foreground,
-            fontSize: 13,
-            lineHeight: 18,
-            fontWeight: isSelected || woke ? "600" : "400",
-            flex: 1,
-            minWidth: 0,
-          }}
-        >
-          {row.title}
-        </Text>
+            >
+              {projectIcon?.kind === "svg" ? (
+                <Icon icon={{ svg: projectIcon.svg }} size={16} color={colors.foreground} />
+              ) : projectIcon?.kind === "image" ? (
+                <Image
+                  source={{ uri: projectIcon.dataUri }}
+                  style={{ width: 16, height: 16, borderRadius: 3 }}
+                  resizeMode="contain"
+                />
+              ) : (
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: colors.foregroundMuted,
+                    fontSize: 9,
+                    fontWeight: "700",
+                    lineHeight: 11,
+                  }}
+                >
+                  {projectInitials(row.projectDisplayName || row.title)}
+                </Text>
+              )}
+            </View>
+            {showStatusCornerDot ? (
+              <View
+                style={{
+                  position: "absolute",
+                  right: -3,
+                  bottom: -3,
+                  width: 9,
+                  height: 9,
+                  borderRadius: 5,
+                  backgroundColor: dotColor,
+                  borderWidth: 1.5,
+                  borderColor: rowBgColor,
+                }}
+              />
+            ) : null}
+          </View>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: colors.foreground,
+              fontSize: 13,
+              lineHeight: 18,
+              fontWeight: isSelected || woke ? "600" : "400",
+              flex: 1,
+              minWidth: 0,
+            }}
+          >
+            {row.title}
+          </Text>
+        </Pressable>
 
-        {/* Trailing slot */}
+        {/* Sibling trailing slot: action buttons press independently without fighting the row */}
         {showQuickActions ? (
           <View style={quickActionsStyle}>
             {section === "snoozed" ? (
@@ -372,6 +384,7 @@ export function WorkspaceRow({
                 icon="Bell"
                 label={`Wake ${row.title}`}
                 color={colors.accent}
+                hoverBg={colors.surface2}
                 onPress={handleWake}
               />
             ) : section === "settled" ? (
@@ -379,6 +392,7 @@ export function WorkspaceRow({
                 icon="RotateCcw"
                 label={`Un-settle ${row.title}`}
                 color={colors.foregroundMuted}
+                hoverBg={colors.surface2}
                 onPress={handleUnsettle}
               />
             ) : (
@@ -387,12 +401,14 @@ export function WorkspaceRow({
                   icon="BellOff"
                   label={`Snooze ${row.title}`}
                   color={colors.foregroundMuted}
+                  hoverBg={colors.surface2}
                   onPress={handleSnooze}
                 />
                 <ActionIconButton
                   icon="CheckCheck"
                   label={`Settle ${row.title}`}
                   color={colors.foregroundMuted}
+                  hoverBg={colors.surface2}
                   onPress={handleSettle}
                 />
               </>
@@ -401,6 +417,7 @@ export function WorkspaceRow({
               icon="MoreHorizontal"
               label={`Actions for ${row.title}`}
               color={colors.foregroundMuted}
+              hoverBg={colors.surface2}
               onPress={handleOpenMenu}
             />
           </View>
@@ -415,20 +432,21 @@ export function WorkspaceRow({
                 style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
               />
             ) : hasDiffStat && row.diffStat ? (
-              <View style={diffStatStyle}>
+              <Pressable accessibilityRole="button" onPress={handleOpen} style={diffStatStyle}>
                 <Text style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15 }}>
                   +{row.diffStat.additions}
                 </Text>
                 <Text style={{ color: colors.statusDanger, fontSize: 11, lineHeight: 15 }}>
                   -{row.diffStat.deletions}
                 </Text>
-              </View>
+              </Pressable>
             ) : null}
             {compact ? (
               <ActionIconButton
                 icon="MoreHorizontal"
                 label={`Actions for ${row.title}`}
                 color={colors.foregroundMuted}
+                hoverBg={colors.surface2}
                 onPress={handleOpenMenu}
               />
             ) : null}
@@ -436,7 +454,7 @@ export function WorkspaceRow({
         )}
       </View>
 
-      {/* Line 2: Paseo native-style flat meta line */}
+      {/* Line 2: Paseo native-style flat meta line (project name always visible first) */}
       {metaNodes.length > 0 ? (
         <View style={metaLineStyle}>
           {metaNodes.map((item, idx) => (
@@ -452,7 +470,7 @@ export function WorkspaceRow({
 
       {/* Woke reason line (only while freshly woken & unvisited) */}
       {woke && section !== "snoozed" && section !== "settled" ? (
-        <View style={wokeLineStyle}>
+        <Pressable accessibilityRole="button" onPress={handleOpen} style={wokeLineStyle}>
           <Icon name="Bell" size={11} color={colors.accent} />
           <Text
             numberOfLines={1}
@@ -460,21 +478,21 @@ export function WorkspaceRow({
           >
             {woke.summary}
           </Text>
-        </View>
+        </Pressable>
       ) : null}
 
       {/* GitHub snooze error detail when expanded in Snoozed */}
       {section === "snoozed" && snoozeHasError && snooze?.github?.lastError ? (
-        <View style={wokeLineStyle}>
+        <Pressable accessibilityRole="button" onPress={handleOpenMenu} style={wokeLineStyle}>
           <Text
             numberOfLines={1}
             style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
           >
             {snooze.github.lastError}
           </Text>
-        </View>
+        </Pressable>
       ) : null}
-    </Pressable>
+    </View>
   );
 }
 
@@ -482,11 +500,13 @@ function ActionIconButton({
   icon,
   label,
   color,
+  hoverBg,
   onPress,
 }: {
   readonly icon: string;
   readonly label: string;
   readonly color: string;
+  readonly hoverBg: string;
   readonly onPress: () => void;
 }) {
   return (
@@ -495,7 +515,10 @@ function ActionIconButton({
       accessibilityLabel={label}
       hitSlop={4}
       onPress={onPress}
-      style={iconButtonStyle}
+      style={({ pressed }) => [
+        iconButtonStyle,
+        pressed ? { backgroundColor: hoverBg, opacity: 0.8 } : null,
+      ]}
     >
       <Icon name={icon} size={13} color={color} />
     </Pressable>
@@ -506,6 +529,13 @@ const titleLineStyle = {
   flexDirection: "row",
   alignItems: "center",
   minHeight: 20,
+} as const;
+
+const titlePressAreaStyle = {
+  flexDirection: "row",
+  alignItems: "center",
+  flex: 1,
+  minWidth: 0,
 } as const;
 
 const trailingMetaStyle = {

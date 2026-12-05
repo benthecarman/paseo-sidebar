@@ -4,6 +4,7 @@ import { parseGitHubUrl } from "./github-url";
 export const STATE_META_KEY = "paseo-sidebar.state";
 export const SNOOZE_META_KEY = "paseo-sidebar.snooze";
 export const PR_META_KEY = "paseo-sidebar.pr";
+export const ICON_META_KEY = "paseo-sidebar.icon";
 
 export const GitHubTargetSchema = z.object({
   kind: z.enum(["pr", "issue"]),
@@ -152,6 +153,30 @@ export function readWorkspacePr(
   if (!raw || typeof raw !== "object") return null;
   const parsed = WorkspacePrSummarySchema.safeParse(raw);
   return parsed.success ? parsed.data : null;
+}
+
+export const ProjectIconSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("svg"), rev: z.string(), svg: z.string() }),
+  z.object({ kind: z.literal("image"), rev: z.string(), dataUri: z.string() }),
+]);
+export type ProjectIconPayload = z.infer<typeof ProjectIconSchema>;
+
+export function readWorkspaceProjectIcon(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): ProjectIconPayload | null {
+  const raw = metadata?.[ICON_META_KEY];
+  if (!raw || typeof raw !== "object") return null;
+  const parsed = ProjectIconSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export function projectIconsEqual(
+  a: ProjectIconPayload | null,
+  b: ProjectIconPayload | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.kind === b.kind && a.rev === b.rev;
 }
 
 export function prSummariesEqual(

@@ -13,8 +13,6 @@ export const sidebarLayoutSettings = defineSettings({
   scope: "device",
   version: 1,
   schema: z.object({
-    showWorkingShelf: z.boolean().default(false),
-    hideProjectName: z.boolean().default(false),
     collapsedShelves: z
       .object({
         working: z.boolean().default(true),

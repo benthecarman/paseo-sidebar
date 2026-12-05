@@ -681,15 +681,25 @@ describe("ProjectIconStore", () => {
       await writeFile(join(paseoHome, "projects", "icons", `${hash}.bin`), pngBytes);
 
       const store = new ProjectIconStore(paseoHome);
-      const icons = await store.resolveMany([
-        { projectId: "proj-auto", rootPath: repoDir, customIconRevision: null },
-        { projectId: customProjectId, rootPath: "/nonexistent", customIconRevision: "rev-1" },
-      ]);
+      const autoIcon = await store.resolve({
+        projectId: "proj-auto",
+        rootPath: repoDir,
+        customIconRevision: null,
+      });
+      const customIcon = await store.resolve({
+        projectId: customProjectId,
+        rootPath: "/nonexistent",
+        customIconRevision: "rev-1",
+      });
 
-      expect(icons["proj-auto"]).toEqual({ kind: "svg", svg: svgMarkup });
-      expect(icons[customProjectId]?.kind).toBe("image");
-      if (icons[customProjectId]?.kind === "image") {
-        expect(icons[customProjectId].dataUri.startsWith("data:image/png;base64,")).toBe(true);
+      expect(autoIcon?.kind).toBe("svg");
+      if (autoIcon?.kind === "svg") {
+        expect(autoIcon.svg).toBe(svgMarkup);
+        expect(autoIcon.rev.length).toBeGreaterThan(0);
+      }
+      expect(customIcon?.kind).toBe("image");
+      if (customIcon?.kind === "image") {
+        expect(customIcon.dataUri.startsWith("data:image/png;base64,")).toBe(true);
       }
     } finally {
       await rm(tempRoot, { recursive: true, force: true });

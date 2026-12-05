@@ -2,10 +2,13 @@ import { createHash } from "node:crypto";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, join } from "node:path";
-import type { ProjectIconPayload } from "../shared/rpc";
+import { execCommand } from "@getpaseo/plugin/server";
+import type { ProjectIconPayload } from "../shared/metadata";
 
 const MAX_AUTO_ICON_BYTES = 64 * 1024;
 const MAX_CUSTOM_ICON_BYTES = 512 * 1024;
+const RESIZE_THRESHOLD_BYTES = 6 * 1024;
+const MAX_METADATA_ICON_BYTES = 24 * 1024;
 
 const ICON_PATTERNS = [
   "favicon.svg",
@@ -46,6 +49,10 @@ function customIconCachePath(paseoHome: string, projectId: string): string {
   return join(paseoHome, "projects", "icons", `${key}.bin`);
 }
 
+function shortRev(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex").slice(0, 16);
+}
+
 function detectImageMime(buf: Buffer): string | null {
   if (
     buf.length >= 8 &&
@@ -77,18 +84,47 @@ function detectImageMime(buf: Buffer): string | null {
   return null;
 }
 
-function bufferToPayload(buf: Buffer, maxBytes: number): ProjectIconPayload | null {
-  if (buf.length === 0 || buf.length > maxBytes) return null;
+async function maybeShrinkRasterFile(filePath: string, originalBuf: Buffer): Promise<Buffer> {
+  if (originalBuf.length <= RESIZE_THRESHOLD_BYTES) return originalBuf;
+  try {
+    const { stdout } = await execCommand(
+      "magick",
+      [filePath, "-resize", "48x48>", "-strip", "PNG:-"],
+      { encoding: "base64", timeout: 5_000, maxBuffer: 512 * 1024 },
+    );
+    const resized = Buffer.from(stdout, "base64");
+    if (resized.length > 0 && resized.length < originalBuf.length && detectImageMime(resized) === "image/png") {
+      return resized;
+    }
+  } catch {
+    // magick not installed or unsupported input; fall back to original bytes.
+  }
+  return originalBuf;
+}
+
+async function fileBufferToPayload(
+  filePath: string,
+  buf: Buffer,
+  maxInputBytes: number,
+): Promise<ProjectIconPayload | null> {
+  if (buf.length === 0 || buf.length > maxInputBytes) return null;
   const mime = detectImageMime(buf);
   if (!mime) return null;
+
   if (mime === "image/svg+xml") {
+    if (buf.length > MAX_METADATA_ICON_BYTES) return null;
     const svg = buf.toString("utf8").trim();
     if (!svg.includes("<svg")) return null;
-    return { kind: "svg", svg };
+    return { kind: "svg", rev: shortRev(buf), svg };
   }
+
+  const finalBuf = await maybeShrinkRasterFile(filePath, buf);
+  if (finalBuf.length > MAX_METADATA_ICON_BYTES) return null;
+  const finalMime = detectImageMime(finalBuf) ?? mime;
   return {
     kind: "image",
-    dataUri: `data:${mime};base64,${buf.toString("base64")}`,
+    rev: shortRev(buf),
+    dataUri: `data:${finalMime};base64,${finalBuf.toString("base64")}`,
   };
 }
 
@@ -125,7 +161,7 @@ async function findIconInDirectory(dir: string): Promise<ProjectIconPayload | nu
       const info = await stat(fullPath);
       if (!info.isFile() || info.size === 0 || info.size > MAX_AUTO_ICON_BYTES) continue;
       const buf = await readFile(fullPath);
-      const payload = bufferToPayload(buf, MAX_AUTO_ICON_BYTES);
+      const payload = await fileBufferToPayload(fullPath, buf, MAX_AUTO_ICON_BYTES);
       if (payload) return payload;
     } catch {
       continue;
@@ -145,7 +181,6 @@ async function discoverAutomaticProjectIcon(rootPath: string): Promise<ProjectIc
     if (found) return found;
   }
 
-  // Check monorepo packages/ and apps/ subdirs (one level deep, matching Paseo).
   for (const mono of MONOREPO_DIRS) {
     const monoRoot = join(rootPath, mono);
     let children: string[];
@@ -178,32 +213,19 @@ export class ProjectIconStore {
     }
 
     let resolved: ProjectIconPayload | null = null;
-    if (target.customIconRevision) {
-      try {
-        const bytes = await readFile(customIconCachePath(this.paseoHome, target.projectId));
-        resolved = bufferToPayload(bytes, MAX_CUSTOM_ICON_BYTES);
-      } catch {
-        resolved = null;
-      }
-    } else if (target.rootPath) {
+    const customPath = customIconCachePath(this.paseoHome, target.projectId);
+    try {
+      const bytes = await readFile(customPath);
+      resolved = await fileBufferToPayload(customPath, bytes, MAX_CUSTOM_ICON_BYTES);
+    } catch {
+      resolved = null;
+    }
+
+    if (!resolved && target.rootPath) {
       resolved = await discoverAutomaticProjectIcon(target.rootPath);
     }
 
     this.cache.set(cacheKey, resolved);
     return resolved;
-  }
-
-  async resolveMany(
-    targets: ReadonlyArray<ProjectIconTarget>,
-  ): Promise<Record<string, ProjectIconPayload>> {
-    const out: Record<string, ProjectIconPayload> = {};
-    const seen = new Set<string>();
-    for (const target of targets) {
-      if (seen.has(target.projectId)) continue;
-      seen.add(target.projectId);
-      const icon = await this.resolve(target);
-      if (icon) out[target.projectId] = icon;
-    }
-    return out;
   }
 }

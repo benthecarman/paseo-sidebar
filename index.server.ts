@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { checkGitHubAuthRpc, ensureMonitorRpc, projectIconsRpc } from "./shared/rpc";
+import { checkGitHubAuthRpc, ensureMonitorRpc } from "./shared/rpc";
 import { DEFAULT_HOST_SETTINGS, sidebarHostSettings } from "./shared/settings";
 import { GitHubAuthStore } from "./server/github-auth";
 import { logError } from "./server/runtime-globals";
@@ -47,11 +47,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(ensureMonitorRpc, async (_input, { paseo }) => {
     ensureMonitor(paseo);
     return { started: true };
-  });
-
-  server.handle(projectIconsRpc, async (_input, { paseo }) => {
-    const icons = await ensureMonitor(paseo).resolveProjectIcons();
-    return { icons };
   });
 
   server.handle(checkGitHubAuthRpc, async ({ host }, { paseo }) => {

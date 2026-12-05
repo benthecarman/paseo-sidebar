@@ -4,15 +4,19 @@ type PaseoApi = PluginHandlerContext["paseo"];
 type PaseoWorkspace = Awaited<ReturnType<PaseoApi["workspaces"]["list"]>>["entries"][number];
 import { parseGitHubUrl } from "../shared/github-url";
 import {
+  ICON_META_KEY,
   PR_META_KEY,
+  projectIconsEqual,
   prSummariesEqual,
   readSidebarState,
   readWorkspacePr,
+  readWorkspaceProjectIcon,
   readWorkspaceSnooze,
   SNOOZE_META_KEY,
   STATE_META_KEY,
   type GitHubSnooze,
   type GitHubTarget,
+  type ProjectIconPayload,
   type SettledReason,
   type WokeInfo,
   type WorkspacePrSummary,
@@ -36,9 +40,8 @@ import {
   toProbeMemoryState,
   type ProbeMemoryState,
 } from "./github-watcher";
-import type { ProjectIconPayload } from "../shared/rpc";
 import { normalizeRuntimePrSummary } from "./pr-sync";
-import { ProjectIconStore, type ProjectIconTarget } from "./project-icons";
+import { ProjectIconStore } from "./project-icons";
 import { cancelTimer, logError, scheduleTimer, type TimerHandle } from "./runtime-globals";
 
 const MAX_TIMER_SLEEP_MS = 60 * 60_000;
@@ -78,37 +81,42 @@ export class WorkspaceMonitor {
     return this.settings;
   }
 
-  async resolveProjectIcons(): Promise<Record<string, ProjectIconPayload>> {
-    const targets: ProjectIconTarget[] = [];
-    const seen = new Set<string>();
+  private pickRepresentativeWorkspaceIdForProject(projectId: string): string | null {
+    let bestId: string | null = null;
     for (const ws of this.workspaces.values()) {
-      if (ws.background || ws.archivingAt != null) continue;
-      if (seen.has(ws.projectId)) continue;
-      seen.add(ws.projectId);
-      targets.push({
-        projectId: ws.projectId,
-        rootPath: ws.projectRootPath,
-        customIconRevision: ws.projectCustomIconRevision ?? null,
-      });
+      if (ws.background || ws.archivingAt != null || ws.projectId !== projectId) continue;
+      if (bestId === null || ws.id < bestId) bestId = ws.id;
     }
-    if (targets.length === 0) {
-      try {
-        const listed = await this.paseo.workspaces.list();
-        for (const ws of listed.entries) {
-          if (ws.background || ws.archivingAt != null) continue;
-          if (seen.has(ws.projectId)) continue;
-          seen.add(ws.projectId);
-          targets.push({
-            projectId: ws.projectId,
-            rootPath: ws.projectRootPath,
-            customIconRevision: ws.projectCustomIconRevision ?? null,
-          });
-        }
-      } catch {
-        // Ignore; return empty icons if directory isn't ready yet.
+    return bestId;
+  }
+
+  private async syncProjectIconForProject(projectId: string): Promise<void> {
+    if (this.disposed) return;
+    const repId = this.pickRepresentativeWorkspaceIdForProject(projectId);
+    if (!repId) return;
+    const rep = this.workspaces.get(repId);
+    if (!rep) return;
+
+    const icon: ProjectIconPayload | null = await this.projectIconStore.resolve({
+      projectId: rep.projectId,
+      rootPath: rep.projectRootPath,
+      customIconRevision: rep.projectCustomIconRevision ?? null,
+    });
+
+    const currentIcon = readWorkspaceProjectIcon(rep.metadata);
+    if (!projectIconsEqual(currentIcon, icon)) {
+      await this.safeSetMetadata(rep.id, { [ICON_META_KEY]: icon });
+    }
+
+    // Keep icon stored on ONLY the single representative workspace per project to avoid duplication.
+    for (const ws of this.workspaces.values()) {
+      if (ws.id === repId || ws.projectId !== projectId || ws.background || ws.archivingAt != null) {
+        continue;
+      }
+      if (readWorkspaceProjectIcon(ws.metadata) !== null) {
+        await this.safeSetMetadata(ws.id, { [ICON_META_KEY]: null });
       }
     }
-    return this.projectIconStore.resolveMany(targets);
   }
 
   async start(): Promise<void> {
@@ -163,10 +171,14 @@ export class WorkspaceMonitor {
   }
 
   private onWorkspaceRemoved(workspaceId: string): void {
+    const removed = this.workspaces.get(workspaceId);
     this.workspaces.delete(workspaceId);
     this.probeMemory.delete(workspaceId);
     this.lastCheckRequestHandled.delete(workspaceId);
     this.branchResolver.clearForWorkspace(workspaceId);
+    if (removed) {
+      void this.syncProjectIconForProject(removed.projectId);
+    }
     this.scheduleGitHubPoll();
     this.scheduleTimeWake();
   }
@@ -179,6 +191,7 @@ export class WorkspaceMonitor {
     }
 
     void this.syncWorkspacePrMetadata(workspace);
+    void this.syncProjectIconForProject(workspace.projectId);
 
     const snooze = readWorkspaceSnooze(workspace.metadata);
     if (!snooze || !snooze.github) {
@@ -200,10 +213,15 @@ export class WorkspaceMonitor {
   }
 
   private async runStartupSync(): Promise<void> {
+    const syncedProjects = new Set<string>();
     for (const workspace of this.workspaces.values()) {
       if (this.disposed) return;
       if (workspace.background || workspace.archivingAt != null) continue;
       await this.syncWorkspacePrMetadata(workspace);
+      if (!syncedProjects.has(workspace.projectId)) {
+        syncedProjects.add(workspace.projectId);
+        await this.syncProjectIconForProject(workspace.projectId);
+      }
       const snooze = readWorkspaceSnooze(workspace.metadata);
       if (snooze?.github && snooze.github.status === "pending_baseline" && !snooze.github.baseline) {
         await this.captureBaselineForWorkspace(workspace.id);

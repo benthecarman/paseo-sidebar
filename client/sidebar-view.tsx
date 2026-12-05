@@ -9,17 +9,17 @@ import {
   type PluginSidebarViewProps,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useQuery } from "@tanstack/react-query";
+import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   readSidebarState,
   readWorkspacePr,
-  readWorkspaceSnooze,
+  readWorkspaceProjectIcon,
   resolveEffectiveGitHubTarget,
+  type ProjectIconPayload,
 } from "../shared/metadata";
-import { ensureMonitorRpc, projectIconsRpc, type ProjectIconPayload } from "../shared/rpc";
+import { ensureMonitorRpc } from "../shared/rpc";
 import { classifyWorkspaces, type ClassifiedWorkspace, type SidebarSection } from "../shared/sections";
 import {
   DEFAULT_HOST_SETTINGS,
@@ -57,7 +57,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const paseo = usePaseo();
   const toast = useToast();
   const ensureMonitor = useRpc(ensureMonitorRpc);
-  const fetchProjectIcons = useRpc(projectIconsRpc);
   const hosts = useHosts();
   const layoutSettings = useSettings(sidebarLayoutSettings);
   const hostSettings = useSettings(sidebarHostSettings);
@@ -77,8 +76,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     where: (ws) => !ws.background && ws.archivingAt === null,
   });
 
-  // Collect snapshots cleanly via a ref-keyed snapshot reader component or map.
-  // Because `useWorkspaces` returns refs only, we subscribe cleanly through our collector.
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [settledLimit, setSettledLimit] = useState(SETTLED_PAGE_SIZE);
   const [undoEntry, setUndoEntry] = useState<UndoEntry | null>(null);
@@ -104,47 +101,28 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
 
   const hostLabelsById = useMemo(() => {
     const map = new Map<string, string>();
-    if (hosts.length <= 1) return map;
     for (const host of hosts) {
       map.set(host.serverId, host.label);
     }
     return map;
   }, [hosts]);
 
-  const updateLayout = useCallback(
-    (updater: (current: typeof layoutValues) => typeof layoutValues) => {
+  const toggleShelf = useCallback(
+    (shelf: "working" | "snoozed" | "settled") => {
       if (layoutSettings.status !== "ready") return;
-      void layoutSettings.save(updater(layoutSettings.values), layoutSettings.revision);
+      void layoutSettings.save(
+        {
+          ...layoutSettings.values,
+          collapsedShelves: {
+            ...layoutSettings.values.collapsedShelves,
+            [shelf]: !layoutSettings.values.collapsedShelves[shelf],
+          },
+        },
+        layoutSettings.revision,
+      );
     },
     [layoutSettings],
   );
-
-  const toggleShelf = useCallback(
-    (shelf: "working" | "snoozed" | "settled") => {
-      updateLayout((current) => ({
-        ...current,
-        collapsedShelves: {
-          ...current.collapsedShelves,
-          [shelf]: !current.collapsedShelves[shelf],
-        },
-      }));
-    },
-    [updateLayout],
-  );
-
-  const toggleWorkingShelfEnabled = useCallback(() => {
-    updateLayout((current) => ({
-      ...current,
-      showWorkingShelf: !current.showWorkingShelf,
-    }));
-  }, [updateLayout]);
-
-  const toggleShowProjectName = useCallback(() => {
-    updateLayout((current) => ({
-      ...current,
-      hideProjectName: !current.hideProjectName,
-    }));
-  }, [updateLayout]);
 
   return (
     <WorkspaceSnapshotsBridge
@@ -154,7 +132,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           view={view}
           paseo={paseo}
           toast={toast}
-          fetchProjectIcons={fetchProjectIcons}
           snapshots={snapshots}
           nowMs={nowMs}
           setNowMs={setNowMs}
@@ -173,18 +150,12 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           linkTargetRef={linkTargetRef}
           setLinkTargetRef={setLinkTargetRef}
           toggleShelf={toggleShelf}
-          toggleWorkingShelfEnabled={toggleWorkingShelfEnabled}
-          toggleShowProjectName={toggleShowProjectName}
         />
       )}
     />
   );
 }
 
-/**
- * Subscribe to workspace snapshots cleanly through Paseo's ref hooks without
- * violating React's rules of hooks.
- */
 function WorkspaceSnapshotsBridge({
   refs,
   render,
@@ -247,7 +218,6 @@ function InboxSidebarBody({
   view,
   paseo,
   toast,
-  fetchProjectIcons,
   snapshots,
   nowMs,
   setNowMs,
@@ -266,13 +236,10 @@ function InboxSidebarBody({
   linkTargetRef,
   setLinkTargetRef,
   toggleShelf,
-  toggleWorkingShelfEnabled,
-  toggleShowProjectName,
 }: {
   readonly view: PluginSidebarViewProps;
   readonly paseo: ReturnType<typeof usePaseo>;
   readonly toast: ReturnType<typeof useToast>;
-  readonly fetchProjectIcons: (input: Record<string, never>) => Promise<{ icons: Record<string, ProjectIconPayload> }>;
   readonly snapshots: ReadonlyArray<PluginWorkspaceSnapshot>;
   readonly nowMs: number;
   readonly setNowMs: (ms: number) => void;
@@ -291,30 +258,39 @@ function InboxSidebarBody({
   readonly linkTargetRef: WorkspaceRef | null;
   readonly setLinkTargetRef: (ref: WorkspaceRef | null) => void;
   readonly toggleShelf: (shelf: "working" | "snoozed" | "settled") => void;
-  readonly toggleWorkingShelfEnabled: () => void;
-  readonly toggleShowProjectName: () => void;
 }) {
-  const projectIdsKey = useMemo(() => {
-    const ids = Array.from(new Set(snapshots.map((s) => s.projectId))).sort();
-    return ids.join(",");
+  // Multi-host safe project icon map: each host's daemon stores a compact icon once per project
+  // in workspace metadata, so icons work across every connected host with zero RPC flicker.
+  const projectIconByKey = useMemo(() => {
+    const map = new Map<string, ProjectIconPayload>();
+    for (const snap of snapshots) {
+      const key = `${snap.hostId}:${snap.projectId}`;
+      if (map.has(key)) continue;
+      const icon = readWorkspaceProjectIcon(snap.metadata);
+      if (icon) map.set(key, icon);
+    }
+    return map;
   }, [snapshots]);
 
-  const projectIconsQuery = useQuery({
-    queryKey: ["paseo-sidebar.project-icons", projectIdsKey],
-    queryFn: () => fetchProjectIcons({}),
-    enabled: projectIdsKey.length > 0,
-    staleTime: 5 * 60_000,
-  });
-  const projectIcons = projectIconsQuery.data?.icons ?? null;
+  // Only show host badge on rows when visible workspaces actually span multiple hosts.
+  const showHostLabels = useMemo(() => {
+    const seen = new Set<string>();
+    for (const snap of snapshots) {
+      seen.add(snap.hostId);
+      if (seen.size > 1) return true;
+    }
+    return false;
+  }, [snapshots]);
 
+  // Working shelf is always enabled below Active.
   const buckets = useMemo(
     () =>
       classifyWorkspaces(snapshots, {
         nowMs,
-        showWorkingShelf: layoutValues.showWorkingShelf,
+        showWorkingShelf: true,
         wakeOnAgentAttention: hostValues.wakeOnAgentAttention,
       }),
-    [snapshots, nowMs, layoutValues.showWorkingShelf, hostValues.wakeOnAgentAttention],
+    [snapshots, nowMs, hostValues.wakeOnAgentAttention],
   );
 
   // Zero-idle exact wake scheduler: only sets a single setTimeout aimed at the soonest snoozedUntil.
@@ -426,31 +402,22 @@ function InboxSidebarBody({
   const menuPr = menuEntry ? readWorkspacePr(menuEntry.snapshot.metadata) : null;
   const menuDetectedTarget = menuEntry ? resolveEffectiveGitHubTarget(menuEntry.state, menuPr) : null;
 
-  const menuSectionList =
-    menuEntry && (menuEntry.section === "pinned" || menuEntry.section === "active")
-      ? buckets[menuEntry.section]
-      : [];
+  const menuSectionList = menuEntry?.section === "pinned" ? buckets.pinned : [];
   const menuIndex = menuEntry
     ? menuSectionList.findIndex((item) => item.snapshot.ref.key === menuEntry.snapshot.ref.key)
     : -1;
-  const canReorderMenuSection =
-    menuEntry !== null &&
-    (menuEntry.section === "pinned" ||
-      (menuEntry.section === "active" && !layoutValues.showWorkingShelf));
+  const canReorderMenuSection = menuEntry?.section === "pinned";
 
   const visibleSettled = buckets.settled.slice(0, settledLimit);
   const remainingSettled = buckets.settled.length - visibleSettled.length;
-
-  const showProjectName = !layoutValues.hideProjectName;
 
   const renderRow = (item: ClassifiedWorkspace, section: SidebarSection) => (
     <WorkspaceRow
       key={item.snapshot.ref.key}
       reference={item.snapshot.ref}
       section={section}
-      hostLabel={hostLabelsById.get(item.snapshot.hostId) ?? null}
-      projectIcon={projectIcons?.[item.snapshot.projectId] ?? null}
-      showProjectName={showProjectName}
+      hostLabel={showHostLabels ? (hostLabelsById.get(item.snapshot.hostId) ?? null) : null}
+      projectIcon={projectIconByKey.get(`${item.snapshot.hostId}:${item.snapshot.projectId}`) ?? null}
       view={view}
       callbacks={callbacks}
     />
@@ -458,79 +425,7 @@ function InboxSidebarBody({
 
   return (
     <View style={{ flex: 1 }}>
-      {/* Minimal top utility strip */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          paddingHorizontal: 10,
-          paddingVertical: 5,
-          borderBottomWidth: 1,
-          borderBottomColor: colors.border,
-        }}
-      >
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-          Inbox
-          {buckets.pinned.length + buckets.active.length > 0
-            ? ` · ${buckets.pinned.length + buckets.active.length}`
-            : ""}
-        </Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={
-              layoutValues.showWorkingShelf
-                ? "Unfold working workspaces into Active"
-                : "Fold working workspaces into Working shelf"
-            }
-            onPress={toggleWorkingShelfEnabled}
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              paddingHorizontal: 6,
-              paddingVertical: 3,
-              borderRadius: 4,
-              backgroundColor: layoutValues.showWorkingShelf ? colors.surface2 : "transparent",
-            }}
-          >
-            <Icon
-              name="Layers"
-              size={12}
-              color={layoutValues.showWorkingShelf ? colors.accent : colors.foregroundMuted}
-            />
-            <Text
-              style={{
-                color: layoutValues.showWorkingShelf ? colors.accent : colors.foregroundMuted,
-                fontSize: 11,
-              }}
-            >
-              Working
-            </Text>
-          </Pressable>
-
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={showProjectName ? "Hide project names" : "Show project names"}
-            onPress={toggleShowProjectName}
-            style={{
-              paddingHorizontal: 6,
-              paddingVertical: 3,
-              borderRadius: 4,
-              backgroundColor: showProjectName ? colors.surface2 : "transparent",
-            }}
-          >
-            <Icon
-              name="Folder"
-              size={12}
-              color={showProjectName ? colors.accent : colors.foregroundMuted}
-            />
-          </Pressable>
-        </View>
-      </View>
-
-      {/* Inline 5-second Undo banner */}
+      {/* Inline 5-second Undo banner (only visible briefly after an action) */}
       {undoEntry ? (
         <View
           style={{
@@ -597,8 +492,8 @@ function InboxSidebarBody({
           </Text>
         ) : null}
 
-        {/* 3. Working (optional collapsible shelf) */}
-        {layoutValues.showWorkingShelf && buckets.working.length > 0 ? (
+        {/* 3. Working (always below Active, collapsible) */}
+        {buckets.working.length > 0 ? (
           <View style={{ marginTop: 8 }}>
             <ShelfHeader
               title="Working"
@@ -701,13 +596,15 @@ function InboxSidebarBody({
         }}
       />
 
-      {/* Row action menu modal */}
+      {/* Row action / right-click context menu modal */}
       <WorkspaceMenuModal
         open={menuEntry !== null}
         onOpenChange={(open) => {
           if (!open) setMenuTargetRef(null);
         }}
         workspaceTitle={menuEntry ? (menuEntry.snapshot.title ?? menuEntry.snapshot.name) : ""}
+        branch={menuEntry?.snapshot.branch ?? null}
+        directory={menuEntry?.snapshot.directory ?? ""}
         section={menuEntry?.section ?? "active"}
         isPinned={menuEntry?.snapshot.pinnedAt !== null}
         canMoveUp={canReorderMenuSection && menuIndex > 0}
@@ -730,19 +627,15 @@ function InboxSidebarBody({
           );
         }}
         onMoveUp={() => {
-          if (!menuEntry || (menuEntry.section !== "pinned" && menuEntry.section !== "active")) {
-            return;
-          }
+          if (!menuEntry || menuEntry.section !== "pinned") return;
           void runAction(() =>
-            moveWorkspaceInSection(paseo, menuSectionList, menuEntry.section as "pinned" | "active", menuIndex, -1),
+            moveWorkspaceInSection(paseo, menuSectionList, "pinned", menuIndex, -1),
           );
         }}
         onMoveDown={() => {
-          if (!menuEntry || (menuEntry.section !== "pinned" && menuEntry.section !== "active")) {
-            return;
-          }
+          if (!menuEntry || menuEntry.section !== "pinned") return;
           void runAction(() =>
-            moveWorkspaceInSection(paseo, menuSectionList, menuEntry.section as "pinned" | "active", menuIndex, 1),
+            moveWorkspaceInSection(paseo, menuSectionList, "pinned", menuIndex, 1),
           );
         }}
         onQuickGitHubSnooze={() => {
@@ -826,6 +719,27 @@ function InboxSidebarBody({
         onOpenLinkModal={() => {
           if (menuEntry) setLinkTargetRef(menuEntry.snapshot.ref);
         }}
+        onRename={async (nextTitle) => {
+          if (!menuEntry) return;
+          await runAction(async () => {
+            await paseo.workspaces.ref(menuEntry.snapshot.ref).setTitle(nextTitle);
+            toast.show(nextTitle ? `Renamed to "${nextTitle}"` : "Reset title to branch name");
+          });
+        }}
+        onCopyBranch={() => {
+          const branch = menuEntry?.snapshot.branch;
+          if (!branch) return;
+          void copyText(branch)
+            .then(() => toast.show(`Copied branch "${branch}"`))
+            .catch(() => toast.error("Could not copy branch name"));
+        }}
+        onCopyPath={() => {
+          const dir = menuEntry?.snapshot.directory;
+          if (!dir) return;
+          void copyText(dir)
+            .then(() => toast.show("Copied workspace path"))
+            .catch(() => toast.error("Could not copy workspace path"));
+        }}
         onArchive={() => {
           if (!menuEntry) return;
           void runAction(async () => {
@@ -848,7 +762,11 @@ function InboxSidebarBody({
         onSave={async (target) => {
           if (!linkEntry) return;
           await setManualGitHubTarget(paseo, linkEntry.snapshot.ref, linkEntry.state, target);
-          toast.show(target ? `Linked ${target.kind === "pr" ? "PR" : "Issue"} #${target.number}` : "Restored PR auto-detection");
+          toast.show(
+            target
+              ? `Linked ${target.kind === "pr" ? "PR" : "Issue"} #${target.number}`
+              : "Restored PR auto-detection",
+          );
         }}
       />
     </View>
