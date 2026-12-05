@@ -1,6 +1,8 @@
 {
   "id": "paseo-sidebar",
   "name": "Better Sidebar",
+  "description": "Inbox-style sidebar with Pinned, Active, Working, Snoozed (until GitHub activity), and Settled shelves.",
+  "icon": "assets/icon.png",
   "media": [],
   "requirements": {
     "paseo": ">=0.19.2"
