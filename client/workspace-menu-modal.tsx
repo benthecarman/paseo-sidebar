@@ -100,16 +100,20 @@ export function WorkspaceMenuModal({
   const [submenuHeight, setSubmenuHeight] = useState(210);
   const [snoozeRowTop, setSnoozeRowTop] = useState(32);
   const [snoozeSubmenuOpen, setSnoozeSubmenuOpen] = useState(false);
+  const [prevOpen, setPrevOpen] = useState(open);
+  const [activeTitle, setActiveTitle] = useState(workspaceTitle);
   const renameInputRef = useRef<ComponentRef<typeof TextInput>>(null);
 
-  useEffect(() => {
+  if (open !== prevOpen) {
+    setPrevOpen(open);
     if (open) {
       setConfirmArchive(false);
       setRenaming(false);
       setTitleDraft(workspaceTitle);
+      setActiveTitle(workspaceTitle);
       setSnoozeSubmenuOpen(false);
     }
-  }, [open, workspaceTitle]);
+  }
 
   useEffect(() => {
     if (!open || !renaming) return;
@@ -141,7 +145,9 @@ export function WorkspaceMenuModal({
   }, [onOpenChange, onRename, titleDraft]);
 
   const close = useCallback(() => onOpenChange(false), [onOpenChange]);
-  const useFloatingMenu = open && !renaming && !compact && Platform.OS === "web" && anchor !== null;
+  const isDesktopWeb = !compact && Platform.OS === "web";
+  const isDesktopFloating = isDesktopWeb && anchor !== null;
+  const useFloatingMenu = open && !renaming && isDesktopFloating;
   useWebMenuDismiss(useFloatingMenu, close);
 
   const timePresets = useMemo(() => (open ? resolveSnoozePresets(new Date()) : []), [open]);
@@ -481,10 +487,15 @@ export function WorkspaceMenuModal({
     );
   }
 
+  // On desktop/web, don't mount the sheet Modal at all unless Rename is active (or animating closed).
+  if (isDesktopWeb && !renaming && (!open || anchor !== null)) {
+    return null;
+  }
+
   // Rename dialog or mobile/compact sheet
   return (
     <Modal
-      title={renaming ? `Rename — ${workspaceTitle}` : workspaceTitle}
+      title={renaming ? `Rename — ${activeTitle}` : activeTitle}
       open={open}
       onOpenChange={onOpenChange}
     >
@@ -519,8 +530,11 @@ export function WorkspaceMenuModal({
               <Pressable
                 accessibilityRole="button"
                 onPress={() => {
-                  setRenaming(false);
-                  if (!compact && Platform.OS === "web") onOpenChange(false);
+                  if (isDesktopWeb) {
+                    onOpenChange(false);
+                  } else {
+                    setRenaming(false);
+                  }
                 }}
                 style={{
                   paddingHorizontal: 12,
