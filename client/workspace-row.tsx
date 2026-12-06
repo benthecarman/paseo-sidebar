@@ -15,6 +15,7 @@ import {
   type WorkspacePrSummary,
 } from "../shared/metadata";
 import { shouldRecedeWorkspace, type SidebarSection } from "../shared/sections";
+import { DEFAULT_CARD_DISPLAY, type CardDisplaySettings } from "../shared/settings";
 import { RelativeAgeText, SnoozeBadgeText, WorkingDurationText } from "./time-labels";
 import {
   extractPressAnchor,
@@ -94,6 +95,7 @@ export function WorkspaceRow({
   section,
   hostLabel,
   projectIcon,
+  cardDisplay = DEFAULT_CARD_DISPLAY,
   heldWorking = false,
   view,
   callbacks,
@@ -102,6 +104,7 @@ export function WorkspaceRow({
   readonly section: SidebarSection;
   readonly hostLabel: string | null;
   readonly projectIcon: ProjectIconPayload | null;
+  readonly cardDisplay?: CardDisplaySettings;
   readonly heldWorking?: boolean;
   readonly view: PluginSidebarViewProps;
   readonly callbacks: WorkspaceRowCallbacks;
@@ -160,18 +163,22 @@ export function WorkspaceRow({
   const snoozeHasError = snooze?.github?.status === "error";
   const showQuickActions = !compact && hovered;
   const hasDiffStat =
-    row.diffStat !== null && (row.diffStat.additions > 0 || row.diffStat.deletions > 0);
+    cardDisplay.showDiffStat &&
+    row.diffStat !== null &&
+    (row.diffStat.additions > 0 || row.diffStat.deletions > 0);
 
   const regenMs = state.regenerateTitleRequestedAt
     ? Date.parse(state.regenerateTitleRequestedAt)
     : Number.NaN;
   const isRegeneratingTitle = Number.isFinite(regenMs) && Date.now() - regenMs < 90_000;
 
-  const shouldRecede = shouldRecedeWorkspace({
-    indicator: effectiveIndicator,
-    isWoke,
-    isSelected,
-  });
+  const shouldRecede =
+    cardDisplay.recedeWorkingRows &&
+    shouldRecedeWorkspace({
+      indicator: effectiveIndicator,
+      isWoke,
+      isSelected,
+    });
 
   // Row recession: working rows fade to ~70% at rest (restoring on hover),
   // and settled rows dim gently until hovered.
@@ -244,7 +251,7 @@ export function WorkspaceRow({
             onLongPress={() => handleOpenMenu(null)}
             style={slimPressAreaStyle}
           >
-            {projectIconElement}
+            {cardDisplay.showProjectIcon ? projectIconElement : null}
             <Text
               numberOfLines={1}
               style={{
@@ -261,7 +268,7 @@ export function WorkspaceRow({
             </Text>
           </Pressable>
 
-          {pr && !showQuickActions ? (
+          {cardDisplay.showPullRequest && pr && !showQuickActions ? (
             <Pressable
               accessibilityRole="link"
               accessibilityLabel={`Open pull request #${pr.number}`}
@@ -333,23 +340,23 @@ export function WorkspaceRow({
                   />
                 </View>
               ) : section === "hidden" ? (
-                effectiveIndicator === "running" ? (
+                cardDisplay.showStatusBadge && effectiveIndicator === "running" ? (
                   <View style={metaItemStyle}>
                     <Icon name="CircleDashed" size={11} color={colors.accent} />
                     <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 15 }}>Working</Text>
                   </View>
-                ) : effectiveIndicator === "needs_input" ? (
+                ) : cardDisplay.showStatusBadge && effectiveIndicator === "needs_input" ? (
                   <View style={metaItemStyle}>
                     <Icon name="MessageCircleQuestion" size={11} color={colors.statusWarning} />
                     <Text style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15 }}>Input</Text>
                   </View>
-                ) : (row.lastPromptAt ?? state.hiddenAt) ? (
+                ) : cardDisplay.showRelativeAge && (row.lastPromptAt ?? state.hiddenAt) ? (
                   <RelativeAgeText
                     isoTimestamp={(row.lastPromptAt ?? state.hiddenAt)!}
                     style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
                   />
                 ) : null
-              ) : section === "settled" && state.settledAt ? (
+              ) : section === "settled" && cardDisplay.showRelativeAge && state.settledAt ? (
                 <RelativeAgeText
                   isoTimestamp={state.settledAt}
                   style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
@@ -383,7 +390,7 @@ export function WorkspaceRow({
   }
 
   // ── Card row for Pinned & Active ──
-  const topStatus: {
+  const rawTopStatus: {
     readonly icon: string;
     readonly label: string;
     readonly color: string;
@@ -422,173 +429,209 @@ export function WorkspaceRow({
                 }
               : null;
 
-  const restingAgeIso = row.statusEnteredAt ?? row.lastPromptAt ?? row.createdAt;
+  const topStatus = cardDisplay.showStatusBadge ? rawTopStatus : null;
+  const restingAgeIso = cardDisplay.showRelativeAge
+    ? (row.statusEnteredAt ?? row.lastPromptAt ?? row.createdAt)
+    : null;
   const workingStartedAt = row.statusEnteredAt ?? row.lastPromptAt ?? row.createdAt;
 
+  const visibleProjectName = cardDisplay.showProjectName ? row.projectDisplayName : null;
+  const visibleHostLabel = cardDisplay.showHostLabel ? hostLabel : null;
+  const hasHeaderLeft =
+    cardDisplay.showProjectIcon ||
+    Boolean(visibleProjectName) ||
+    Boolean(visibleHostLabel) ||
+    section === "pinned";
+  const hasHeaderRight = Boolean(topStatus) || Boolean(restingAgeIso);
+  const showHeaderRow = hasHeaderLeft || hasHeaderRight;
+
   // Bottom meta: branch (flexible, truncates cleanly) on the left; PR/issue + diffstat fixed on the right.
-  const prVisual = pr ? prIconAndColor(pr, colors) : null;
-  const checks = pr ? checksMeta(pr.checksState, colors) : null;
+  const visibleBranch = cardDisplay.showBranch ? row.branch : null;
+  const visiblePr = cardDisplay.showPullRequest ? pr : null;
+  const visibleIssue =
+    cardDisplay.showPullRequest && !visiblePr && state.githubTarget?.kind === "issue"
+      ? state.githubTarget
+      : null;
+  const prVisual = visiblePr ? prIconAndColor(visiblePr, colors) : null;
+  const checks = visiblePr && cardDisplay.showPrChecks ? checksMeta(visiblePr.checksState, colors) : null;
   const hasBottomMeta =
-    Boolean(row.branch) ||
-    Boolean(pr) ||
-    Boolean(state.githubTarget && state.githubTarget.kind === "issue") ||
-    hasDiffStat;
+    Boolean(visibleBranch) || Boolean(visiblePr) || Boolean(visibleIssue) || hasDiffStat;
+
+  const quickActionsNode = (
+    <View style={quickActionsStyle}>
+      <ActionIconButton
+        icon="BellOff"
+        label={`Snooze ${row.title}`}
+        color={colors.foregroundMuted}
+        hoverBg={colors.surface2}
+        onPress={handleSnooze}
+      />
+      <ActionIconButton
+        icon="CheckCheck"
+        label={`Settle ${row.title}`}
+        color={colors.foregroundMuted}
+        hoverBg={colors.surface2}
+        onPress={handleSettle}
+      />
+      <ActionIconButton
+        icon="MoreHorizontal"
+        label={`Actions for ${row.title}`}
+        color={colors.foregroundMuted}
+        hoverBg={colors.surface2}
+        onPress={handleOpenMenuFromPress}
+      />
+    </View>
+  );
 
   return (
     <View {...webProps} style={rowContainerStyle}>
       {/* Line 1: Project icon + project name (+ host in multi-host) + Pin + SIBLING top-right status / hover actions */}
-      <View style={headerLineStyle}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`${row.title}${topStatus ? `, ${topStatus.label}` : ""}${row.projectDisplayName ? `, ${row.projectDisplayName}` : ""}`}
-          onPress={handleOpen}
-          onLongPress={() => handleOpenMenu(null)}
-          style={headerLeftPressStyle}
-        >
-          <View style={fixedIconWrapStyle}>{projectIconElement}</View>
-          {row.projectDisplayName ? (
-            <Text
-              numberOfLines={1}
-              style={{
-                color: colors.foregroundMuted,
-                fontSize: 11.5,
-                lineHeight: 16,
-                fontWeight: shouldRecede ? "400" : "500",
-                flexShrink: 1,
-                minWidth: 0,
-              }}
-            >
-              {row.projectDisplayName}
-            </Text>
-          ) : null}
-          {hostLabel ? (
-            <>
-              {row.projectDisplayName ? (
-                <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, opacity: 0.6 }}>
-                  ·
-                </Text>
-              ) : null}
+      {showHeaderRow ? (
+        <View style={headerLineStyle}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${row.title}${topStatus ? `, ${topStatus.label}` : ""}${visibleProjectName ? `, ${visibleProjectName}` : ""}`}
+            onPress={handleOpen}
+            onLongPress={() => handleOpenMenu(null)}
+            style={headerLeftPressStyle}
+          >
+            {cardDisplay.showProjectIcon ? (
+              <View style={fixedIconWrapStyle}>{projectIconElement}</View>
+            ) : null}
+            {visibleProjectName ? (
               <Text
                 numberOfLines={1}
                 style={{
                   color: colors.foregroundMuted,
-                  fontSize: 11,
+                  fontSize: 11.5,
                   lineHeight: 16,
-                  opacity: 0.75,
-                  flexShrink: 2,
+                  fontWeight: shouldRecede ? "400" : "500",
+                  flexShrink: 1,
                   minWidth: 0,
                 }}
               >
-                {hostLabel}
+                {visibleProjectName}
               </Text>
-            </>
-          ) : null}
-          {section === "pinned" ? (
-            <View style={fixedIconWrapStyle}>
-              <Icon name="Pin" size={11} color={colors.foregroundMuted} />
-            </View>
-          ) : null}
-        </Pressable>
-
-        {/* Sibling right slot: status label at rest, swaps to hover actions on hover */}
-        {showQuickActions ? (
-          <View style={quickActionsStyle}>
-            <ActionIconButton
-              icon="BellOff"
-              label={`Snooze ${row.title}`}
-              color={colors.foregroundMuted}
-              hoverBg={colors.surface2}
-              onPress={handleSnooze}
-            />
-            <ActionIconButton
-              icon="CheckCheck"
-              label={`Settle ${row.title}`}
-              color={colors.foregroundMuted}
-              hoverBg={colors.surface2}
-              onPress={handleSettle}
-            />
-            <ActionIconButton
-              icon="MoreHorizontal"
-              label={`Actions for ${row.title}`}
-              color={colors.foregroundMuted}
-              hoverBg={colors.surface2}
-              onPress={handleOpenMenuFromPress}
-            />
-          </View>
-        ) : (
-          <View style={trailingMetaStyle}>
-            {topStatus ? (
-              <Pressable accessibilityRole="button" onPress={handleOpen} style={statusPillStyle}>
-                <Icon name={topStatus.icon} size={13} color={topStatus.color} />
+            ) : null}
+            {visibleHostLabel ? (
+              <>
+                {visibleProjectName ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, opacity: 0.6 }}>
+                    ·
+                  </Text>
+                ) : null}
                 <Text
                   numberOfLines={1}
                   style={{
-                    color: topStatus.color,
-                    fontSize: 11.5,
+                    color: colors.foregroundMuted,
+                    fontSize: 11,
                     lineHeight: 16,
-                    fontWeight: "500",
+                    opacity: 0.75,
+                    flexShrink: 2,
+                    minWidth: 0,
                   }}
                 >
-                  {topStatus.label}
+                  {visibleHostLabel}
                 </Text>
-                {topStatus.showDuration ? (
-                  <WorkingDurationText
-                    startedAt={workingStartedAt}
+              </>
+            ) : null}
+            {section === "pinned" ? (
+              <View style={fixedIconWrapStyle}>
+                <Icon name="Pin" size={11} color={colors.foregroundMuted} />
+              </View>
+            ) : null}
+          </Pressable>
+
+          {/* Sibling right slot: status label at rest, swaps to hover actions on hover */}
+          {showQuickActions ? (
+            quickActionsNode
+          ) : (
+            <View style={trailingMetaStyle}>
+              {topStatus ? (
+                <Pressable accessibilityRole="button" onPress={handleOpen} style={statusPillStyle}>
+                  <Icon name={topStatus.icon} size={13} color={topStatus.color} />
+                  <Text
+                    numberOfLines={1}
                     style={{
                       color: topStatus.color,
                       fontSize: 11.5,
                       lineHeight: 16,
                       fontWeight: "500",
                     }}
-                  />
-                ) : null}
-              </Pressable>
-            ) : restingAgeIso ? (
-              <RelativeAgeText
-                isoTimestamp={restingAgeIso}
-                style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}
-              />
-            ) : null}
-            {compact ? (
-              <ActionIconButton
-                icon="MoreHorizontal"
-                label={`Actions for ${row.title}`}
-                color={colors.foregroundMuted}
-                hoverBg={colors.surface2}
-                onPress={handleOpenMenuFromPress}
-              />
-            ) : null}
-          </View>
-        )}
-      </View>
+                  >
+                    {topStatus.label}
+                  </Text>
+                  {topStatus.showDuration && cardDisplay.showWorkingDuration ? (
+                    <WorkingDurationText
+                      startedAt={workingStartedAt}
+                      style={{
+                        color: topStatus.color,
+                        fontSize: 11.5,
+                        lineHeight: 16,
+                        fontWeight: "500",
+                      }}
+                    />
+                  ) : null}
+                </Pressable>
+              ) : restingAgeIso ? (
+                <RelativeAgeText
+                  isoTimestamp={restingAgeIso}
+                  style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}
+                />
+              ) : null}
+              {compact ? (
+                <ActionIconButton
+                  icon="MoreHorizontal"
+                  label={`Actions for ${row.title}`}
+                  color={colors.foregroundMuted}
+                  hoverBg={colors.surface2}
+                  onPress={handleOpenMenuFromPress}
+                />
+              ) : null}
+            </View>
+          )}
+        </View>
+      ) : null}
 
-      {/* Line 2: Full-width workspace title */}
-      <Pressable
-        accessibilityRole="button"
-        onPress={handleOpen}
-        onLongPress={() => handleOpenMenu(null)}
-        style={titleRowStyle}
-      >
-        <Text
-          numberOfLines={1}
-          style={{
-            color: shouldRecede && !hovered ? colors.foregroundMuted : colors.foreground,
-            fontSize: 13,
-            lineHeight: 18,
-            fontWeight: shouldRecede ? "400" : "500",
-            opacity: isRegeneratingTitle ? 0.55 : 1,
-            flex: 1,
-            minWidth: 0,
-          }}
+      {/* Line 2: Full-width workspace title (with inline quick actions when header row is hidden) */}
+      <View style={showHeaderRow ? titleRowStyle : titleRowCompactStyle}>
+        <Pressable
+          accessibilityRole="button"
+          onPress={handleOpen}
+          onLongPress={() => handleOpenMenu(null)}
+          style={titlePressStyle}
         >
-          {row.title}
-        </Text>
-      </Pressable>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: shouldRecede && !hovered ? colors.foregroundMuted : colors.foreground,
+              fontSize: 13,
+              lineHeight: 18,
+              fontWeight: shouldRecede ? "400" : "500",
+              opacity: isRegeneratingTitle ? 0.55 : 1,
+              flex: 1,
+              minWidth: 0,
+            }}
+          >
+            {row.title}
+          </Text>
+        </Pressable>
+        {!showHeaderRow && showQuickActions ? quickActionsNode : null}
+        {!showHeaderRow && compact ? (
+          <ActionIconButton
+            icon="MoreHorizontal"
+            label={`Actions for ${row.title}`}
+            color={colors.foregroundMuted}
+            hoverBg={colors.surface2}
+            onPress={handleOpenMenuFromPress}
+          />
+        ) : null}
+      </View>
 
       {/* Line 3: Branch (left, truncates cleanly) + PR/checks/review + diffstat (right, never squished) */}
       {hasBottomMeta ? (
         <View style={bottomMetaLineStyle}>
-          {row.branch ? (
+          {visibleBranch ? (
             <Pressable accessibilityRole="button" onPress={handleOpen} style={branchItemStyle}>
               <View style={fixedIconWrapStyle}>
                 <Icon name="GitBranch" size={11} color={colors.foregroundMuted} />
@@ -605,7 +648,7 @@ export function WorkspaceRow({
                   minWidth: 0,
                 }}
               >
-                {row.branch}
+                {visibleBranch}
               </Text>
             </Pressable>
           ) : (
@@ -613,35 +656,37 @@ export function WorkspaceRow({
           )}
 
           <View style={bottomMetaRightStyle}>
-            {pr && prVisual ? (
+            {visiblePr && prVisual ? (
               <Pressable
                 accessibilityRole="link"
-                accessibilityLabel={`Open pull request #${pr.number}${checks ? `, checks ${checks.label}` : ""}`}
+                accessibilityLabel={`Open pull request #${visiblePr.number}${checks ? `, checks ${checks.label}` : ""}`}
                 onPress={handleOpenPr}
                 style={metaItemStyle}
               >
                 <Icon name={prVisual.icon} size={12} color={prVisual.color} />
                 <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-                  #{pr.number}
+                  #{visiblePr.number}
                   {prVisual.suffix}
                 </Text>
                 {checks ? <Icon name={checks.icon} size={11} color={checks.color} /> : null}
-                {pr.reviewDecision === "changes_requested" ? (
+                {cardDisplay.showPrChecks && visiblePr.reviewDecision === "changes_requested" ? (
                   <Icon name="MessageSquareWarning" size={11} color={colors.statusWarning} />
-                ) : pr.reviewDecision === "approved" && pr.state === "OPEN" ? (
+                ) : cardDisplay.showPrChecks &&
+                  visiblePr.reviewDecision === "approved" &&
+                  visiblePr.state === "OPEN" ? (
                   <Icon name="Check" size={11} color={colors.statusSuccess} />
                 ) : null}
               </Pressable>
-            ) : state.githubTarget && state.githubTarget.kind === "issue" ? (
+            ) : visibleIssue ? (
               <Pressable
                 accessibilityRole="link"
-                accessibilityLabel={`Open issue #${state.githubTarget.number}`}
-                onPress={() => void openExternal(state.githubTarget!.url)}
+                accessibilityLabel={`Open issue #${visibleIssue.number}`}
+                onPress={() => void openExternal(visibleIssue.url)}
                 style={metaItemStyle}
               >
                 <Icon name="CircleDot" size={12} color={colors.statusSuccess} />
                 <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-                  #{state.githubTarget.number}
+                  #{visibleIssue.number}
                 </Text>
               </Pressable>
             ) : null}
@@ -724,6 +769,20 @@ const titleRowStyle = {
   flexDirection: "row",
   alignItems: "center",
   marginTop: 3,
+  minWidth: 0,
+} as const;
+
+const titleRowCompactStyle = {
+  flexDirection: "row",
+  alignItems: "center",
+  minHeight: 20,
+  minWidth: 0,
+} as const;
+
+const titlePressStyle = {
+  flexDirection: "row",
+  alignItems: "center",
+  flex: 1,
   minWidth: 0,
 } as const;
 

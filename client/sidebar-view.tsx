@@ -427,6 +427,7 @@ function InboxSidebarBody({
       section={section}
       hostLabel={showHostLabels ? (hostLabelsById.get(item.snapshot.hostId) ?? null) : null}
       projectIcon={projectIconByKey.get(`${item.snapshot.hostId}:${item.snapshot.projectId}`) ?? null}
+      cardDisplay={layoutValues.cardDisplay}
       heldWorking={workingHold.heldKeys.has(item.snapshot.ref.key)}
       view={view}
       callbacks={callbacks}

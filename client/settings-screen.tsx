@@ -17,9 +17,17 @@ import { useMutation } from "@tanstack/react-query";
 import { useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { checkGitHubAuthRpc } from "../shared/rpc";
-import { sidebarHostSettings } from "../shared/settings";
+import {
+  sidebarHostSettings,
+  sidebarLayoutSettings,
+  type CardDisplaySettings,
+} from "../shared/settings";
 
 type ReadyHostSettings = Extract<SettingsState<typeof sidebarHostSettings.schema>, { status: "ready" }>;
+type ReadyLayoutSettings = Extract<
+  SettingsState<typeof sidebarLayoutSettings.schema>,
+  { status: "ready" }
+>;
 
 const POLL_INTERVAL_OPTIONS = [
   { label: "30 seconds", value: "30" },
@@ -38,30 +46,156 @@ const INACTIVITY_DAYS_OPTIONS = [
 
 export function InboxSidebarSettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(sidebarHostSettings);
+  const layoutSettings = useSettings(sidebarLayoutSettings);
   const textStyle = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
 
-  if (settings.status === "loading") {
+  if (settings.status === "loading" && layoutSettings.status === "loading") {
     return <Text style={textStyle}>Loading Better Sidebar settings…</Text>;
   }
   if (settings.status !== "ready") {
     return (
-      <SettingsSection title="Better Sidebar">
-        <Text style={textStyle}>{settings.error}</Text>
-        <SettingsAction label="Settings" actionLabel="Reload" onPress={settings.reload} />
-        {settings.status === "invalid" ? (
-          <SettingsAction label="Reset to defaults" actionLabel="Reset" onPress={settings.reset} />
+      <View style={{ gap: 16 }}>
+        {layoutSettings.status === "ready" ? (
+          <CardDisplaySettingsSection layoutSettings={layoutSettings} />
         ) : null}
-      </SettingsSection>
+        {settings.status === "loading" ? (
+          <Text style={textStyle}>Loading host settings…</Text>
+        ) : (
+          <SettingsSection title="Better Sidebar">
+            <Text style={textStyle}>{settings.error}</Text>
+            <SettingsAction label="Settings" actionLabel="Reload" onPress={settings.reload} />
+            {settings.status === "invalid" ? (
+              <SettingsAction label="Reset to defaults" actionLabel="Reset" onPress={settings.reset} />
+            ) : null}
+          </SettingsSection>
+        )}
+      </View>
     );
   }
-  return <ReadySettingsForm settings={settings} theme={theme} />;
+  return (
+    <ReadySettingsForm
+      settings={settings}
+      layoutSettings={layoutSettings.status === "ready" ? layoutSettings : null}
+      theme={theme}
+    />
+  );
+}
+
+function CardDisplaySettingsSection({
+  layoutSettings,
+}: {
+  readonly layoutSettings: ReadyLayoutSettings;
+}) {
+  const card = layoutSettings.values.cardDisplay;
+
+  const saveCardPatch = useCallback(
+    (patch: Partial<CardDisplaySettings>) => {
+      void layoutSettings.save(
+        {
+          ...layoutSettings.values,
+          cardDisplay: {
+            ...layoutSettings.values.cardDisplay,
+            ...patch,
+          },
+        },
+        layoutSettings.revision,
+      );
+    },
+    [layoutSettings],
+  );
+
+  return (
+    <SettingsSection title="Card display">
+      <SettingsCard>
+        <SettingsSwitch
+          label="Project icon"
+          hint="Show the repository logo or initials on each row."
+          value={card.showProjectIcon}
+          disabled={layoutSettings.saving}
+          onValueChange={(showProjectIcon) => saveCardPatch({ showProjectIcon })}
+        />
+        <SettingsSwitch
+          label="Project name"
+          hint="Show the project name above the workspace title."
+          value={card.showProjectName}
+          disabled={layoutSettings.saving}
+          onValueChange={(showProjectName) => saveCardPatch({ showProjectName })}
+        />
+        <SettingsSwitch
+          label="Host name"
+          hint="Show which host owns the workspace when connected to multiple hosts."
+          value={card.showHostLabel}
+          disabled={layoutSettings.saving}
+          onValueChange={(showHostLabel) => saveCardPatch({ showHostLabel })}
+        />
+        <SettingsSwitch
+          label="Status badge"
+          hint="Show Working, Done, Input, Failed, and Woke badges in the top-right slot."
+          value={card.showStatusBadge}
+          disabled={layoutSettings.saving}
+          onValueChange={(showStatusBadge) => saveCardPatch({ showStatusBadge })}
+        />
+        <SettingsSwitch
+          label="Working elapsed duration"
+          hint="Show live elapsed time next to the Working badge (e.g. Working 2m)."
+          value={card.showWorkingDuration}
+          disabled={layoutSettings.saving || !card.showStatusBadge}
+          onValueChange={(showWorkingDuration) => saveCardPatch({ showWorkingDuration })}
+        />
+        <SettingsSwitch
+          label="Relative timestamp"
+          hint="Show quiet age (e.g. 1d, 3h) on resting cards with no active status badge."
+          value={card.showRelativeAge}
+          disabled={layoutSettings.saving}
+          onValueChange={(showRelativeAge) => saveCardPatch({ showRelativeAge })}
+        />
+        <SettingsSwitch
+          label="Branch name"
+          hint="Show the current Git branch on the bottom row of each card."
+          value={card.showBranch}
+          disabled={layoutSettings.saving}
+          onValueChange={(showBranch) => saveCardPatch({ showBranch })}
+        />
+        <SettingsSwitch
+          label="Pull request / issue badge"
+          hint="Show linked PR or issue number (clickable to open in your default browser)."
+          value={card.showPullRequest}
+          disabled={layoutSettings.saving}
+          onValueChange={(showPullRequest) => saveCardPatch({ showPullRequest })}
+        />
+        <SettingsSwitch
+          label="PR checks & review icons"
+          hint="Show compact CI check outcome and review status icons beside the PR number."
+          value={card.showPrChecks}
+          disabled={layoutSettings.saving || !card.showPullRequest}
+          onValueChange={(showPrChecks) => saveCardPatch({ showPrChecks })}
+        />
+        <SettingsSwitch
+          label="Diff stats (+add -del)"
+          hint="Show line additions and deletions on the bottom-right of each card."
+          value={card.showDiffStat}
+          disabled={layoutSettings.saving}
+          onValueChange={(showDiffStat) => saveCardPatch({ showDiffStat })}
+        />
+        <SettingsSwitch
+          label="Recede background rows"
+          hint="Dim unselected Working and already-read rows so rows needing attention stand out."
+          value={card.recedeWorkingRows}
+          disabled={layoutSettings.saving}
+          onValueChange={(recedeWorkingRows) => saveCardPatch({ recedeWorkingRows })}
+        />
+      </SettingsCard>
+    </SettingsSection>
+  );
 }
 
 function ReadySettingsForm({
   settings,
+  layoutSettings,
   theme,
 }: {
   readonly settings: ReadyHostSettings;
+  readonly layoutSettings: ReadyLayoutSettings | null;
   readonly theme: PluginSurfaceProps["theme"];
 }) {
   const checkAuth = useRpc(checkGitHubAuthRpc);
@@ -96,6 +230,8 @@ function ReadySettingsForm({
 
   return (
     <View style={{ gap: 16 }}>
+      {layoutSettings ? <CardDisplaySettingsSection layoutSettings={layoutSettings} /> : null}
+
       <SettingsSection title="GitHub connection">
         <SettingsCard>
           <SettingsAction

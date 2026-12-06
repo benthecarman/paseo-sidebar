@@ -8,6 +8,35 @@ export const DEFAULT_IGNORED_ACTORS = [
   "github-actions[bot]",
 ] as const;
 
+export const DEFAULT_CARD_DISPLAY = {
+  showProjectIcon: true,
+  showProjectName: true,
+  showHostLabel: true,
+  showStatusBadge: true,
+  showWorkingDuration: true,
+  showRelativeAge: true,
+  showBranch: true,
+  showPullRequest: true,
+  showPrChecks: true,
+  showDiffStat: true,
+  recedeWorkingRows: true,
+} as const;
+
+export const CardDisplaySchema = z.object({
+  showProjectIcon: z.boolean().default(true),
+  showProjectName: z.boolean().default(true),
+  showHostLabel: z.boolean().default(true),
+  showStatusBadge: z.boolean().default(true),
+  showWorkingDuration: z.boolean().default(true),
+  showRelativeAge: z.boolean().default(true),
+  showBranch: z.boolean().default(true),
+  showPullRequest: z.boolean().default(true),
+  showPrChecks: z.boolean().default(true),
+  showDiffStat: z.boolean().default(true),
+  recedeWorkingRows: z.boolean().default(true),
+});
+export type CardDisplaySettings = z.infer<typeof CardDisplaySchema>;
+
 export const sidebarLayoutSettings = defineSettings({
   id: "sidebar-layout",
   scope: "device",
@@ -21,6 +50,7 @@ export const sidebarLayoutSettings = defineSettings({
         hidden: z.boolean().default(true),
       })
       .default({ working: true, snoozed: true, settled: true, hidden: true }),
+    cardDisplay: CardDisplaySchema.default(DEFAULT_CARD_DISPLAY),
   }),
 });
 export type SidebarLayoutValues = z.infer<typeof sidebarLayoutSettings.schema>;
