@@ -15,6 +15,7 @@ export interface FetchInitLike {
   headers?: Record<string, string>;
   body?: string;
   signal?: AbortSignal;
+  redirect?: "follow" | "error" | "manual";
 }
 
 export type TimerHandle = ReturnType<typeof setTimeout>;

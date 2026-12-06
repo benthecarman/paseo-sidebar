@@ -16,6 +16,7 @@ import {
 import { useMutation } from "@tanstack/react-query";
 import { useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
+import { normalizeGitHubHost } from "../shared/github-url";
 import { checkGitHubAuthRpc } from "../shared/rpc";
 import {
   sidebarHostSettings,
@@ -203,12 +204,15 @@ function ReadySettingsForm({
   readonly theme: PluginSurfaceProps["theme"];
 }) {
   const checkAuth = useRpc(checkGitHubAuthRpc);
-  const authMutation = useMutation({
-    mutationFn: () => checkAuth({ host: "github.com" }),
-  });
-
   const [tokenDraft, setTokenDraft] = useState(settings.values.githubToken);
+  const [hostDraft, setHostDraft] = useState(settings.values.githubHost || "github.com");
+  const [hostError, setHostError] = useState<string | null>(null);
   const [actorsDraft, setActorsDraft] = useState(() => settings.values.ignoredActors.join(", "));
+
+  const configuredHost = settings.values.githubHost.trim() || "github.com";
+  const authMutation = useMutation({
+    mutationFn: () => checkAuth({ host: configuredHost }),
+  });
 
   const savePatch = useCallback(
     (patch: Partial<ReadyHostSettings["values"]>) => {
@@ -218,8 +222,19 @@ function ReadySettingsForm({
   );
 
   const saveToken = useCallback(() => {
-    savePatch({ githubToken: tokenDraft.trim() });
-  }, [savePatch, tokenDraft]);
+    const rawHost = hostDraft.trim() || "github.com";
+    const normalizedHost = normalizeGitHubHost(rawHost);
+    if (!normalizedHost) {
+      setHostError('Enter a valid hostname such as "github.com" or "ghe.example.com".');
+      return;
+    }
+    setHostError(null);
+    setHostDraft(normalizedHost);
+    savePatch({
+      githubToken: tokenDraft.trim(),
+      githubHost: normalizedHost,
+    });
+  }, [savePatch, tokenDraft, hostDraft]);
 
   const saveIgnoredActors = useCallback(() => {
     const parsed = actorsDraft
@@ -266,8 +281,22 @@ function ReadySettingsForm({
             secureTextEntry
             disabled={settings.saving}
           />
+          <SettingsInput
+            label="GitHub PAT host"
+            hint={
+              hostError ??
+              "Hostname the PAT override is restricted to (e.g. github.com or your GitHub Enterprise host). Requests to other hosts will not receive this token."
+            }
+            initialValue={hostDraft}
+            onChangeText={(next) => {
+              setHostDraft(next);
+              setHostError(null);
+            }}
+            placeholder="github.com"
+            disabled={settings.saving}
+          />
           <SettingsAction
-            label="Save token override"
+            label="Save token & host"
             actionLabel="Save"
             disabled={settings.saving}
             onPress={saveToken}

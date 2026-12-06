@@ -60,6 +60,7 @@ export const sidebarHostSettings = defineSettings({
   version: 1,
   schema: z.object({
     githubToken: z.string().default(""),
+    githubHost: z.string().trim().default("github.com"),
     pollIntervalSeconds: z.number().int().min(30).max(600).default(60),
     defaultTriggers: GitHubTriggersSchema.default({
       comments: true,
@@ -81,6 +82,7 @@ export type SidebarHostValues = z.infer<typeof sidebarHostSettings.schema>;
 
 export const DEFAULT_HOST_SETTINGS: SidebarHostValues = {
   githubToken: "",
+  githubHost: "github.com",
   pollIntervalSeconds: 60,
   defaultTriggers: {
     comments: true,

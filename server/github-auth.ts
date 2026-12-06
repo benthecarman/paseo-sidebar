@@ -1,4 +1,5 @@
 import { execCommand } from "@getpaseo/plugin/server";
+import { normalizeGitHubHost } from "../shared/github-url";
 import type { SidebarHostValues } from "../shared/settings";
 import { runtimeFetch } from "./runtime-globals";
 
@@ -6,6 +7,11 @@ export interface ResolvedGitHubAuth {
   readonly host: string;
   readonly token: string;
   readonly source: "pat" | "gh";
+}
+
+export interface GitHubAuthResolution {
+  readonly auth: ResolvedGitHubAuth | null;
+  readonly error: string | null;
 }
 
 export interface GitHubAuthCheckResult {
@@ -17,10 +23,53 @@ export interface GitHubAuthCheckResult {
   readonly error: string | null;
 }
 
+export function resolveConfiguredPatHost(
+  settings: Pick<SidebarHostValues, "githubHost">,
+): string | null {
+  return normalizeGitHubHost(settings.githubHost.trim() || "github.com");
+}
+
 export function graphqlEndpointForHost(host: string): string {
-  const normalized = host.toLowerCase().replace(/\.$/, "");
+  const normalized = normalizeGitHubHost(host);
+  if (!normalized) {
+    throw new Error(`Invalid GitHub host "${host}"`);
+  }
   if (normalized === "github.com") return "https://api.github.com/graphql";
   return `https://${normalized}/api/graphql`;
+}
+
+/**
+ * Defense-in-depth check called right before attaching a Bearer token to a GraphQL request.
+ * Guarantees the resolved credential and endpoint match the requested host, and that a
+ * configured PAT can never leave its bound `settings.githubHost`.
+ */
+export function assertAuthMatchesEndpoint(
+  auth: ResolvedGitHubAuth,
+  targetHost: string,
+  settings: Pick<SidebarHostValues, "githubHost">,
+): string {
+  const normalizedTarget = normalizeGitHubHost(targetHost);
+  const normalizedAuthHost = normalizeGitHubHost(auth.host);
+  if (!normalizedTarget || !normalizedAuthHost || normalizedAuthHost !== normalizedTarget) {
+    throw new Error(
+      `Refusing to send GitHub credentials: target host "${targetHost}" does not match credential host "${auth.host}".`,
+    );
+  }
+  if (auth.source === "pat") {
+    const configuredHost = resolveConfiguredPatHost(settings);
+    if (!configuredHost || normalizedTarget !== configuredHost) {
+      throw new Error(
+        `Configured GitHub token is scoped to ${configuredHost ?? "(invalid host)"} and cannot be used for ${normalizedTarget}.`,
+      );
+    }
+  }
+  const endpoint = graphqlEndpointForHost(normalizedTarget);
+  const parsed = new URL(endpoint);
+  const expectedApiHost = normalizedTarget === "github.com" ? "api.github.com" : normalizedTarget;
+  if (parsed.protocol !== "https:" || parsed.hostname !== expectedApiHost) {
+    throw new Error(`Unexpected GraphQL endpoint origin for host "${normalizedTarget}".`);
+  }
+  return endpoint;
 }
 
 export class GitHubAuthStore {
@@ -28,31 +77,63 @@ export class GitHubAuthStore {
   private readonly viewerLoginByHost = new Map<string, string>();
   private readonly gitEmailsByCwd = new Map<string, string | null>();
   private lastPat = "";
+  private lastPatHost = "github.com";
 
   updateSettings(settings: SidebarHostValues): void {
-    const trimmed = settings.githubToken.trim();
-    if (trimmed !== this.lastPat) {
-      this.lastPat = trimmed;
+    const trimmedPat = settings.githubToken.trim();
+    const trimmedHost = settings.githubHost.trim().toLowerCase() || "github.com";
+    if (trimmedPat !== this.lastPat || trimmedHost !== this.lastPatHost) {
+      this.lastPat = trimmedPat;
+      this.lastPatHost = trimmedHost;
       this.viewerLoginByHost.clear();
     }
   }
 
   invalidateToken(host: string): void {
-    const key = host.toLowerCase();
+    const key = normalizeGitHubHost(host) ?? host.toLowerCase();
     this.ghTokensByHost.delete(key);
     this.viewerLoginByHost.delete(key);
   }
 
-  async resolveAuth(host: string, settings: SidebarHostValues): Promise<ResolvedGitHubAuth | null> {
-    const normalizedHost = host.toLowerCase().replace(/\.$/, "") || "github.com";
+  async resolveAuthDetailed(
+    host: string,
+    settings: SidebarHostValues,
+  ): Promise<GitHubAuthResolution> {
+    const normalizedHost = normalizeGitHubHost(host);
+    if (!normalizedHost) {
+      return {
+        auth: null,
+        error: `Invalid GitHub host "${host}".`,
+      };
+    }
+
     const pat = settings.githubToken.trim();
     if (pat) {
-      return { host: normalizedHost, token: pat, source: "pat" };
+      const configuredHost = resolveConfiguredPatHost(settings);
+      if (!configuredHost) {
+        return {
+          auth: null,
+          error: "Configured GitHub host is invalid. Update GitHub PAT host in plugin settings.",
+        };
+      }
+      if (normalizedHost !== configuredHost) {
+        return {
+          auth: null,
+          error: `Configured GitHub token is scoped to ${configuredHost} and cannot be used for ${normalizedHost}.`,
+        };
+      }
+      return {
+        auth: { host: configuredHost, token: pat, source: "pat" },
+        error: null,
+      };
     }
 
     const cached = this.ghTokensByHost.get(normalizedHost);
     if (cached) {
-      return { host: normalizedHost, token: cached, source: "gh" };
+      return {
+        auth: { host: normalizedHost, token: cached, source: "gh" },
+        error: null,
+      };
     }
 
     try {
@@ -62,23 +143,40 @@ export class GitHubAuthStore {
         { timeout: 10_000 },
       );
       const token = stdout.trim();
-      if (!token) return null;
+      if (!token) {
+        return {
+          auth: null,
+          error: `No GitHub token found for ${normalizedHost}. Run \`gh auth login --hostname ${normalizedHost}\` or configure a PAT.`,
+        };
+      }
       this.ghTokensByHost.set(normalizedHost, token);
-      return { host: normalizedHost, token, source: "gh" };
+      return {
+        auth: { host: normalizedHost, token, source: "gh" },
+        error: null,
+      };
     } catch {
-      return null;
+      return {
+        auth: null,
+        error: `No GitHub token found for ${normalizedHost}. Run \`gh auth login --hostname ${normalizedHost}\` or configure a PAT.`,
+      };
     }
   }
 
+  async resolveAuth(host: string, settings: SidebarHostValues): Promise<ResolvedGitHubAuth | null> {
+    const resolved = await this.resolveAuthDetailed(host, settings);
+    return resolved.auth;
+  }
+
   async resolveSelfLogin(host: string, settings: SidebarHostValues): Promise<string | null> {
-    const normalizedHost = host.toLowerCase().replace(/\.$/, "") || "github.com";
+    const normalizedHost = normalizeGitHubHost(host);
+    if (!normalizedHost) return null;
     const cached = this.viewerLoginByHost.get(normalizedHost);
     if (cached) return cached;
 
     const auth = await this.resolveAuth(normalizedHost, settings);
     if (!auth) return null;
 
-    const check = await this.queryViewer(auth);
+    const check = await this.queryViewer(auth, settings);
     if (check.ok && check.login) {
       this.viewerLoginByHost.set(normalizedHost, check.login.toLowerCase());
       return check.login.toLowerCase();
@@ -105,8 +203,20 @@ export class GitHubAuthStore {
   }
 
   async checkAuth(host: string, settings: SidebarHostValues): Promise<GitHubAuthCheckResult> {
-    const normalizedHost = host.toLowerCase().replace(/\.$/, "") || "github.com";
-    const auth = await this.resolveAuth(normalizedHost, settings);
+    const normalizedHost = normalizeGitHubHost(host);
+    if (!normalizedHost) {
+      return {
+        ok: false,
+        login: null,
+        source: "none",
+        rateLimitRemaining: null,
+        rateLimitResetAt: null,
+        error: `Invalid GitHub host "${host}".`,
+      };
+    }
+
+    const resolved = await this.resolveAuthDetailed(normalizedHost, settings);
+    const auth = resolved.auth;
     if (!auth) {
       return {
         ok: false,
@@ -114,16 +224,18 @@ export class GitHubAuthStore {
         source: "none",
         rateLimitRemaining: null,
         rateLimitResetAt: null,
-        error: "No GitHub token found. Run `gh auth login` on this host or configure a PAT.",
+        error:
+          resolved.error ??
+          "No GitHub token found. Run `gh auth login` on this host or configure a PAT.",
       };
     }
 
-    const result = await this.queryViewer(auth);
+    const result = await this.queryViewer(auth, settings);
     if (!result.ok && auth.source === "gh" && result.status === 401) {
       this.invalidateToken(normalizedHost);
       const refreshed = await this.resolveAuth(normalizedHost, settings);
       if (refreshed) {
-        const retry = await this.queryViewer(refreshed);
+        const retry = await this.queryViewer(refreshed, settings);
         if (retry.ok && retry.login) {
           this.viewerLoginByHost.set(normalizedHost, retry.login.toLowerCase());
         }
@@ -151,7 +263,10 @@ export class GitHubAuthStore {
     };
   }
 
-  private async queryViewer(auth: ResolvedGitHubAuth): Promise<{
+  private async queryViewer(
+    auth: ResolvedGitHubAuth,
+    settings: SidebarHostValues,
+  ): Promise<{
     ok: boolean;
     status: number;
     login: string | null;
@@ -160,8 +275,10 @@ export class GitHubAuthStore {
     error: string | null;
   }> {
     try {
-      const response = await runtimeFetch(graphqlEndpointForHost(auth.host), {
+      const endpoint = assertAuthMatchesEndpoint(auth, auth.host, settings);
+      const response = await runtimeFetch(endpoint, {
         method: "POST",
+        redirect: "error",
         headers: {
           Authorization: `Bearer ${auth.token}`,
           "Content-Type": "application/json",

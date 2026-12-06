@@ -16,7 +16,29 @@ export interface ParsedGitHubRemote {
 const GITHUB_URL_RE =
   /^https:\/\/([a-z0-9.-]+)\/([a-z0-9_-]+)\/([a-z0-9_.-]+)\/(pull|issues)\/(\d+)\/?(?:[?#][^\s]*)?$/i;
 
+const HOSTNAME_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
 const MAX_ISSUE_NUMBER = 2_147_483_647;
+
+/**
+ * Normalize and strictly validate a GitHub hostname (e.g. "github.com" or "ghe.example.com").
+ * Accepts an optional `https://` prefix and trailing slash/dot, and rejects ports, paths,
+ * userinfo, whitespace, leading hyphens, or single-label hostnames.
+ */
+export function normalizeGitHubHost(input: string): string | null {
+  let candidate = input.trim().toLowerCase();
+  if (!candidate) return null;
+  if (candidate.startsWith("https://")) {
+    candidate = candidate.slice("https://".length);
+    if (candidate.endsWith("/")) {
+      candidate = candidate.slice(0, -1);
+    }
+  }
+  candidate = candidate.replace(/\.$/, "");
+  if (candidate.length === 0 || candidate.length > 253) return null;
+  return HOSTNAME_RE.test(candidate) ? candidate : null;
+}
 
 /**
  * Parse a GitHub pull request or issue URL into a normalized target.
@@ -28,7 +50,7 @@ export function parseGitHubUrl(input: string): ParsedGitHubTarget | null {
   const [, rawHost, rawOwner, rawRepo, rawSegment, rawNumber] = match;
   if (!rawHost || !rawOwner || !rawRepo || !rawSegment || !rawNumber) return null;
 
-  const host = rawHost.toLowerCase().replace(/\.$/, "");
+  const host = normalizeGitHubHost(rawHost);
   const owner = rawOwner.toLowerCase();
   const repo = rawRepo.toLowerCase();
   if (!host || repo === "." || repo === "..") return null;
@@ -62,9 +84,10 @@ export function parseGitHubRemoteUrl(remoteUrl: string): ParsedGitHubRemote | nu
   );
   if (scpMatch) {
     const [, rawHost, rawOwner, rawRepo] = scpMatch;
-    if (rawHost && rawOwner && rawRepo && rawRepo !== "." && rawRepo !== "..") {
+    const host = rawHost ? normalizeGitHubHost(rawHost) : null;
+    if (host && rawOwner && rawRepo && rawRepo !== "." && rawRepo !== "..") {
       return {
-        host: rawHost.toLowerCase().replace(/\.$/, ""),
+        host,
         owner: rawOwner.toLowerCase(),
         repo: rawRepo.toLowerCase(),
       };
@@ -78,9 +101,10 @@ export function parseGitHubRemoteUrl(remoteUrl: string): ParsedGitHubRemote | nu
     );
   if (urlMatch) {
     const [, rawHost, rawOwner, rawRepo] = urlMatch;
-    if (rawHost && rawOwner && rawRepo && rawRepo !== "." && rawRepo !== "..") {
+    const host = rawHost ? normalizeGitHubHost(rawHost) : null;
+    if (host && rawOwner && rawRepo && rawRepo !== "." && rawRepo !== "..") {
       return {
-        host: rawHost.toLowerCase().replace(/\.$/, ""),
+        host,
         owner: rawOwner.toLowerCase(),
         repo: rawRepo.toLowerCase(),
       };

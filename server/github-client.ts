@@ -2,7 +2,11 @@ import { execCommand } from "@getpaseo/plugin/server";
 import { parseGitHubRemoteUrl } from "../shared/github-url";
 import type { ChecksState, GitHubTarget } from "../shared/metadata";
 import type { SidebarHostValues } from "../shared/settings";
-import { graphqlEndpointForHost, type GitHubAuthStore, type ResolvedGitHubAuth } from "./github-auth";
+import {
+  assertAuthMatchesEndpoint,
+  type GitHubAuthStore,
+  type ResolvedGitHubAuth,
+} from "./github-auth";
 import { runtimeFetch } from "./runtime-globals";
 
 export interface GitHubRateLimitInfo {
@@ -130,8 +134,10 @@ async function runGraphQL(
   settings: SidebarHostValues,
 ): Promise<GraphQLCallResult<Record<string, unknown>>> {
   const execute = async (auth: ResolvedGitHubAuth) => {
-    const response = await runtimeFetch(graphqlEndpointForHost(auth.host), {
+    const endpoint = assertAuthMatchesEndpoint(auth, host, settings);
+    const response = await runtimeFetch(endpoint, {
       method: "POST",
+      redirect: "error",
       headers: {
         Authorization: `Bearer ${auth.token}`,
         "Content-Type": "application/json",
@@ -142,13 +148,16 @@ async function runGraphQL(
     return response;
   };
 
-  let auth = await authStore.resolveAuth(host, settings);
+  const resolved = await authStore.resolveAuthDetailed(host, settings);
+  let auth = resolved.auth;
   if (!auth) {
     return {
       data: null,
       rateLimit: null,
       retryAfterSeconds: null,
-      error: "GitHub authentication unavailable. Run `gh auth login` or set a PAT in plugin settings.",
+      error:
+        resolved.error ??
+        "GitHub authentication unavailable. Run `gh auth login` or set a PAT in plugin settings.",
     };
   }
 

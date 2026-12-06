@@ -10,7 +10,11 @@ import {
   RUNNING_STATUS_COLOR_LIGHT,
   runningStatusColor,
 } from "../shared/colors";
-import { parseGitHubRemoteUrl, parseGitHubUrl } from "../shared/github-url";
+import {
+  normalizeGitHubHost,
+  parseGitHubRemoteUrl,
+  parseGitHubUrl,
+} from "../shared/github-url";
 import {
   DEFAULT_GITHUB_TRIGGERS,
   DEFAULT_SIDEBAR_STATE,
@@ -51,7 +55,13 @@ import {
 } from "../shared/snooze";
 import { evaluateAutoSettleCandidate } from "../server/auto-settle";
 import {
+  assertAuthMatchesEndpoint,
+  GitHubAuthStore,
+} from "../server/github-auth";
+import {
   extractCheckoutGitHubRemotes,
+  fetchTargetDetail,
+  probeTargetsBatch,
   selectPreferredBranchPr,
   type BranchPrCandidate,
   type TargetDetailSnapshot,
@@ -1143,5 +1153,110 @@ describe("Auto-unsettle when resuming a settled thread", () => {
         nowMs,
       }),
     ).toBe("hidden");
+  });
+});
+
+describe("GitHub PAT host scoping & origin checks", () => {
+  it("normalizes valid GitHub hostnames and rejects malformed or flag-like hosts", () => {
+    expect(normalizeGitHubHost("github.com")).toBe("github.com");
+    expect(normalizeGitHubHost("GitHub.com.")).toBe("github.com");
+    expect(normalizeGitHubHost("https://ghe.example.com/")).toBe("ghe.example.com");
+    expect(normalizeGitHubHost("http://ghe.example.com")).toBeNull();
+    expect(normalizeGitHubHost("ghe.example.com/path")).toBeNull();
+    expect(normalizeGitHubHost("ghe.example.com:8443")).toBeNull();
+    expect(normalizeGitHubHost("user@github.com")).toBeNull();
+    expect(normalizeGitHubHost("--hostname")).toBeNull();
+    expect(normalizeGitHubHost("localhost")).toBeNull();
+    expect(normalizeGitHubHost("")).toBeNull();
+  });
+
+  it("binds a saved PAT strictly to its configured githubHost and never sends it to other hosts", async () => {
+    const authStore = new GitHubAuthStore();
+    const defaultHostSettings = {
+      ...DEFAULT_HOST_SETTINGS,
+      githubToken: "ghp_secret_token",
+      githubHost: "github.com",
+    };
+
+    const allowed = await authStore.resolveAuthDetailed("GitHub.com", defaultHostSettings);
+    expect(allowed.error).toBeNull();
+    expect(allowed.auth).toEqual({
+      host: "github.com",
+      token: "ghp_secret_token",
+      source: "pat",
+    });
+    expect(assertAuthMatchesEndpoint(allowed.auth!, "github.com", defaultHostSettings)).toBe(
+      "https://api.github.com/graphql",
+    );
+
+    // Non-matching host supplied via workspace link must be rejected
+    const rejected = await authStore.resolveAuthDetailed("evil.example", defaultHostSettings);
+    expect(rejected.auth).toBeNull();
+    expect(rejected.error).toContain("scoped to github.com");
+    expect(rejected.error).toContain("evil.example");
+
+    // Defense-in-depth assertion rejects mismatched host even if called directly
+    expect(() =>
+      assertAuthMatchesEndpoint(
+        { host: "evil.example", token: "ghp_secret_token", source: "pat" },
+        "evil.example",
+        defaultHostSettings,
+      ),
+    ).toThrow(/scoped to github\.com/);
+
+    // Custom GitHub Enterprise host works when configured, and rejects github.com
+    const gheSettings = {
+      ...DEFAULT_HOST_SETTINGS,
+      githubToken: "ghp_ghe_token",
+      githubHost: "ghe.corp.example",
+    };
+    const gheAllowed = await authStore.resolveAuthDetailed("ghe.corp.example", gheSettings);
+    expect(gheAllowed.auth).toEqual({
+      host: "ghe.corp.example",
+      token: "ghp_ghe_token",
+      source: "pat",
+    });
+    expect(assertAuthMatchesEndpoint(gheAllowed.auth!, "ghe.corp.example", gheSettings)).toBe(
+      "https://ghe.corp.example/api/graphql",
+    );
+    expect((await authStore.resolveAuthDetailed("github.com", gheSettings)).auth).toBeNull();
+
+    // End-to-end GraphQL calls must never invoke fetch for a mismatched host
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      throw new Error("fetch should not be called for mismatched PAT host");
+    }) as typeof globalThis.fetch;
+    try {
+      const evilTarget = {
+        kind: "pr" as const,
+        host: "evil.example",
+        owner: "attacker",
+        repo: "repo",
+        number: 1,
+        url: "https://evil.example/attacker/repo/pull/1",
+      };
+      const detail = await fetchTargetDetail(
+        evilTarget,
+        { includeChecks: false },
+        authStore,
+        defaultHostSettings,
+      );
+      expect(detail.data).toBeNull();
+      expect(detail.error).toContain("scoped to github.com");
+
+      const probe = await probeTargetsBatch(
+        "evil.example",
+        [{ key: "ws-1", target: evilTarget, includeChecks: false }],
+        authStore,
+        defaultHostSettings,
+      );
+      expect(probe.snapshots.size).toBe(0);
+      expect(probe.error).toContain("scoped to github.com");
+      expect(fetchCalls).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
