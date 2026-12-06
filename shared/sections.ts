@@ -96,6 +96,7 @@ export function resolveWorkspaceSection(input: {
     isEffectivelySnoozed(input.snooze, {
       nowMs: input.nowMs,
       indicator: input.snapshot.indicator,
+      lastPromptAt: input.snapshot.lastPromptAt,
       wakeOnAgentAttention: input.wakeOnAgentAttention,
     })
   ) {
@@ -444,6 +445,7 @@ export function createNextTimeSnoozeQuery(options: {
           isEffectivelySnoozed(snooze, {
             nowMs: options.nowMs,
             indicator: snapshot.indicator,
+            lastPromptAt: snapshot.lastPromptAt,
             wakeOnAgentAttention: options.wakeOnAgentAttention,
           })
         ) {

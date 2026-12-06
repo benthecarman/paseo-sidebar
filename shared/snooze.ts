@@ -153,15 +153,29 @@ export function isTimerElapsed(snooze: WorkspaceSnooze, nowMs: number): boolean 
   return wakeMs <= nowMs;
 }
 
+export function isSnoozedWorkspaceResumed(
+  snooze: WorkspaceSnooze | null,
+  lastPromptAt: string | null | undefined,
+): boolean {
+  if (!snooze || !lastPromptAt) return false;
+  const snoozedAtMs = Date.parse(snooze.snoozedAt);
+  const lastPromptMs = Date.parse(lastPromptAt);
+  return Number.isFinite(snoozedAtMs) && Number.isFinite(lastPromptMs) && lastPromptMs > snoozedAtMs;
+}
+
 export function isEffectivelySnoozed(
   snooze: WorkspaceSnooze | null,
   options: {
     nowMs: number;
     indicator?: WorkspaceIndicator;
+    lastPromptAt?: string | null;
     wakeOnAgentAttention?: boolean;
   },
 ): boolean {
   if (!snooze) return false;
+  if (isSnoozedWorkspaceResumed(snooze, options.lastPromptAt)) {
+    return false;
+  }
   if (
     options.wakeOnAgentAttention &&
     (options.indicator === "needs_input" || options.indicator === "failed")

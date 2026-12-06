@@ -25,7 +25,7 @@ import {
 } from "../shared/metadata";
 import { isSettledWorkspaceResumed } from "../shared/sections";
 import { DEFAULT_HOST_SETTINGS, type SidebarHostValues } from "../shared/settings";
-import { isTimerElapsed, nextSnoozeWakeMs } from "../shared/snooze";
+import { isSnoozedWorkspaceResumed, isTimerElapsed, nextSnoozeWakeMs } from "../shared/snooze";
 import { evaluateAutoSettleCandidate } from "./auto-settle";
 import { GitHubAuthStore } from "./github-auth";
 import {
@@ -74,6 +74,7 @@ export class WorkspaceMonitor {
   private readonly lastTitleRegenHandled = new Map<string, string>();
   private readonly titleRegenInFlight = new Set<string>();
   private readonly unsettleInFlight = new Set<string>();
+  private readonly unsnoozeInFlight = new Set<string>();
   private readonly iconSyncInFlight = new Map<string, Promise<void>>();
   private readonly branchResolver = new BranchPrResolver();
   private readonly projectIconStore = new ProjectIconStore();
@@ -230,6 +231,7 @@ export class WorkspaceMonitor {
   }
 
   private onWorkspaceUpsert(workspace: PaseoWorkspace): void {
+    const previous = this.workspaces.get(workspace.id);
     this.workspaces.set(workspace.id, workspace);
     if (workspace.background || workspace.archivingAt != null) {
       this.probeMemory.delete(workspace.id);
@@ -270,7 +272,18 @@ export class WorkspaceMonitor {
     }
 
     const snooze = readWorkspaceSnooze(workspace.metadata);
-    if (!snooze || !snooze.github) {
+    const previousSnooze = previous ? readWorkspaceSnooze(previous.metadata) : null;
+    const prevPromptMs = previous?.lastUserMessageAt ? Date.parse(previous.lastUserMessageAt) : 0;
+    const nextPromptMs = workspace.lastUserMessageAt ? Date.parse(workspace.lastUserMessageAt) : 0;
+    const promptAdvancedWhileSnoozed =
+      previousSnooze !== null &&
+      Number.isFinite(nextPromptMs) &&
+      nextPromptMs > 0 &&
+      nextPromptMs > (Number.isFinite(prevPromptMs) ? prevPromptMs : 0);
+
+    if (snooze && (isSnoozedWorkspaceResumed(snooze, workspace.lastUserMessageAt) || promptAdvancedWhileSnoozed)) {
+      void this.clearSnoozeOnResume(workspace.id);
+    } else if (!snooze || !snooze.github) {
       this.probeMemory.delete(workspace.id);
       this.lastCheckRequestHandled.delete(workspace.id);
     } else if (snooze.github.status === "pending_baseline" && !snooze.github.baseline) {
@@ -297,6 +310,7 @@ export class WorkspaceMonitor {
     const projectIds = new Set<string>();
     const pendingBaselineIds: string[] = [];
     const resumedSettled: Array<{ readonly id: string; readonly state: WorkspaceSidebarState }> = [];
+    const resumedSnoozedIds: string[] = [];
 
     for (const workspace of this.workspaces.values()) {
       if (workspace.background || workspace.archivingAt != null) continue;
@@ -313,16 +327,22 @@ export class WorkspaceMonitor {
         resumedSettled.push({ id: workspace.id, state });
       }
       const snooze = readWorkspaceSnooze(workspace.metadata);
-      if (snooze?.github && snooze.github.status === "pending_baseline" && !snooze.github.baseline) {
+      if (snooze && isSnoozedWorkspaceResumed(snooze, workspace.lastUserMessageAt)) {
+        resumedSnoozedIds.push(workspace.id);
+      } else if (snooze?.github && snooze.github.status === "pending_baseline" && !snooze.github.baseline) {
         pendingBaselineIds.push(workspace.id);
       }
     }
 
-    // Run project icons, PR metadata sync, resumed-settled cleanup, and pending baseline captures concurrently.
+    // Run project icons, PR metadata sync, resumed-settled/snoozed cleanup, and pending baseline captures concurrently.
     await Promise.all([
       runBounded(resumedSettled, STARTUP_CONCURRENCY, async ({ id, state }) => {
         if (this.disposed) return;
         await this.unsettleWorkspace(id, state);
+      }),
+      runBounded(resumedSnoozedIds, STARTUP_CONCURRENCY, async (workspaceId) => {
+        if (this.disposed) return;
+        await this.clearSnoozeOnResume(workspaceId);
       }),
       runBounded(Array.from(projectIds), STARTUP_CONCURRENCY, async (projectId) => {
         if (this.disposed) return;
@@ -864,6 +884,18 @@ export class WorkspaceMonitor {
     }
 
     await this.settleWorkspace(workspace.id, state, decision.reason, Boolean(workspace.pinnedAt));
+  }
+
+  private async clearSnoozeOnResume(workspaceId: string): Promise<void> {
+    if (this.disposed || this.unsnoozeInFlight.has(workspaceId)) return;
+    this.unsnoozeInFlight.add(workspaceId);
+    try {
+      this.probeMemory.delete(workspaceId);
+      this.lastCheckRequestHandled.delete(workspaceId);
+      await this.safeSetMetadata(workspaceId, { [SNOOZE_META_KEY]: null });
+    } finally {
+      this.unsnoozeInFlight.delete(workspaceId);
+    }
   }
 
   private async wakeWorkspace(

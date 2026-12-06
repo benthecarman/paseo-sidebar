@@ -1154,6 +1154,48 @@ describe("Auto-unsettle when resuming a settled thread", () => {
       }),
     ).toBe("hidden");
   });
+
+  it("wakes a snoozed workspace into active/pinned when prompted after snoozedAt, while keeping snoozed running threads snoozed", () => {
+    const nowMs = Date.parse("2026-12-06T12:00:00.000Z");
+    const snooze: WorkspaceSnooze = {
+      mode: "time",
+      snoozedAt: "2026-12-06T10:00:00.000Z",
+      snoozedUntil: "2026-12-06T18:00:00.000Z",
+      github: null,
+    };
+
+    // Already-running workspace snoozed after its last prompt stays snoozed
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "running", lastPromptAt: "2026-12-06T09:55:00.000Z" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze,
+        nowMs,
+      }),
+    ).toBe("snoozed");
+
+    // Sending a new prompt after snoozedAt immediately returns it to active (or pinned)
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "running", lastPromptAt: "2026-12-06T10:05:00.000Z" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze,
+        nowMs,
+      }),
+    ).toBe("active");
+    expect(
+      resolveWorkspaceSection({
+        snapshot: {
+          pinnedAt: "2026-12-01T00:00:00.000Z",
+          indicator: "running",
+          lastPromptAt: "2026-12-06T10:05:00.000Z",
+        },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze,
+        nowMs,
+      }),
+    ).toBe("pinned");
+  });
 });
 
 describe("GitHub PAT host scoping & origin checks", () => {
