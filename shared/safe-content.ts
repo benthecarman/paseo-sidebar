@@ -7,8 +7,9 @@ const FORBIDDEN_SVG_ELEMENT_RE =
 const FORBIDDEN_SVG_DECLARATION_RE = /<!(?:doctype|entity)\b/i;
 const EVENT_HANDLER_ATTR_RE = /[\s/]on[a-z0-9_-]*\s*=/i;
 const DANGEROUS_SCHEME_RE = /(?:javascript|vbscript|data)\s*:/i;
-const HREF_ATTR_RE = /[\s/](?:xlink:)?href\s*=\s*(?:(["'])([\s\S]*?)\1|([^\s>]+))/gi;
+const HREF_ATTR_RE = /[\s/](?:[a-z0-9_-]+:)?href\s*=\s*(?:(["'])([\s\S]*?)\1|([^\s>]+))/gi;
 const CSS_URL_RE = /url\s*\(\s*(?:(["'])([\s\S]*?)\1|([^)]+))\s*\)/gi;
+const UNSAFE_STYLE_ATTR_RE = /[\s/]style\s*=\s*(?:(["'])[^"']*(?:\\|expression\s*\(|@import)[^"']*\1|[^\s>]*(?:\\|expression\s*\(|@import)[^\s>]*)/i;
 const RASTER_DATA_URI_RE = /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
 
 function utf8ByteLength(text: string): number {
@@ -91,6 +92,7 @@ export function normalizeAndValidateSvg(
   if (FORBIDDEN_SVG_ELEMENT_RE.test(cleaned)) return null;
   if (EVENT_HANDLER_ATTR_RE.test(cleaned)) return null;
   if (DANGEROUS_SCHEME_RE.test(cleaned)) return null;
+  if (UNSAFE_STYLE_ATTR_RE.test(cleaned)) return null;
 
   HREF_ATTR_RE.lastIndex = 0;
   for (const match of cleaned.matchAll(HREF_ATTR_RE)) {

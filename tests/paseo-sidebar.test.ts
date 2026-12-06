@@ -1416,6 +1416,14 @@ describe("SVG, symlink, and URL content hardening", () => {
     expect(isSafeSvgMarkup('<svg><foreignObject><div/></foreignObject></svg>')).toBe(false);
     expect(isSafeSvgMarkup('<svg><style>svg{background:url(https://evil.example)}</style></svg>')).toBe(false);
     expect(isSafeSvgMarkup('<svg><use href="https://evil.example/a.svg#x"/></svg>')).toBe(false);
+    expect(
+      isSafeSvgMarkup(
+        '<svg xmlns:x="http://www.w3.org/1999/xlink"><use x:href="https://evil.example/a.svg#x"/></svg>',
+      ),
+    ).toBe(false);
+    expect(isSafeSvgMarkup('<svg><rect style="fill:\\75rl(https://evil.example/bg)"/></svg>')).toBe(
+      false,
+    );
     expect(isSafeSvgMarkup('<svg><rect fill="url(https://evil.example/bg)"/></svg>')).toBe(false);
     expect(isSafeSvgMarkup('<!DOCTYPE svg [<!ENTITY xxe "bad">]><svg/>')).toBe(false);
     expect(isSafeSvgMarkup('<svg><a href="javascript:alert(1)"><rect/></a></svg>')).toBe(false);
