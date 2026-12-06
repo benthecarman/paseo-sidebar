@@ -56,6 +56,7 @@ import {
 import { evaluateAutoSettleCandidate } from "../server/auto-settle";
 import {
   assertAuthMatchesEndpoint,
+  buildScopedGhAuthEnv,
   GitHubAuthStore,
 } from "../server/github-auth";
 import {
@@ -1300,5 +1301,38 @@ describe("GitHub PAT host scoping & origin checks", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("strips ambient enterprise token env vars when invoking gh auth token", () => {
+    const sampleEnv: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin",
+      HOME: "/home/test",
+      GH_ENTERPRISE_TOKEN: "ghp_ambient_ghe_1",
+      GITHUB_ENTERPRISE_TOKEN: "ghp_ambient_ghe_2",
+      gh_enterprise_token: "ghp_ambient_ghe_lower",
+      GH_HOST: "ghe.corp.example",
+      GH_TOKEN: "ghp_ambient_dotcom_1",
+      GITHUB_TOKEN: "ghp_ambient_dotcom_2",
+    };
+
+    const gheEnv = buildScopedGhAuthEnv("evil.example", sampleEnv);
+    expect(gheEnv.PATH).toBe("/usr/bin");
+    expect(gheEnv.HOME).toBe("/home/test");
+    expect(gheEnv.GH_PROMPT_DISABLED).toBe("1");
+    expect(gheEnv.GH_ENTERPRISE_TOKEN).toBeUndefined();
+    expect(gheEnv.GITHUB_ENTERPRISE_TOKEN).toBeUndefined();
+    expect(gheEnv.gh_enterprise_token).toBeUndefined();
+    expect(gheEnv.GH_HOST).toBeUndefined();
+    expect(gheEnv.GH_TOKEN).toBeUndefined();
+    expect(gheEnv.GITHUB_TOKEN).toBeUndefined();
+
+    const dotcomEnv = buildScopedGhAuthEnv("github.com", sampleEnv);
+    expect(dotcomEnv.GH_ENTERPRISE_TOKEN).toBeUndefined();
+    expect(dotcomEnv.GITHUB_ENTERPRISE_TOKEN).toBeUndefined();
+    expect(dotcomEnv.gh_enterprise_token).toBeUndefined();
+    expect(dotcomEnv.GH_HOST).toBeUndefined();
+    expect(dotcomEnv.GH_TOKEN).toBe("ghp_ambient_dotcom_1");
+    expect(dotcomEnv.GITHUB_TOKEN).toBe("ghp_ambient_dotcom_2");
+    expect(dotcomEnv.GH_PROMPT_DISABLED).toBe("1");
   });
 });

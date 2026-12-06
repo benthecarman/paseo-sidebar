@@ -29,6 +29,42 @@ export function resolveConfiguredPatHost(
   return normalizeGitHubHost(settings.githubHost.trim() || "github.com");
 }
 
+const ALWAYS_STRIPPED_GH_ENV_KEYS = new Set([
+  "GH_ENTERPRISE_TOKEN",
+  "GITHUB_ENTERPRISE_TOKEN",
+  "GH_HOST",
+]);
+
+const NON_DOTCOM_STRIPPED_GH_ENV_KEYS = new Set([
+  ...ALWAYS_STRIPPED_GH_ENV_KEYS,
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+]);
+
+/**
+ * Build a sanitized environment for `gh auth token --hostname <host>` so ambient
+ * enterprise tokens (`GH_ENTERPRISE_TOKEN` / `GITHUB_ENTERPRISE_TOKEN`) in the
+ * daemon environment cannot be returned for an arbitrary workspace-supplied host.
+ */
+export function buildScopedGhAuthEnv(
+  targetHost: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const normalizedHost = normalizeGitHubHost(targetHost);
+  const blocked =
+    normalizedHost === "github.com"
+      ? ALWAYS_STRIPPED_GH_ENV_KEYS
+      : NON_DOTCOM_STRIPPED_GH_ENV_KEYS;
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (blocked.has(key.toUpperCase())) continue;
+    env[key] = value;
+  }
+  env.GH_PROMPT_DISABLED = "1";
+  return env;
+}
+
 export function graphqlEndpointForHost(host: string): string {
   const normalized = normalizeGitHubHost(host);
   if (!normalized) {
@@ -140,7 +176,10 @@ export class GitHubAuthStore {
       const { stdout } = await execCommand(
         "gh",
         ["auth", "token", "--hostname", normalizedHost],
-        { timeout: 10_000 },
+        {
+          env: buildScopedGhAuthEnv(normalizedHost),
+          timeout: 10_000,
+        },
       );
       const token = stdout.trim();
       if (!token) {
