@@ -14,6 +14,7 @@ import {
   type ProjectIconPayload,
   type WorkspacePrSummary,
 } from "../shared/metadata";
+import { runningStatusColor } from "../shared/colors";
 import { shouldRecedeWorkspace, type SidebarSection } from "../shared/sections";
 import { DEFAULT_CARD_DISPLAY, type CardDisplaySettings } from "../shared/settings";
 import { RelativeAgeText, SnoozeBadgeText, WorkingDurationText } from "./time-labels";
@@ -45,7 +46,7 @@ export function statusDotColor(
     case "failed":
       return colors.statusDanger;
     case "running":
-      return colors.accent;
+      return runningStatusColor(colors);
     case "attention":
       return colors.statusSuccess;
     case "done":
@@ -320,7 +321,7 @@ export function WorkspaceRow({
                 <ActionIconButton
                   icon="Bell"
                   label={`Wake ${row.title}`}
-                  color={colors.accent}
+                  color={colors.foregroundMuted}
                   hoverBg={colors.surface2}
                   onPress={handleWake}
                 />
@@ -357,12 +358,12 @@ export function WorkspaceRow({
                     <Icon
                       name={snoozeHasError ? "AlertTriangle" : snooze.mode === "time" ? "Clock" : "BellOff"}
                       size={11}
-                      color={snoozeHasError ? colors.statusWarning : colors.accent}
+                      color={snoozeHasError ? colors.statusWarning : colors.foregroundMuted}
                     />
                     <SnoozeBadgeText
                       snooze={snooze}
                       style={{
-                        color: snoozeHasError ? colors.statusWarning : colors.accent,
+                        color: snoozeHasError ? colors.statusWarning : colors.foregroundMuted,
                         fontSize: 11,
                         lineHeight: 15,
                       }}
@@ -370,7 +371,7 @@ export function WorkspaceRow({
                   </View>
                 ) : section === "hidden" ? (
                   cardDisplay.showStatusBadge && effectiveIndicator === "running" ? (
-                    <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 15 }}>Working</Text>
+                    <Text style={{ color: runningStatusColor(colors), fontSize: 11, lineHeight: 15 }}>Working</Text>
                   ) : cardDisplay.showStatusBadge && effectiveIndicator === "needs_input" ? (
                     <Text style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15 }}>Input</Text>
                   ) : cardDisplay.showRelativeAge && (row.lastPromptAt ?? state.hiddenAt) ? (
@@ -420,7 +421,7 @@ export function WorkspaceRow({
     readonly showDuration?: boolean;
   } | null = cardDisplay.showStatusBadge
     ? effectiveIndicator === "running"
-      ? { label: "Working", color: colors.accent, showDuration: true }
+      ? { label: "Working", color: runningStatusColor(colors), showDuration: true }
       : effectiveIndicator === "needs_input"
         ? { label: "Input", color: colors.statusWarning }
         : effectiveIndicator === "failed"

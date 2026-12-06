@@ -2,6 +2,7 @@ import type { PluginTheme, WorkspaceIndicator } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { Fragment, type ReactNode } from "react";
 import { Text, View } from "react-native";
+import { runningStatusColor } from "../shared/colors";
 import type { WorkspacePrSummary } from "../shared/metadata";
 import { shouldRecedeWorkspace } from "../shared/sections";
 import type { CardDisplaySettings } from "../shared/settings";
@@ -138,7 +139,7 @@ export function CardDisplayPreview({
 
           const statusBadge = cardDisplay.showStatusBadge
             ? sample.indicator === "running"
-              ? { label: "Working", color: colors.accent, showDuration: true }
+              ? { label: "Working", color: runningStatusColor(colors), showDuration: true }
               : sample.indicator === "attention"
                 ? { label: "Done", color: colors.statusSuccess, showDuration: false }
                 : null

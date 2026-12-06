@@ -4,6 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import {
+  isDarkSurface,
+  RUNNING_STATUS_COLOR_DARK,
+  RUNNING_STATUS_COLOR_LIGHT,
+  runningStatusColor,
+} from "../shared/colors";
 import { parseGitHubRemoteUrl, parseGitHubUrl } from "../shared/github-url";
 import {
   DEFAULT_GITHUB_TRIGGERS,
@@ -882,5 +888,25 @@ describe("Hidden shelf classification & auto-settle guard", () => {
         nowMs,
       }).shouldSettle,
     ).toBe(false);
+  });
+});
+
+describe("Theme running status color", () => {
+  it("detects dark vs light surfaces across hex and rgb formats", () => {
+    expect(isDarkSurface("#181B1A")).toBe(true);
+    expect(isDarkSurface("#000000")).toBe(true);
+    expect(isDarkSurface("#282c34")).toBe(true);
+    expect(isDarkSurface("#111")).toBe(true);
+    expect(isDarkSurface("rgb(24, 27, 26)")).toBe(true);
+    expect(isDarkSurface("#ffffff")).toBe(false);
+    expect(isDarkSurface("#fff")).toBe(false);
+    expect(isDarkSurface("#f4f4f5ff")).toBe(false);
+    expect(isDarkSurface("rgba(255, 255, 255, 0.9)")).toBe(false);
+    expect(isDarkSurface("not-a-color")).toBe(true);
+  });
+
+  it("picks Paseo running blue matching the active theme brightness", () => {
+    expect(runningStatusColor({ surface0: "#181B1A" })).toBe(RUNNING_STATUS_COLOR_DARK);
+    expect(runningStatusColor({ surface0: "#ffffff" })).toBe(RUNNING_STATUS_COLOR_LIGHT);
   });
 });

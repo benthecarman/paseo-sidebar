@@ -507,7 +507,7 @@ function InboxSidebarBody({
               title="Snoozed"
               count={buckets.snoozed.length}
               collapsed={layoutValues.collapsedShelves.snoozed}
-              color={colors.accent}
+              color={colors.foregroundMuted}
               theme={view.theme}
               onPress={() => toggleShelf("snoozed")}
             />
