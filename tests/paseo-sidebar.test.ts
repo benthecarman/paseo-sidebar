@@ -197,7 +197,7 @@ describe("Snooze presets, AM/PM formatting, and countdowns", () => {
 });
 
 describe("Section classification & ordering", () => {
-  it("enforces snoozed > settled > pinned > working > active precedence", () => {
+  it("enforces hidden > snoozed > settled > pinned > active precedence", () => {
     const nowMs = Date.parse("2026-12-05T16:00:00.000Z");
     const futureSnooze: WorkspaceSnooze = {
       mode: "time",
@@ -213,31 +213,28 @@ describe("Section classification & ordering", () => {
         state: DEFAULT_SIDEBAR_STATE,
         snooze: futureSnooze,
         nowMs,
-        showWorkingShelf: true,
       }),
     ).toBe("snoozed");
 
-    // Pinned stays in Pinned even when Working shelf is enabled and indicator is running
+    // Pinned stays in Pinned even when running
     expect(
       resolveWorkspaceSection({
         snapshot: { pinnedAt: "2026-12-01T00:00:00.000Z", indicator: "running" },
         state: DEFAULT_SIDEBAR_STATE,
         snooze: null,
         nowMs,
-        showWorkingShelf: true,
       }),
     ).toBe("pinned");
 
-    // Unpinned running folds into Working when enabled
+    // Unpinned running stays in Active (receded inline, no Working shelf)
     expect(
       resolveWorkspaceSection({
         snapshot: { pinnedAt: null, indicator: "running" },
         state: DEFAULT_SIDEBAR_STATE,
         snooze: null,
         nowMs,
-        showWorkingShelf: true,
       }),
-    ).toBe("working");
+    ).toBe("active");
   });
 
   it("filters background/archiving workspaces and computes minimal reorder assignments", () => {
@@ -262,7 +259,7 @@ describe("Section classification & ordering", () => {
           },
         }),
       ],
-      { nowMs, showWorkingShelf: false },
+      { nowMs },
     );
 
     expect(buckets.active.map((x) => x.snapshot.id)).toEqual(["a", "b"]);
@@ -872,7 +869,6 @@ describe("Hidden shelf classification & auto-settle guard", () => {
         state: hiddenState,
         snooze: null,
         nowMs,
-        showWorkingShelf: false,
       }),
     ).toBe("hidden");
 

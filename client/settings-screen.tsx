@@ -22,7 +22,7 @@ import {
   sidebarLayoutSettings,
   type CardDisplaySettings,
 } from "../shared/settings";
-import { CardDisplayPreview } from "./workspace-row";
+import { CardDisplayPreview } from "./card-preview";
 
 type ReadyHostSettings = Extract<SettingsState<typeof sidebarHostSettings.schema>, { status: "ready" }>;
 type ReadyLayoutSettings = Extract<

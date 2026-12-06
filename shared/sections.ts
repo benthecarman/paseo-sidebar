@@ -7,7 +7,7 @@ import {
 } from "./metadata";
 import { isEffectivelySnoozed } from "./snooze";
 
-export type SidebarSection = "pinned" | "active" | "working" | "snoozed" | "settled" | "hidden";
+export type SidebarSection = "pinned" | "active" | "snoozed" | "settled" | "hidden";
 
 /**
  * Background work and already-read ready rows recede visually so rows needing
@@ -49,20 +49,18 @@ export interface ClassifiedWorkspace {
   readonly section: SidebarSection;
 }
 
-export function isWorkspaceVisible(snapshot: Pick<PluginWorkspaceSnapshot, "background" | "archivingAt">): boolean {
+export function isWorkspaceVisible(
+  snapshot: Pick<PluginWorkspaceSnapshot, "background" | "archivingAt">,
+): boolean {
   return !snapshot.background && snapshot.archivingAt === null;
 }
 
 export function resolveWorkspaceSection(input: {
-  readonly snapshot: Pick<PluginWorkspaceSnapshot, "pinnedAt" | "indicator"> & {
-    readonly ref?: { readonly key: string };
-  };
+  readonly snapshot: Pick<PluginWorkspaceSnapshot, "pinnedAt" | "indicator">;
   readonly state: WorkspaceSidebarState;
   readonly snooze: WorkspaceSnooze | null;
   readonly nowMs: number;
-  readonly showWorkingShelf: boolean;
   readonly wakeOnAgentAttention?: boolean;
-  readonly heldWorkingKeys?: ReadonlySet<string>;
 }): SidebarSection {
   if (input.state.hidden) return "hidden";
   if (
@@ -76,10 +74,6 @@ export function resolveWorkspaceSection(input: {
   }
   if (input.state.settled) return "settled";
   if (input.snapshot.pinnedAt !== null) return "pinned";
-  const isRunningOrHeld =
-    input.snapshot.indicator === "running" ||
-    (input.snapshot.ref !== undefined && input.heldWorkingKeys?.has(input.snapshot.ref.key) === true);
-  if (input.showWorkingShelf && isRunningOrHeld) return "working";
   return "active";
 }
 
@@ -125,29 +119,7 @@ export function comparePinned(a: ClassifiedWorkspace, b: ClassifiedWorkspace): n
   return compareFallbackIdentity(a.snapshot, b.snapshot);
 }
 
-export function compareActive(
-  a: ClassifiedWorkspace,
-  b: ClassifiedWorkspace,
-  options: { readonly timeOrdered: boolean },
-): number {
-  if (options.timeOrdered) {
-    const aReturned = Math.max(
-      parseIsoMs(a.state.woke?.at),
-      parseIsoMs(a.snapshot.statusEnteredAt),
-      parseIsoMs(a.snapshot.lastPromptAt),
-      parseIsoMs(a.snapshot.createdAt),
-    );
-    const bReturned = Math.max(
-      parseIsoMs(b.state.woke?.at),
-      parseIsoMs(b.snapshot.statusEnteredAt),
-      parseIsoMs(b.snapshot.lastPromptAt),
-      parseIsoMs(b.snapshot.createdAt),
-    );
-    const cmp = compareTimestampsDesc(aReturned, bReturned);
-    if (cmp !== 0) return cmp;
-    return compareFallbackIdentity(a.snapshot, b.snapshot);
-  }
-
+export function compareActive(a: ClassifiedWorkspace, b: ClassifiedWorkspace): number {
   const keyCmp = compareOrderKeyAsc(a.state.activeOrderKey, b.state.activeOrderKey);
   if (keyCmp !== 0) return keyCmp;
   const aAnchor = Math.max(
@@ -165,22 +137,6 @@ export function compareActive(
     bAnchor || parseIsoMs(b.snapshot.statusEnteredAt),
   );
   if (anchorCmp !== 0) return anchorCmp;
-  return compareFallbackIdentity(a.snapshot, b.snapshot);
-}
-
-export function compareWorking(a: ClassifiedWorkspace, b: ClassifiedWorkspace): number {
-  const aTime = Math.max(
-    parseIsoMs(a.snapshot.lastPromptAt),
-    parseIsoMs(a.snapshot.statusEnteredAt),
-    parseIsoMs(a.snapshot.createdAt),
-  );
-  const bTime = Math.max(
-    parseIsoMs(b.snapshot.lastPromptAt),
-    parseIsoMs(b.snapshot.statusEnteredAt),
-    parseIsoMs(b.snapshot.createdAt),
-  );
-  const cmp = compareTimestampsDesc(aTime, bTime);
-  if (cmp !== 0) return cmp;
   return compareFallbackIdentity(a.snapshot, b.snapshot);
 }
 
@@ -222,15 +178,12 @@ export function classifyWorkspaces(
   snapshots: ReadonlyArray<PluginWorkspaceSnapshot>,
   options: {
     readonly nowMs: number;
-    readonly showWorkingShelf: boolean;
     readonly wakeOnAgentAttention?: boolean;
-    readonly heldWorkingKeys?: ReadonlySet<string>;
   },
 ): Record<SidebarSection, ClassifiedWorkspace[]> {
   const buckets: Record<SidebarSection, ClassifiedWorkspace[]> = {
     pinned: [],
     active: [],
-    working: [],
     snoozed: [],
     settled: [],
     hidden: [],
@@ -245,16 +198,13 @@ export function classifyWorkspaces(
       state,
       snooze,
       nowMs: options.nowMs,
-      showWorkingShelf: options.showWorkingShelf,
       wakeOnAgentAttention: options.wakeOnAgentAttention,
-      heldWorkingKeys: options.heldWorkingKeys,
     });
     buckets[section].push({ snapshot, state, snooze, section });
   }
 
   buckets.pinned.sort(comparePinned);
-  buckets.active.sort((a, b) => compareActive(a, b, { timeOrdered: options.showWorkingShelf }));
-  buckets.working.sort(compareWorking);
+  buckets.active.sort(compareActive);
   buckets.snoozed.sort(compareSnoozed);
   buckets.settled.sort(compareSettled);
   buckets.hidden.sort(compareHidden);

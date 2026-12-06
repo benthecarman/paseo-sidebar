@@ -44,12 +44,11 @@ export const sidebarLayoutSettings = defineSettings({
   schema: z.object({
     collapsedShelves: z
       .object({
-        working: z.boolean().default(true),
         snoozed: z.boolean().default(true),
         settled: z.boolean().default(true),
         hidden: z.boolean().default(true),
       })
-      .default({ working: true, snoozed: true, settled: true, hidden: true }),
+      .default({ snoozed: true, settled: true, hidden: true }),
     cardDisplay: CardDisplaySchema.default(DEFAULT_CARD_DISPLAY),
   }),
 });

@@ -101,7 +101,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   }, [hosts]);
 
   const toggleShelf = useCallback(
-    (shelf: "working" | "snoozed" | "settled" | "hidden") => {
+    (shelf: "snoozed" | "settled" | "hidden") => {
       if (layoutSettings.status !== "ready") return;
       void layoutSettings.save(
         {
@@ -253,7 +253,7 @@ function InboxSidebarBody({
   ) => void;
   readonly linkTargetRef: WorkspaceRef | null;
   readonly setLinkTargetRef: (ref: WorkspaceRef | null) => void;
-  readonly toggleShelf: (shelf: "working" | "snoozed" | "settled" | "hidden") => void;
+  readonly toggleShelf: (shelf: "snoozed" | "settled" | "hidden") => void;
 }) {
   // Multi-host safe project icon map: each host's daemon stores a compact icon once per project
   // in workspace metadata, so icons work across every connected host with zero RPC flicker.
@@ -302,17 +302,13 @@ function InboxSidebarBody({
     return () => clearTimeout(handle);
   }, [workingHold.nextExpiryMs]);
 
-  // No separate Working shelf: working workspaces stay in place in Active/Pinned
-  // and visually recede until they need attention.
   const buckets = useMemo(
     () =>
       classifyWorkspaces(snapshots, {
         nowMs,
-        showWorkingShelf: false,
         wakeOnAgentAttention: hostValues.wakeOnAgentAttention,
-        heldWorkingKeys: workingHold.heldKeys,
       }),
-    [snapshots, nowMs, hostValues.wakeOnAgentAttention, workingHold.heldKeys],
+    [snapshots, nowMs, hostValues.wakeOnAgentAttention],
   );
 
   // Zero-idle exact wake scheduler: only sets a single setTimeout aimed at the soonest snoozedUntil.
@@ -345,6 +341,33 @@ function InboxSidebarBody({
       void clearWorkspaceWoke(paseo, entry.snapshot.ref, entry.state).catch(() => {});
     }
   }, [activeKey, byKey, paseo]);
+
+  // Surface title regeneration errors via toast once per new failure (ignoring pre-existing errors on mount).
+  const seenTitleErrorsRef = useRef<Map<string, string | null> | null>(null);
+  useEffect(() => {
+    if (seenTitleErrorsRef.current === null) {
+      const initial = new Map<string, string | null>();
+      for (const [key, entry] of byKey) {
+        initial.set(key, entry.state.regenerateTitleError);
+      }
+      seenTitleErrorsRef.current = initial;
+      return;
+    }
+    const seen = seenTitleErrorsRef.current;
+    for (const [key, entry] of byKey) {
+      const err = entry.state.regenerateTitleError;
+      const prev = seen.get(key) ?? null;
+      if (err !== prev) {
+        seen.set(key, err);
+        if (err) {
+          toast.error(`Title regeneration failed: ${err}`);
+        }
+      }
+    }
+    for (const key of seen.keys()) {
+      if (!byKey.has(key)) seen.delete(key);
+    }
+  }, [byKey, toast]);
 
   const runAction = useCallback(
     async (fn: () => Promise<void>) => {
@@ -417,8 +440,20 @@ function InboxSidebarBody({
     : -1;
   const canReorderMenuSection = menuEntry?.section === "pinned" || menuEntry?.section === "active";
 
-  const visibleSettled = buckets.settled.slice(0, settledLimit);
-  const remainingSettled = buckets.settled.length - visibleSettled.length;
+  const activeSnoozedItem =
+    activeKey ? (buckets.snoozed.find((item) => item.snapshot.ref.key === activeKey) ?? null) : null;
+  const activeSettledItem =
+    activeKey ? (buckets.settled.find((item) => item.snapshot.ref.key === activeKey) ?? null) : null;
+  const activeHiddenItem =
+    activeKey ? (buckets.hidden.find((item) => item.snapshot.ref.key === activeKey) ?? null) : null;
+
+  const visibleSettledBase = buckets.settled.slice(0, settledLimit);
+  const visibleSettled =
+    activeSettledItem &&
+    !visibleSettledBase.some((item) => item.snapshot.ref.key === activeSettledItem.snapshot.ref.key)
+      ? [...visibleSettledBase, activeSettledItem]
+      : visibleSettledBase;
+  const remainingSettled = Math.max(0, buckets.settled.length - visibleSettled.length);
 
   const renderRow = (item: ClassifiedWorkspace, section: SidebarSection) => (
     <WorkspaceRow
@@ -465,7 +500,7 @@ function InboxSidebarBody({
           </Text>
         ) : null}
 
-        {/* 3. Snoozed (collapsible shelf) */}
+        {/* 3. Snoozed (collapsible shelf; keeps currently open row visible when collapsed) */}
         {buckets.snoozed.length > 0 ? (
           <View style={{ marginTop: 8 }}>
             <ShelfHeader
@@ -477,12 +512,14 @@ function InboxSidebarBody({
               onPress={() => toggleShelf("snoozed")}
             />
             {layoutValues.collapsedShelves.snoozed
-              ? null
+              ? activeSnoozedItem
+                ? renderRow(activeSnoozedItem, "snoozed")
+                : null
               : buckets.snoozed.map((item) => renderRow(item, "snoozed"))}
           </View>
         ) : null}
 
-        {/* 4. Settled (collapsible, paged shelf) */}
+        {/* 4. Settled (collapsible, paged shelf; keeps currently open row visible when collapsed) */}
         {buckets.settled.length > 0 ? (
           <View style={{ marginTop: 8 }}>
             <ShelfHeader
@@ -493,7 +530,11 @@ function InboxSidebarBody({
               theme={view.theme}
               onPress={() => toggleShelf("settled")}
             />
-            {layoutValues.collapsedShelves.settled ? null : (
+            {layoutValues.collapsedShelves.settled ? (
+              activeSettledItem ? (
+                renderRow(activeSettledItem, "settled")
+              ) : null
+            ) : (
               <>
                 {visibleSettled.map((item) => renderRow(item, "settled"))}
                 {remainingSettled > 0 ? (
@@ -525,7 +566,9 @@ function InboxSidebarBody({
               onPress={() => toggleShelf("hidden")}
             />
             {layoutValues.collapsedShelves.hidden
-              ? null
+              ? activeHiddenItem
+                ? renderRow(activeHiddenItem, "hidden")
+                : null
               : buckets.hidden.map((item) => renderRow(item, "hidden"))}
           </View>
         ) : null}
