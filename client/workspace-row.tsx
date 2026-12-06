@@ -16,7 +16,12 @@ import {
 } from "../shared/metadata";
 import type { SidebarSection } from "../shared/sections";
 import { RelativeAgeText, SnoozeBadgeText } from "./time-labels";
-import { openExternal, webRowContainerProps } from "./web";
+import {
+  extractPressAnchor,
+  openExternal,
+  webRowContainerProps,
+  type MenuAnchorPoint,
+} from "./web";
 
 function projectInitials(displayName: string): string {
   const words = displayName
@@ -95,7 +100,7 @@ export interface WorkspaceRowCallbacks {
   readonly onWake: (ref: WorkspaceRef) => void;
   readonly onSettle: (ref: WorkspaceRef) => void;
   readonly onUnsettle: (ref: WorkspaceRef) => void;
-  readonly onOpenMenu: (ref: WorkspaceRef) => void;
+  readonly onOpenMenu: (ref: WorkspaceRef, anchor: MenuAnchorPoint | null) => void;
 }
 
 export function WorkspaceRow({
@@ -131,7 +136,14 @@ export function WorkspaceRow({
   const handleWake = useCallback(() => callbacks.onWake(reference), [callbacks, reference]);
   const handleSettle = useCallback(() => callbacks.onSettle(reference), [callbacks, reference]);
   const handleUnsettle = useCallback(() => callbacks.onUnsettle(reference), [callbacks, reference]);
-  const handleOpenMenu = useCallback(() => callbacks.onOpenMenu(reference), [callbacks, reference]);
+  const handleOpenMenu = useCallback(
+    (anchor: MenuAnchorPoint | null = null) => callbacks.onOpenMenu(reference, anchor),
+    [callbacks, reference],
+  );
+  const handleOpenMenuFromPress = useCallback(
+    (event?: unknown) => callbacks.onOpenMenu(reference, extractPressAnchor(event)),
+    [callbacks, reference],
+  );
   const handleOpenPr = useCallback(() => {
     if (pr?.url) void openExternal(pr.url);
   }, [pr?.url]);
@@ -140,7 +152,7 @@ export function WorkspaceRow({
     () =>
       webRowContainerProps({
         onHoverChange: setHovered,
-        onContextMenu: handleOpenMenu,
+        onContextMenu: (anchor) => handleOpenMenu(anchor),
       }),
     [handleOpenMenu],
   );
@@ -312,7 +324,7 @@ export function WorkspaceRow({
           accessibilityRole="button"
           accessibilityLabel={`${row.title}${row.indicatorLabel ? `, ${row.indicatorLabel}` : ""}`}
           onPress={handleOpen}
-          onLongPress={handleOpenMenu}
+          onLongPress={() => handleOpenMenu(null)}
           style={titlePressAreaStyle}
         >
           <View style={projectIconSlotStyle}>
@@ -424,7 +436,7 @@ export function WorkspaceRow({
               label={`Actions for ${row.title}`}
               color={colors.foregroundMuted}
               hoverBg={colors.surface2}
-              onPress={handleOpenMenu}
+              onPress={handleOpenMenuFromPress}
             />
           </View>
         ) : (
@@ -453,7 +465,7 @@ export function WorkspaceRow({
                 label={`Actions for ${row.title}`}
                 color={colors.foregroundMuted}
                 hoverBg={colors.surface2}
-                onPress={handleOpenMenu}
+                onPress={handleOpenMenuFromPress}
               />
             ) : null}
           </View>
@@ -489,7 +501,7 @@ export function WorkspaceRow({
 
       {/* GitHub snooze error detail when expanded in Snoozed */}
       {section === "snoozed" && snoozeHasError && snooze?.github?.lastError ? (
-        <Pressable accessibilityRole="button" onPress={handleOpenMenu} style={wokeLineStyle}>
+        <Pressable accessibilityRole="button" onPress={handleOpenMenuFromPress} style={wokeLineStyle}>
           <Text
             numberOfLines={1}
             style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
@@ -513,7 +525,7 @@ function ActionIconButton({
   readonly label: string;
   readonly color: string;
   readonly hoverBg: string;
-  readonly onPress: () => void;
+  readonly onPress: (event?: unknown) => void;
 }) {
   return (
     <Pressable

@@ -47,6 +47,7 @@ import {
 } from "./workspace-actions";
 import { WorkspaceMenuModal } from "./workspace-menu-modal";
 import { WorkspaceRow, type WorkspaceRowCallbacks } from "./workspace-row";
+import type { MenuAnchorPoint } from "./web";
 
 declare function setTimeout(handler: () => void, timeoutMs: number): unknown;
 declare function clearTimeout(handle: unknown): void;
@@ -81,7 +82,10 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const [settledLimit, setSettledLimit] = useState(SETTLED_PAGE_SIZE);
   const [undoEntry, setUndoEntry] = useState<UndoEntry | null>(null);
   const [snoozeTargetRef, setSnoozeTargetRef] = useState<WorkspaceRef | null>(null);
-  const [menuTargetRef, setMenuTargetRef] = useState<WorkspaceRef | null>(null);
+  const [menuTarget, setMenuTarget] = useState<{
+    readonly ref: WorkspaceRef;
+    readonly anchor: MenuAnchorPoint | null;
+  } | null>(null);
   const [linkTargetRef, setLinkTargetRef] = useState<WorkspaceRef | null>(null);
   const undoTimerRef = useRef<unknown>(null);
 
@@ -146,8 +150,8 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           showUndo={showUndo}
           snoozeTargetRef={snoozeTargetRef}
           setSnoozeTargetRef={setSnoozeTargetRef}
-          menuTargetRef={menuTargetRef}
-          setMenuTargetRef={setMenuTargetRef}
+          menuTarget={menuTarget}
+          setMenuTarget={setMenuTarget}
           linkTargetRef={linkTargetRef}
           setLinkTargetRef={setLinkTargetRef}
           toggleShelf={toggleShelf}
@@ -232,8 +236,8 @@ function InboxSidebarBody({
   showUndo,
   snoozeTargetRef,
   setSnoozeTargetRef,
-  menuTargetRef,
-  setMenuTargetRef,
+  menuTarget,
+  setMenuTarget,
   linkTargetRef,
   setLinkTargetRef,
   toggleShelf,
@@ -254,8 +258,10 @@ function InboxSidebarBody({
   readonly showUndo: (entry: UndoEntry) => void;
   readonly snoozeTargetRef: WorkspaceRef | null;
   readonly setSnoozeTargetRef: (ref: WorkspaceRef | null) => void;
-  readonly menuTargetRef: WorkspaceRef | null;
-  readonly setMenuTargetRef: (ref: WorkspaceRef | null) => void;
+  readonly menuTarget: { readonly ref: WorkspaceRef; readonly anchor: MenuAnchorPoint | null } | null;
+  readonly setMenuTarget: (
+    target: { readonly ref: WorkspaceRef; readonly anchor: MenuAnchorPoint | null } | null,
+  ) => void;
   readonly linkTargetRef: WorkspaceRef | null;
   readonly setLinkTargetRef: (ref: WorkspaceRef | null) => void;
   readonly toggleShelf: (shelf: "working" | "snoozed" | "settled") => void;
@@ -411,15 +417,15 @@ function InboxSidebarBody({
           ),
         );
       },
-      onOpenMenu: (ref) => setMenuTargetRef(ref),
+      onOpenMenu: (ref, anchor) => setMenuTarget({ ref, anchor }),
     }),
-    [byKey, paseo, view.navigation, runAction, setSnoozeTargetRef, setMenuTargetRef],
+    [byKey, paseo, view.navigation, runAction, setSnoozeTargetRef, setMenuTarget],
   );
 
   const { colors } = view.theme;
 
   const snoozeEntry = snoozeTargetRef ? (byKey.get(snoozeTargetRef.key) ?? null) : null;
-  const menuEntry = menuTargetRef ? (byKey.get(menuTargetRef.key) ?? null) : null;
+  const menuEntry = menuTarget ? (byKey.get(menuTarget.ref.key) ?? null) : null;
   const linkEntry = linkTargetRef ? (byKey.get(linkTargetRef.key) ?? null) : null;
 
   const snoozeDetectedTarget = snoozeEntry
@@ -623,12 +629,14 @@ function InboxSidebarBody({
         }}
       />
 
-      {/* Row action / right-click context menu modal */}
+      {/* Row action / right-click floating context menu */}
       <WorkspaceMenuModal
         open={menuEntry !== null}
         onOpenChange={(open) => {
-          if (!open) setMenuTargetRef(null);
+          if (!open) setMenuTarget(null);
         }}
+        anchor={menuTarget?.anchor ?? null}
+        compact={view.layout.compact}
         workspaceTitle={menuEntry ? (menuEntry.snapshot.title ?? menuEntry.snapshot.name) : ""}
         branch={menuEntry?.snapshot.branch ?? null}
         directory={menuEntry?.snapshot.directory ?? ""}
