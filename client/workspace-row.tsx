@@ -437,13 +437,9 @@ export function WorkspaceRow({
 
   const visibleProjectName = cardDisplay.showProjectName ? row.projectDisplayName : null;
   const visibleHostLabel = cardDisplay.showHostLabel ? hostLabel : null;
-  const hasHeaderLeft =
-    cardDisplay.showProjectIcon ||
-    Boolean(visibleProjectName) ||
-    Boolean(visibleHostLabel) ||
-    section === "pinned";
-  const hasHeaderRight = Boolean(topStatus) || Boolean(restingAgeIso);
-  const showHeaderRow = hasHeaderLeft || hasHeaderRight;
+  // Only render a separate top header row when project name or host label is visible;
+  // otherwise fold the icon, pin, status/age, and hover actions cleanly onto the title row.
+  const showHeaderRow = Boolean(visibleProjectName) || Boolean(visibleHostLabel);
 
   // Bottom meta: branch (flexible, truncates cleanly) on the left; PR/issue + diffstat fixed on the right.
   const visibleBranch = cardDisplay.showBranch ? row.branch : null;
@@ -456,6 +452,17 @@ export function WorkspaceRow({
   const checks = visiblePr && cardDisplay.showPrChecks ? checksMeta(visiblePr.checksState, colors) : null;
   const hasBottomMeta =
     Boolean(visibleBranch) || Boolean(visiblePr) || Boolean(visibleIssue) || hasDiffStat;
+
+  const lineCount = (showHeaderRow ? 1 : 0) + 1 + (hasBottomMeta ? 1 : 0) + (woke ? 1 : 0);
+  const dynamicCardContainerStyle = {
+    paddingHorizontal: 10,
+    paddingVertical: lineCount === 1 ? 5 : lineCount === 2 ? 6 : 7,
+    marginHorizontal: 4,
+    marginVertical: lineCount === 1 ? 0 : 1,
+    borderRadius: 6,
+    backgroundColor: isSelected ? colors.surface2 : hovered ? colors.surface1 : "transparent",
+    opacity: rowOpacity,
+  } as const;
 
   const quickActionsNode = (
     <View style={quickActionsStyle}>
@@ -483,9 +490,59 @@ export function WorkspaceRow({
     </View>
   );
 
+  const rightStatusSlotNode = showQuickActions ? (
+    quickActionsNode
+  ) : (
+    <View style={trailingMetaStyle}>
+      {topStatus ? (
+        <Pressable accessibilityRole="button" onPress={handleOpen} style={statusPillStyle}>
+          <Icon name={topStatus.icon} size={13} color={topStatus.color} />
+          <Text
+            numberOfLines={1}
+            style={{
+              color: topStatus.color,
+              fontSize: 11.5,
+              lineHeight: 16,
+              fontWeight: "500",
+            }}
+          >
+            {topStatus.label}
+          </Text>
+          {topStatus.showDuration && cardDisplay.showWorkingDuration ? (
+            <WorkingDurationText
+              startedAt={workingStartedAt}
+              style={{
+                color: topStatus.color,
+                fontSize: 11.5,
+                lineHeight: 16,
+                fontWeight: "500",
+              }}
+            />
+          ) : null}
+        </Pressable>
+      ) : restingAgeIso ? (
+        <RelativeAgeText
+          isoTimestamp={restingAgeIso}
+          style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}
+        />
+      ) : null}
+      {compact ? (
+        <ActionIconButton
+          icon="MoreHorizontal"
+          label={`Actions for ${row.title}`}
+          color={colors.foregroundMuted}
+          hoverBg={colors.surface2}
+          onPress={handleOpenMenuFromPress}
+        />
+      ) : null}
+    </View>
+  );
+
+  const inlineBottomIndent = !showHeaderRow && cardDisplay.showProjectIcon ? 22 : 0;
+
   return (
-    <View {...webProps} style={rowContainerStyle}>
-      {/* Line 1: Project icon + project name (+ host in multi-host) + Pin + SIBLING top-right status / hover actions */}
+    <View {...webProps} style={dynamicCardContainerStyle}>
+      {/* Line 1 (only when project name or host label is visible) */}
       {showHeaderRow ? (
         <View style={headerLineStyle}>
           <Pressable
@@ -543,64 +600,22 @@ export function WorkspaceRow({
           </Pressable>
 
           {/* Sibling right slot: status label at rest, swaps to hover actions on hover */}
-          {showQuickActions ? (
-            quickActionsNode
-          ) : (
-            <View style={trailingMetaStyle}>
-              {topStatus ? (
-                <Pressable accessibilityRole="button" onPress={handleOpen} style={statusPillStyle}>
-                  <Icon name={topStatus.icon} size={13} color={topStatus.color} />
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      color: topStatus.color,
-                      fontSize: 11.5,
-                      lineHeight: 16,
-                      fontWeight: "500",
-                    }}
-                  >
-                    {topStatus.label}
-                  </Text>
-                  {topStatus.showDuration && cardDisplay.showWorkingDuration ? (
-                    <WorkingDurationText
-                      startedAt={workingStartedAt}
-                      style={{
-                        color: topStatus.color,
-                        fontSize: 11.5,
-                        lineHeight: 16,
-                        fontWeight: "500",
-                      }}
-                    />
-                  ) : null}
-                </Pressable>
-              ) : restingAgeIso ? (
-                <RelativeAgeText
-                  isoTimestamp={restingAgeIso}
-                  style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}
-                />
-              ) : null}
-              {compact ? (
-                <ActionIconButton
-                  icon="MoreHorizontal"
-                  label={`Actions for ${row.title}`}
-                  color={colors.foregroundMuted}
-                  hoverBg={colors.surface2}
-                  onPress={handleOpenMenuFromPress}
-                />
-              ) : null}
-            </View>
-          )}
+          {rightStatusSlotNode}
         </View>
       ) : null}
 
-      {/* Line 2: Full-width workspace title (with inline quick actions when header row is hidden) */}
+      {/* Title row: full-width when header is shown, or folds icon + pin + right status slot inline */}
       <View style={showHeaderRow ? titleRowStyle : titleRowCompactStyle}>
         <Pressable
           accessibilityRole="button"
+          accessibilityLabel={`${row.title}${topStatus ? `, ${topStatus.label}` : ""}`}
           onPress={handleOpen}
           onLongPress={() => handleOpenMenu(null)}
-          style={titlePressStyle}
+          style={showHeaderRow ? titlePressStyle : inlineTitlePressStyle}
         >
+          {!showHeaderRow && cardDisplay.showProjectIcon ? (
+            <View style={fixedIconWrapStyle}>{projectIconElement}</View>
+          ) : null}
           <Text
             numberOfLines={1}
             style={{
@@ -615,22 +630,24 @@ export function WorkspaceRow({
           >
             {row.title}
           </Text>
+          {!showHeaderRow && section === "pinned" ? (
+            <View style={fixedIconWrapStyle}>
+              <Icon name="Pin" size={11} color={colors.foregroundMuted} />
+            </View>
+          ) : null}
         </Pressable>
-        {!showHeaderRow && showQuickActions ? quickActionsNode : null}
-        {!showHeaderRow && compact ? (
-          <ActionIconButton
-            icon="MoreHorizontal"
-            label={`Actions for ${row.title}`}
-            color={colors.foregroundMuted}
-            hoverBg={colors.surface2}
-            onPress={handleOpenMenuFromPress}
-          />
-        ) : null}
+        {!showHeaderRow ? rightStatusSlotNode : null}
       </View>
 
-      {/* Line 3: Branch (left, truncates cleanly) + PR/checks/review + diffstat (right, never squished) */}
+      {/* Bottom meta: Branch (left, truncates cleanly) + PR/checks/review + diffstat (right) */}
       {hasBottomMeta ? (
-        <View style={bottomMetaLineStyle}>
+        <View
+          style={
+            inlineBottomIndent > 0
+              ? [bottomMetaLineStyle, { paddingLeft: inlineBottomIndent }]
+              : bottomMetaLineStyle
+          }
+        >
           {visibleBranch ? (
             <Pressable accessibilityRole="button" onPress={handleOpen} style={branchItemStyle}>
               <View style={fixedIconWrapStyle}>
@@ -707,7 +724,15 @@ export function WorkspaceRow({
 
       {/* Woke reason line (only while freshly woken & unvisited) */}
       {woke ? (
-        <Pressable accessibilityRole="button" onPress={handleOpen} style={wokeLineStyle}>
+        <Pressable
+          accessibilityRole="button"
+          onPress={handleOpen}
+          style={
+            inlineBottomIndent > 0
+              ? [wokeLineStyle, { paddingLeft: inlineBottomIndent }]
+              : wokeLineStyle
+          }
+        >
           <Icon name="Bell" size={11} color={colors.statusWarning} />
           <Text
             numberOfLines={1}
@@ -854,10 +879,7 @@ export function CardDisplayPreview({
           const ageLabel = cardDisplay.showRelativeAge ? (sample.relativeAgeLabel ?? null) : null;
           const visibleProjectName = cardDisplay.showProjectName ? sample.projectDisplayName : null;
           const visibleHostLabel = cardDisplay.showHostLabel ? sample.hostLabel : null;
-          const hasHeaderLeft =
-            cardDisplay.showProjectIcon || Boolean(visibleProjectName) || Boolean(visibleHostLabel);
-          const hasHeaderRight = Boolean(topStatus) || Boolean(ageLabel);
-          const showHeaderRow = hasHeaderLeft || hasHeaderRight;
+          const showHeaderRow = Boolean(visibleProjectName) || Boolean(visibleHostLabel);
 
           const visibleBranch = cardDisplay.showBranch ? sample.branch : null;
           const visiblePr = cardDisplay.showPullRequest ? (sample.pr ?? null) : null;
@@ -868,14 +890,95 @@ export function CardDisplayPreview({
           const hasBottomMeta =
             Boolean(visibleBranch) || Boolean(visiblePr) || Boolean(visibleDiffStat);
 
+          const lineCount = (showHeaderRow ? 1 : 0) + 1 + (hasBottomMeta ? 1 : 0);
+          const inlineBottomIndent = !showHeaderRow && cardDisplay.showProjectIcon ? 22 : 0;
+
+          const previewIconNode = (
+            <View style={fixedIconWrapStyle}>
+              <View
+                style={{
+                  width: 16,
+                  height: 16,
+                  borderRadius: 4,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  overflow: "hidden",
+                  backgroundColor: sample.usePaseoIcon ? "transparent" : colors.surface2,
+                  borderWidth: sample.usePaseoIcon ? 0 : 1,
+                  borderColor: colors.border,
+                }}
+              >
+                {sample.usePaseoIcon ? (
+                  <Icon icon={{ svg: PASEO_FAVICON_SVG }} size={16} color={colors.foreground} />
+                ) : (
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: 8,
+                      fontWeight: "700",
+                      lineHeight: 10,
+                    }}
+                  >
+                    {projectInitials(sample.projectDisplayName)}
+                  </Text>
+                )}
+              </View>
+            </View>
+          );
+
+          const previewRightSlot =
+            topStatus || ageLabel ? (
+              <View style={trailingMetaStyle}>
+                {topStatus ? (
+                  <View style={statusPillStyle}>
+                    <Icon name={topStatus.icon} size={13} color={topStatus.color} />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: topStatus.color,
+                        fontSize: 11.5,
+                        lineHeight: 16,
+                        fontWeight: "500",
+                      }}
+                    >
+                      {topStatus.label}
+                    </Text>
+                    {topStatus.showDuration &&
+                    cardDisplay.showWorkingDuration &&
+                    sample.workingDurationLabel ? (
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: topStatus.color,
+                          fontSize: 11.5,
+                          lineHeight: 16,
+                          fontWeight: "500",
+                        }}
+                      >
+                        {sample.workingDurationLabel}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : ageLabel ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}
+                  >
+                    {ageLabel}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null;
+
           return (
             <View
               key={sample.id}
               style={{
                 paddingHorizontal: 10,
-                paddingVertical: 7,
+                paddingVertical: lineCount === 1 ? 5 : lineCount === 2 ? 6 : 7,
                 marginHorizontal: 4,
-                marginVertical: 1,
+                marginVertical: lineCount === 1 ? 0 : 1,
                 borderRadius: 6,
                 backgroundColor: "transparent",
                 opacity: rowOpacity,
@@ -884,39 +987,7 @@ export function CardDisplayPreview({
               {showHeaderRow ? (
                 <View style={headerLineStyle}>
                   <View style={headerLeftPressStyle}>
-                    {cardDisplay.showProjectIcon ? (
-                      <View style={fixedIconWrapStyle}>
-                        <View
-                          style={{
-                            width: 16,
-                            height: 16,
-                            borderRadius: 4,
-                            alignItems: "center",
-                            justifyContent: "center",
-                            overflow: "hidden",
-                            backgroundColor: sample.usePaseoIcon ? "transparent" : colors.surface2,
-                            borderWidth: sample.usePaseoIcon ? 0 : 1,
-                            borderColor: colors.border,
-                          }}
-                        >
-                          {sample.usePaseoIcon ? (
-                            <Icon icon={{ svg: PASEO_FAVICON_SVG }} size={16} color={colors.foreground} />
-                          ) : (
-                            <Text
-                              numberOfLines={1}
-                              style={{
-                                color: colors.foregroundMuted,
-                                fontSize: 8,
-                                fontWeight: "700",
-                                lineHeight: 10,
-                              }}
-                            >
-                              {projectInitials(sample.projectDisplayName)}
-                            </Text>
-                          )}
-                        </View>
-                      </View>
-                    ) : null}
+                    {cardDisplay.showProjectIcon ? previewIconNode : null}
                     {visibleProjectName ? (
                       <Text
                         numberOfLines={1}
@@ -963,67 +1034,38 @@ export function CardDisplayPreview({
                     ) : null}
                   </View>
 
-                  <View style={trailingMetaStyle}>
-                    {topStatus ? (
-                      <View style={statusPillStyle}>
-                        <Icon name={topStatus.icon} size={13} color={topStatus.color} />
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            color: topStatus.color,
-                            fontSize: 11.5,
-                            lineHeight: 16,
-                            fontWeight: "500",
-                          }}
-                        >
-                          {topStatus.label}
-                        </Text>
-                        {topStatus.showDuration &&
-                        cardDisplay.showWorkingDuration &&
-                        sample.workingDurationLabel ? (
-                          <Text
-                            numberOfLines={1}
-                            style={{
-                              color: topStatus.color,
-                              fontSize: 11.5,
-                              lineHeight: 16,
-                              fontWeight: "500",
-                            }}
-                          >
-                            {sample.workingDurationLabel}
-                          </Text>
-                        ) : null}
-                      </View>
-                    ) : ageLabel ? (
-                      <Text
-                        numberOfLines={1}
-                        style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}
-                      >
-                        {ageLabel}
-                      </Text>
-                    ) : null}
-                  </View>
+                  {previewRightSlot}
                 </View>
               ) : null}
 
               <View style={showHeaderRow ? titleRowStyle : titleRowCompactStyle}>
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color: shouldRecede ? colors.foregroundMuted : colors.foreground,
-                    fontSize: 13,
-                    lineHeight: 18,
-                    fontWeight: shouldRecede ? "400" : "500",
-                    flex: 1,
-                    minWidth: 0,
-                  }}
-                >
-                  {sample.title}
-                </Text>
+                <View style={showHeaderRow ? titlePressStyle : inlineTitlePressStyle}>
+                  {!showHeaderRow && cardDisplay.showProjectIcon ? previewIconNode : null}
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: shouldRecede ? colors.foregroundMuted : colors.foreground,
+                      fontSize: 13,
+                      lineHeight: 18,
+                      fontWeight: shouldRecede ? "400" : "500",
+                      flex: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    {sample.title}
+                  </Text>
+                </View>
+                {!showHeaderRow ? previewRightSlot : null}
               </View>
 
               {hasBottomMeta ? (
-                <View style={bottomMetaLineStyle}>
+                <View
+                  style={
+                    inlineBottomIndent > 0
+                      ? [bottomMetaLineStyle, { paddingLeft: inlineBottomIndent }]
+                      : bottomMetaLineStyle
+                  }
+                >
                   {visibleBranch ? (
                     <View style={branchItemStyle}>
                       <View style={fixedIconWrapStyle}>
@@ -1150,6 +1192,14 @@ const titleRowCompactStyle = {
 const titlePressStyle = {
   flexDirection: "row",
   alignItems: "center",
+  flex: 1,
+  minWidth: 0,
+} as const;
+
+const inlineTitlePressStyle = {
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 6,
   flex: 1,
   minWidth: 0,
 } as const;
