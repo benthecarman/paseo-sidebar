@@ -120,7 +120,7 @@ function CardDisplaySettingsSection({
         />
         <SettingsSwitch
           label="Project name"
-          hint="Show the project name above the workspace title."
+          hint="Show the project name in the subtitle line beneath the title."
           value={card.showProjectName}
           disabled={layoutSettings.saving}
           onValueChange={(showProjectName) => saveCardPatch({ showProjectName })}
@@ -133,29 +133,29 @@ function CardDisplaySettingsSection({
           onValueChange={(showHostLabel) => saveCardPatch({ showHostLabel })}
         />
         <SettingsSwitch
-          label="Status badge"
-          hint="Show Working, Done, Input, Failed, and Woke badges in the top-right slot."
+          label="Status label"
+          hint="Show Working, Done, Input, Failed, and Woke status in the subtitle line."
           value={card.showStatusBadge}
           disabled={layoutSettings.saving}
           onValueChange={(showStatusBadge) => saveCardPatch({ showStatusBadge })}
         />
         <SettingsSwitch
           label="Working elapsed duration"
-          hint="Show live elapsed time next to the Working badge (e.g. Working 2m)."
+          hint="Show live elapsed time next to Working (e.g. Working 3m)."
           value={card.showWorkingDuration}
           disabled={layoutSettings.saving || !card.showStatusBadge}
           onValueChange={(showWorkingDuration) => saveCardPatch({ showWorkingDuration })}
         />
         <SettingsSwitch
           label="Relative timestamp"
-          hint="Show quiet age (e.g. 1d, 3h) on resting cards with no active status badge."
+          hint="Show quiet age (e.g. 1d, 40m) on resting rows."
           value={card.showRelativeAge}
           disabled={layoutSettings.saving}
           onValueChange={(showRelativeAge) => saveCardPatch({ showRelativeAge })}
         />
         <SettingsSwitch
           label="Branch name"
-          hint="Show the current Git branch on the bottom row of each card."
+          hint="Show the current Git branch in the subtitle line."
           value={card.showBranch}
           disabled={layoutSettings.saving}
           onValueChange={(showBranch) => saveCardPatch({ showBranch })}
@@ -176,7 +176,7 @@ function CardDisplaySettingsSection({
         />
         <SettingsSwitch
           label="Diff stats (+add -del)"
-          hint="Show line additions and deletions on the bottom-right of each card."
+          hint="Show line additions and deletions on the right side of the title row."
           value={card.showDiffStat}
           disabled={layoutSettings.saving}
           onValueChange={(showDiffStat) => saveCardPatch({ showDiffStat })}
