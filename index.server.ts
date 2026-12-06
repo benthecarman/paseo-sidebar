@@ -3,6 +3,7 @@ import { checkGitHubAuthRpc, ensureMonitorRpc } from "./shared/rpc";
 import { DEFAULT_HOST_SETTINGS, sidebarHostSettings } from "./shared/settings";
 import { GitHubAuthStore } from "./server/github-auth";
 import { logError } from "./server/runtime-globals";
+import { TITLE_GENERATOR_ROLE_META_KEY } from "./server/title-generator";
 import { WorkspaceMonitor } from "./server/workspace-monitor";
 
 export default function contribute(server: PluginServerContext) {
@@ -73,6 +74,24 @@ export default function contribute(server: PluginServerContext) {
 
   server.addHook("agent.turn.after", async (_payload, { paseo }) => {
     ensureMonitor(paseo);
+  });
+
+  // Defense-in-depth: immediately deny and interrupt any permission request from a
+  // title-regeneration helper agent if a provider ever attempts a tool call.
+  server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
+    if (agent.metadata?.[TITLE_GENERATOR_ROLE_META_KEY] !== true) return;
+    try {
+      await paseo.agents.ref(agent.id).respondToPermission({
+        requestId: request.id,
+        response: {
+          behavior: "deny",
+          message: "Tools are disabled during title regeneration.",
+          interrupt: true,
+        },
+      });
+    } catch (error) {
+      logError(`Failed to deny permission for title helper agent ${agent.id}`, error);
+    }
   });
 
   return async () => {

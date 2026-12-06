@@ -1,4 +1,5 @@
 import type { ChecksState, WorkspacePrSummary } from "../shared/metadata";
+import { isSafeHttpsUrl } from "../shared/safe-content";
 
 interface RuntimeCheck {
   readonly status?: string;
@@ -57,7 +58,7 @@ export function normalizeRuntimePrSummary(
 ): WorkspacePrSummary | null {
   if (!pr) return null;
   const number = pr.number ?? extractPrNumberFromUrl(pr.url);
-  if (!number || !pr.url) return null;
+  if (!number || !pr.url || !isSafeHttpsUrl(pr.url)) return null;
 
   return {
     number,

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -19,6 +19,9 @@ import {
   DEFAULT_GITHUB_TRIGGERS,
   DEFAULT_SIDEBAR_STATE,
   ICON_META_KEY,
+  parseSidebarStateValue,
+  parseWorkspacePrValue,
+  parseWorkspaceProjectIconValue,
   PR_META_KEY,
   prSummariesEqual,
   readSidebarState,
@@ -76,10 +79,18 @@ import {
 import { deriveChecksState, normalizeRuntimePrSummary } from "../server/pr-sync";
 import { ProjectIconStore } from "../server/project-icons";
 import {
+  buildTextOnlyTitleAgentConfig,
   resolveTitleGenerationCandidates,
   sanitizeGeneratedTitle,
+  supportsEnforcedTextOnlyTitleGeneration,
   type ProviderSnapshotLike,
 } from "../server/title-generator";
+import {
+  isSafeHttpsUrl,
+  isSafeRasterDataUri,
+  isSafeSvgMarkup,
+  normalizeAndValidateSvg,
+} from "../shared/safe-content";
 import { reconcileWorkingHolds } from "../shared/working-hold";
 
 function makeWorkspace(
@@ -798,6 +809,14 @@ describe("Title regeneration provider selection & output cleanup", () => {
       ],
     },
     {
+      provider: "opencode",
+      enabled: true,
+      models: [
+        { id: "anthropic/claude-haiku-4-5" },
+        { id: "openai/gpt-5.4-mini", isDefault: true },
+      ],
+    },
+    {
       provider: "codex",
       enabled: true,
       models: [
@@ -812,14 +831,15 @@ describe("Title regeneration provider selection & output cleanup", () => {
     },
   ];
 
-  it("honors manual metadataGeneration.providers order and skips disabled providers", () => {
+  it("honors manual metadataGeneration.providers order, skipping disabled and non-text-only providers", () => {
     const candidates = resolveTitleGenerationCandidates({
       metadataGeneration: {
         providers: [
           { provider: "disabled-prov", model: "disabled-haiku" },
           { provider: "codex", model: "gpt-5.4-mini", thinkingOptionId: "low" },
+          { provider: "opencode", model: "gpt-5.4-mini" },
           { provider: "claude" },
-          { provider: "codex", model: "gpt-5.4-mini", thinkingOptionId: "low" },
+          { provider: "opencode", model: "openai/gpt-5.4-mini" },
         ],
       },
       providers: sampleProviders,
@@ -827,12 +847,12 @@ describe("Title regeneration provider selection & output cleanup", () => {
     });
 
     expect(candidates).toEqual([
-      { provider: "codex", model: "gpt-5.4-mini", thinkingOptionId: "low" },
+      { provider: "opencode", model: "openai/gpt-5.4-mini" },
       { provider: "claude", model: "claude-sonnet-4-6" },
     ]);
   });
 
-  it("uses Paseo automatic defaults order then primary agent fallback when config is empty", () => {
+  it("uses automatic defaults strictly over enforced text-only providers and returns empty when none are enabled", () => {
     const candidates = resolveTitleGenerationCandidates({
       metadataGeneration: { providers: [] },
       providers: sampleProviders,
@@ -841,9 +861,55 @@ describe("Title regeneration provider selection & output cleanup", () => {
 
     expect(candidates).toEqual([
       { provider: "claude", model: "claude-haiku-4-5" },
-      { provider: "codex", model: "gpt-5.4-mini", thinkingOptionId: "low" },
-      { provider: "codex", model: "gpt-5.4" },
+      { provider: "opencode", model: "openai/gpt-5.4-mini", thinkingOptionId: "low" },
     ]);
+
+    const codexOnly = resolveTitleGenerationCandidates({
+      metadataGeneration: { providers: [] },
+      providers: [sampleProviders[2]!],
+      fallbackSelection: { provider: "codex", model: "gpt-5.4" },
+    });
+    expect(codexOnly).toEqual([]);
+  });
+
+  it("builds enforced no-tool configs for claude and opencode and rejects unsupported providers", () => {
+    expect(supportsEnforcedTextOnlyTitleGeneration("claude")).toBe(true);
+    expect(supportsEnforcedTextOnlyTitleGeneration("opencode")).toBe(true);
+    expect(supportsEnforcedTextOnlyTitleGeneration("codex")).toBe(false);
+
+    const claudeCfg = buildTextOnlyTitleAgentConfig({
+      provider: "claude",
+      model: "claude-haiku-4-5",
+    });
+    expect(claudeCfg?.provider).toBe("claude/claude-haiku-4-5");
+    expect(claudeCfg?.modeId).toBe("default");
+    expect(claudeCfg?.mcpServers).toEqual({});
+    expect(claudeCfg?.options?.allowedTools).toEqual([]);
+    expect(claudeCfg?.options?.extraArgs).toEqual({
+      tools: "",
+      "disable-slash-commands": null,
+      "strict-mcp-config": null,
+    });
+    expect(Array.isArray(claudeCfg?.options?.disallowedTools)).toBe(true);
+    expect(
+      (claudeCfg?.options?.settings as { permissions?: { deny?: string[] } } | undefined)?.permissions
+        ?.deny,
+    ).toContain("Bash(*)");
+
+    const openCodeCfg = buildTextOnlyTitleAgentConfig({
+      provider: "opencode",
+      model: "openai/gpt-5.4-mini",
+    });
+    expect(openCodeCfg?.provider).toBe("opencode/openai/gpt-5.4-mini");
+    expect(openCodeCfg?.mcpServers).toEqual({});
+    expect(openCodeCfg?.options).toEqual({
+      auto_accept: false,
+      permission: "deny",
+    });
+
+    expect(
+      buildTextOnlyTitleAgentConfig({ provider: "codex", model: "gpt-5.4-mini" }),
+    ).toBeNull();
   });
 
   it("sanitizes quotes, code fences, JSON payloads, markdown prefixes, and trailing periods", () => {
@@ -1334,5 +1400,108 @@ describe("GitHub PAT host scoping & origin checks", () => {
     expect(dotcomEnv.GH_TOKEN).toBe("ghp_ambient_dotcom_1");
     expect(dotcomEnv.GITHUB_TOKEN).toBe("ghp_ambient_dotcom_2");
     expect(dotcomEnv.GH_PROMPT_DISABLED).toBe("1");
+  });
+});
+
+describe("SVG, symlink, and URL content hardening", () => {
+  it("validates self-contained SVG markup and rejects scripts, handlers, entities, and external refs", () => {
+    const cleanWithXml =
+      '<?xml version="1.0" encoding="UTF-8"?>\n<!-- logo -->\n<svg viewBox="0 0 16 16"><defs><linearGradient id="g"/></defs><rect fill="url(#g)" width="16" height="16"/><use href="#g"/></svg>';
+    const normalized = normalizeAndValidateSvg(cleanWithXml);
+    expect(normalized?.startsWith("<svg")).toBe(true);
+    expect(isSafeSvgMarkup(normalized!)).toBe(true);
+
+    expect(isSafeSvgMarkup('<svg><script>alert(1)</script></svg>')).toBe(false);
+    expect(isSafeSvgMarkup('<svg onload="alert(1)"><circle r="4"/></svg>')).toBe(false);
+    expect(isSafeSvgMarkup('<svg><foreignObject><div/></foreignObject></svg>')).toBe(false);
+    expect(isSafeSvgMarkup('<svg><style>svg{background:url(https://evil.example)}</style></svg>')).toBe(false);
+    expect(isSafeSvgMarkup('<svg><use href="https://evil.example/a.svg#x"/></svg>')).toBe(false);
+    expect(isSafeSvgMarkup('<svg><rect fill="url(https://evil.example/bg)"/></svg>')).toBe(false);
+    expect(isSafeSvgMarkup('<!DOCTYPE svg [<!ENTITY xxe "bad">]><svg/>')).toBe(false);
+    expect(isSafeSvgMarkup('<svg><a href="javascript:alert(1)"><rect/></a></svg>')).toBe(false);
+  });
+
+  it("rejects unsafe raster data URIs and non-HTTPS URLs in metadata parsers", () => {
+    expect(isSafeRasterDataUri("data:image/png;base64,iVBORw0KGgo=")).toBe(true);
+    expect(isSafeRasterDataUri("data:image/svg+xml;base64,PHN2Zz4=")).toBe(false);
+    expect(isSafeRasterDataUri("data:text/html;base64,PHNjcmlwdD4=")).toBe(false);
+
+    expect(isSafeHttpsUrl("https://github.com/getpaseo/paseo/pull/1")).toBe(true);
+    expect(isSafeHttpsUrl("http://github.com/getpaseo/paseo/pull/1")).toBe(false);
+    expect(isSafeHttpsUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafeHttpsUrl("file:///etc/passwd")).toBe(false);
+    expect(isSafeHttpsUrl("https://user:pass@github.com/org/repo/pull/1")).toBe(false);
+
+    expect(
+      parseWorkspacePrValue({
+        number: 1,
+        url: "javascript:alert(1)",
+        state: "OPEN",
+      }),
+    ).toBeNull();
+    expect(
+      parseWorkspaceProjectIconValue({
+        kind: "svg",
+        rev: "abc",
+        svg: "<svg><script>alert(1)</script></svg>",
+      }),
+    ).toBeNull();
+    expect(
+      parseWorkspaceProjectIconValue({
+        kind: "image",
+        rev: "abc",
+        dataUri: "data:image/svg+xml;base64,PHN2Zz4=",
+      }),
+    ).toBeNull();
+
+    const parsedState = parseSidebarStateValue({
+      settled: false,
+      githubTarget: {
+        kind: "pr",
+        host: "github.com",
+        owner: "org",
+        repo: "repo",
+        number: 1,
+        url: "file:///etc/passwd",
+      },
+    });
+    expect(parsedState).toEqual(DEFAULT_SIDEBAR_STATE);
+  });
+
+  it("rejects symlinked icon files, symlinked directories, and unsafe SVGs in ProjectIconStore", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sidebar-sec-icon-"));
+    try {
+      const outsideDir = join(tempRoot, "outside");
+      const repoA = join(tempRoot, "repo-symlink-file");
+      const repoB = join(tempRoot, "repo-symlink-dir");
+      const repoC = join(tempRoot, "repo-unsafe-svg");
+      const fakeHome = join(tempRoot, "paseo-home");
+      await mkdir(outsideDir, { recursive: true });
+      await mkdir(join(repoA, "public"), { recursive: true });
+      await mkdir(repoB, { recursive: true });
+      await mkdir(join(repoC, "public"), { recursive: true });
+
+      const secretSvg = join(outsideDir, "secret.svg");
+      await writeFile(secretSvg, '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>');
+      await symlink(secretSvg, join(repoA, "public", "favicon.svg"));
+      await symlink(outsideDir, join(repoB, "public"));
+      await writeFile(
+        join(repoC, "public", "favicon.svg"),
+        '<svg viewBox="0 0 16 16"><script>alert(1)</script></svg>',
+      );
+
+      const store = new ProjectIconStore(fakeHome);
+      expect(
+        await store.resolve({ projectId: "proj-a", rootPath: repoA, customIconRevision: null }),
+      ).toBeNull();
+      expect(
+        await store.resolve({ projectId: "proj-b", rootPath: repoB, customIconRevision: null }),
+      ).toBeNull();
+      expect(
+        await store.resolve({ projectId: "proj-c", rootPath: repoC, customIconRevision: null }),
+      ).toBeNull();
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
   });
 });

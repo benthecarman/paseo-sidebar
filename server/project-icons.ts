@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { extname, join, sep } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import type { ProjectIconPayload } from "../shared/metadata";
+import { MAX_SVG_ICON_BYTES, normalizeAndValidateSvg } from "../shared/safe-content";
 
 const MAX_AUTO_ICON_BYTES = 64 * 1024;
 const MAX_CUSTOM_ICON_BYTES = 512 * 1024;
 const RESIZE_THRESHOLD_BYTES = 6 * 1024;
-const MAX_METADATA_ICON_BYTES = 24 * 1024;
+const MAX_METADATA_ICON_BYTES = MAX_SVG_ICON_BYTES;
 
 const ICON_PATTERNS = [
   "favicon.svg",
@@ -53,7 +54,17 @@ function shortRev(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex").slice(0, 16);
 }
 
-function detectImageMime(buf: Buffer): string | null {
+type RasterImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+type DetectedImageMime = RasterImageMime | "image/svg+xml";
+
+const RASTER_CODER_BY_MIME: Record<RasterImageMime, { readonly ext: string; readonly coder: string }> = {
+  "image/png": { ext: "png", coder: "png" },
+  "image/jpeg": { ext: "jpg", coder: "jpeg" },
+  "image/gif": { ext: "gif", coder: "gif" },
+  "image/webp": { ext: "webp", coder: "webp" },
+};
+
+function detectImageMime(buf: Buffer): DetectedImageMime | null {
   if (
     buf.length >= 8 &&
     buf[0] === 0x89 &&
@@ -95,45 +106,80 @@ function isCommandNotFound(error: unknown): boolean {
   return typeof message === "string" && /\bENOENT\b/i.test(message);
 }
 
-async function maybeShrinkRasterFile(filePath: string, originalBuf: Buffer): Promise<Buffer> {
+async function maybeShrinkRasterFile(
+  originalBuf: Buffer,
+  mime: RasterImageMime,
+): Promise<Buffer> {
   if (originalBuf.length <= RESIZE_THRESHOLD_BYTES) return originalBuf;
+  if (magickUnavailable && sipsUnavailable) return originalBuf;
 
-  if (!magickUnavailable) {
-    try {
-      const { stdout } = await execCommand(
-        "magick",
-        [filePath, "-resize", "48x48>", "-strip", "PNG:-"],
-        { encoding: "base64", timeout: 5_000, maxBuffer: 512 * 1024 },
-      );
-      const resized = Buffer.from(stdout, "base64");
-      if (resized.length > 0 && resized.length < originalBuf.length && detectImageMime(resized) === "image/png") {
-        return resized;
+  const { ext, coder } = RASTER_CODER_BY_MIME[mime];
+  let tempDir: string | null = null;
+  try {
+    tempDir = await mkdtemp(join(tmpdir(), "paseo-sidebar-icon-"));
+    const inPath = join(tempDir, `input.${ext}`);
+    await writeFile(inPath, originalBuf);
+
+    if (!magickUnavailable) {
+      try {
+        const { stdout } = await execCommand(
+          "magick",
+          [
+            "-limit",
+            "memory",
+            "64MiB",
+            "-limit",
+            "map",
+            "64MiB",
+            "-limit",
+            "time",
+            "5",
+            `${coder}:${inPath}[0]`,
+            "-resize",
+            "48x48>",
+            "-strip",
+            "PNG:-",
+          ],
+          { encoding: "base64", timeout: 5_000, maxBuffer: 512 * 1024 },
+        );
+        const resized = Buffer.from(stdout, "base64");
+        if (
+          resized.length > 0 &&
+          resized.length < originalBuf.length &&
+          detectImageMime(resized) === "image/png"
+        ) {
+          return resized;
+        }
+      } catch (error) {
+        if (isCommandNotFound(error)) magickUnavailable = true;
+        // magick not installed or unsupported input; try macOS sips fallback next.
       }
-    } catch (error) {
-      if (isCommandNotFound(error)) magickUnavailable = true;
-      // magick not installed or unsupported input; try macOS sips fallback next.
     }
-  }
 
-  if (!sipsUnavailable) {
-    let tempDir: string | null = null;
-    try {
-      tempDir = await mkdtemp(join(tmpdir(), "paseo-sidebar-icon-"));
-      const outPath = join(tempDir, "icon.png");
-      await execCommand("sips", ["-s", "format", "png", "-Z", "48", filePath, "--out", outPath], {
-        timeout: 5_000,
-      });
-      const resized = await readFile(outPath);
-      if (resized.length > 0 && resized.length < originalBuf.length && detectImageMime(resized) === "image/png") {
-        return resized;
+    if (!sipsUnavailable) {
+      try {
+        const outPath = join(tempDir, "icon.png");
+        await execCommand("sips", ["-s", "format", "png", "-Z", "48", inPath, "--out", outPath], {
+          timeout: 5_000,
+        });
+        const resized = await readFile(outPath);
+        if (
+          resized.length > 0 &&
+          resized.length < originalBuf.length &&
+          detectImageMime(resized) === "image/png"
+        ) {
+          return resized;
+        }
+      } catch (error) {
+        if (isCommandNotFound(error)) sipsUnavailable = true;
+        // sips unavailable (non-macOS) or unsupported input; fall back to original bytes.
       }
-    } catch (error) {
-      if (isCommandNotFound(error)) sipsUnavailable = true;
-      // sips unavailable (non-macOS) or unsupported input; fall back to original bytes.
-    } finally {
-      if (tempDir) {
-        await rm(tempDir, { recursive: true, force: true }).catch(() => {});
-      }
+    }
+  } catch {
+    return originalBuf;
+  } finally {
+    if (tempDir) {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
@@ -141,7 +187,6 @@ async function maybeShrinkRasterFile(filePath: string, originalBuf: Buffer): Pro
 }
 
 async function fileBufferToPayload(
-  filePath: string,
   buf: Buffer,
   maxInputBytes: number,
 ): Promise<ProjectIconPayload | null> {
@@ -151,14 +196,15 @@ async function fileBufferToPayload(
 
   if (mime === "image/svg+xml") {
     if (buf.length > MAX_METADATA_ICON_BYTES) return null;
-    const svg = buf.toString("utf8").trim();
-    if (!svg.includes("<svg")) return null;
+    const svg = normalizeAndValidateSvg(buf.toString("utf8"), MAX_METADATA_ICON_BYTES);
+    if (!svg) return null;
     return { kind: "svg", rev: shortRev(buf), svg };
   }
 
-  const finalBuf = await maybeShrinkRasterFile(filePath, buf);
+  const finalBuf = await maybeShrinkRasterFile(buf, mime);
   if (finalBuf.length > MAX_METADATA_ICON_BYTES) return null;
-  const finalMime = detectImageMime(finalBuf) ?? mime;
+  const detectedFinal = detectImageMime(finalBuf);
+  const finalMime = detectedFinal && detectedFinal !== "image/svg+xml" ? detectedFinal : mime;
   return {
     kind: "image",
     rev: shortRev(buf),
@@ -179,10 +225,31 @@ function matchesIconPattern(fileName: string, pattern: string): boolean {
   );
 }
 
-async function findIconInDirectory(dir: string): Promise<ProjectIconPayload | null> {
+function isWithinRoot(realRoot: string, candidatePath: string): boolean {
+  return candidatePath === realRoot || candidatePath.startsWith(`${realRoot}${sep}`);
+}
+
+async function resolveContainedDirectory(realRoot: string, dir: string): Promise<string | null> {
+  try {
+    const info = await lstat(dir);
+    if (info.isSymbolicLink() || !info.isDirectory()) return null;
+    const resolved = await realpath(dir);
+    return isWithinRoot(realRoot, resolved) ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+async function findIconInDirectory(
+  realRoot: string,
+  dir: string,
+): Promise<ProjectIconPayload | null> {
+  const safeDir = await resolveContainedDirectory(realRoot, dir);
+  if (!safeDir) return null;
+
   let entries: string[];
   try {
-    entries = await readdir(dir);
+    entries = await readdir(safeDir);
   } catch {
     return null;
   }
@@ -194,12 +261,21 @@ async function findIconInDirectory(dir: string): Promise<ProjectIconPayload | nu
     if (ext !== ".svg" && ext !== ".png" && ext !== ".jpg" && ext !== ".jpeg" && ext !== ".webp") {
       continue;
     }
-    const fullPath = join(dir, match);
+    const fullPath = join(safeDir, match);
     try {
-      const info = await stat(fullPath);
-      if (!info.isFile() || info.size === 0 || info.size > MAX_AUTO_ICON_BYTES) continue;
-      const buf = await readFile(fullPath);
-      const payload = await fileBufferToPayload(fullPath, buf, MAX_AUTO_ICON_BYTES);
+      const info = await lstat(fullPath);
+      if (
+        info.isSymbolicLink() ||
+        !info.isFile() ||
+        info.size === 0 ||
+        info.size > MAX_AUTO_ICON_BYTES
+      ) {
+        continue;
+      }
+      const resolvedFile = await realpath(fullPath);
+      if (!isWithinRoot(realRoot, resolvedFile)) continue;
+      const buf = await readFile(resolvedFile);
+      const payload = await fileBufferToPayload(buf, MAX_AUTO_ICON_BYTES);
       if (payload) return payload;
     } catch {
       continue;
@@ -209,19 +285,29 @@ async function findIconInDirectory(dir: string): Promise<ProjectIconPayload | nu
 }
 
 async function discoverAutomaticProjectIcon(rootPath: string): Promise<ProjectIconPayload | null> {
-  const candidateDirs: string[] = [rootPath];
+  let realRoot: string;
+  try {
+    realRoot = await realpath(rootPath);
+  } catch {
+    return null;
+  }
+
+  const candidateDirs: string[] = [realRoot];
   for (const rel of PRIORITY_DIRS) {
-    candidateDirs.push(join(rootPath, rel));
+    candidateDirs.push(join(realRoot, rel));
   }
 
   // Probe top-level candidate directories in parallel while preserving priority order.
-  const topResults = await Promise.all(candidateDirs.map((dir) => findIconInDirectory(dir)));
+  const topResults = await Promise.all(
+    candidateDirs.map((dir) => findIconInDirectory(realRoot, dir)),
+  );
   for (const found of topResults) {
     if (found) return found;
   }
 
   for (const mono of MONOREPO_DIRS) {
-    const monoRoot = join(rootPath, mono);
+    const monoRoot = await resolveContainedDirectory(realRoot, join(realRoot, mono));
+    if (!monoRoot) continue;
     let children: string[];
     try {
       children = await readdir(monoRoot);
@@ -229,9 +315,12 @@ async function discoverAutomaticProjectIcon(rootPath: string): Promise<ProjectIc
       continue;
     }
     for (const child of children.slice(0, 12)) {
-      const pkgDir = join(monoRoot, child);
+      const pkgDir = await resolveContainedDirectory(realRoot, join(monoRoot, child));
+      if (!pkgDir) continue;
       const pkgDirs = ["", ...PRIORITY_DIRS].map((rel) => (rel ? join(pkgDir, rel) : pkgDir));
-      const pkgResults = await Promise.all(pkgDirs.map((dir) => findIconInDirectory(dir)));
+      const pkgResults = await Promise.all(
+        pkgDirs.map((dir) => findIconInDirectory(realRoot, dir)),
+      );
       for (const found of pkgResults) {
         if (found) return found;
       }
@@ -261,8 +350,11 @@ export class ProjectIconStore {
       let resolved: ProjectIconPayload | null = null;
       const customPath = customIconCachePath(this.paseoHome, target.projectId);
       try {
-        const bytes = await readFile(customPath);
-        resolved = await fileBufferToPayload(customPath, bytes, MAX_CUSTOM_ICON_BYTES);
+        const info = await lstat(customPath);
+        if (!info.isSymbolicLink() && info.isFile() && info.size > 0 && info.size <= MAX_CUSTOM_ICON_BYTES) {
+          const bytes = await readFile(customPath);
+          resolved = await fileBufferToPayload(bytes, MAX_CUSTOM_ICON_BYTES);
+        }
       } catch {
         resolved = null;
       }

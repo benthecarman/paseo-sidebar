@@ -1,6 +1,7 @@
 import { openExternalUrl } from "@getpaseo/plugin/client";
 import { useEffect } from "react";
 import { Platform } from "react-native";
+import { isSafeHttpsUrl } from "../shared/safe-content";
 
 // This plugin typechecks without the DOM library. Declare only what this module uses.
 declare const window: {
@@ -29,7 +30,9 @@ export interface MenuAnchorPoint {
 }
 
 export async function openExternal(url: string): Promise<void> {
-  await openExternalUrl(url);
+  const trimmed = url.trim();
+  if (!isSafeHttpsUrl(trimmed)) return;
+  await openExternalUrl(trimmed);
 }
 
 /**

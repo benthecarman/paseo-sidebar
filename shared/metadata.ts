@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { parseGitHubUrl } from "./github-url";
+import { isSafeHttpsUrl, isSafeRasterDataUri, isSafeSvgMarkup } from "./safe-content";
 
 export const STATE_META_KEY = "paseo-sidebar.state";
 export const SNOOZE_META_KEY = "paseo-sidebar.snooze";
@@ -187,6 +188,7 @@ function parseGitHubTargetFast(raw: unknown): GitHubTarget | null {
     typeof obj.owner !== "string" ||
     typeof obj.repo !== "string" ||
     typeof obj.url !== "string" ||
+    !isSafeHttpsUrl(obj.url) ||
     typeof obj.number !== "number" ||
     !Number.isInteger(obj.number) ||
     obj.number <= 0
@@ -254,7 +256,8 @@ function parseWokeInfoFast(raw: unknown): WokeInfo | null {
     typeof obj.summary !== "string" ||
     !VALID_WOKE_REASONS.has(obj.reason as WokeReason) ||
     actor === undefined ||
-    url === undefined
+    url === undefined ||
+    (url !== null && !isSafeHttpsUrl(url))
   ) {
     return null;
   }
@@ -427,6 +430,7 @@ export function parseWorkspacePrValue(raw: unknown): WorkspacePrSummary | null {
     Number.isInteger(obj.number) &&
     obj.number > 0 &&
     typeof obj.url === "string" &&
+    isSafeHttpsUrl(obj.url) &&
     typeof obj.state === "string" &&
     typeof isDraft === "boolean" &&
     typeof isMerged === "boolean" &&
@@ -472,12 +476,18 @@ export function parseWorkspaceProjectIconValue(raw: unknown): ProjectIconPayload
   if (iconParseCache.has(obj)) return iconParseCache.get(obj) ?? null;
 
   let result: ProjectIconPayload | null = null;
-  if (obj.kind === "svg" && typeof obj.rev === "string" && typeof obj.svg === "string") {
+  if (
+    obj.kind === "svg" &&
+    typeof obj.rev === "string" &&
+    typeof obj.svg === "string" &&
+    isSafeSvgMarkup(obj.svg)
+  ) {
     result = { kind: "svg", rev: obj.rev, svg: obj.svg };
   } else if (
     obj.kind === "image" &&
     typeof obj.rev === "string" &&
-    typeof obj.dataUri === "string"
+    typeof obj.dataUri === "string" &&
+    isSafeRasterDataUri(obj.dataUri)
   ) {
     result = { kind: "image", rev: obj.rev, dataUri: obj.dataUri };
   }

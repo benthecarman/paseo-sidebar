@@ -1,6 +1,7 @@
 import { execCommand } from "@getpaseo/plugin/server";
 import { parseGitHubRemoteUrl } from "../shared/github-url";
 import type { ChecksState, GitHubTarget } from "../shared/metadata";
+import { isSafeHttpsUrl } from "../shared/safe-content";
 import type { SidebarHostValues } from "../shared/settings";
 import {
   assertAuthMatchesEndpoint,
@@ -88,6 +89,17 @@ export interface GraphQLCallResult<T> {
 
 function gqlStr(value: string): string {
   return JSON.stringify(value);
+}
+
+function gqlPositiveInt(value: number): number {
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`Invalid GitHub target number: ${String(value)}`);
+  }
+  return value;
+}
+
+function safeOptionalUrl(value: unknown): string | null {
+  return typeof value === "string" && isSafeHttpsUrl(value) ? value : null;
 }
 
 export function normalizeRollupState(state: string | null | undefined): ChecksState | null {
@@ -258,7 +270,8 @@ export async function probeTargetsBatch(
     const chunk = items.slice(offset, offset + CHUNK_SIZE);
     const selections = chunk.map((item, idx) => {
       const alias = `t${idx}`;
-      const { owner, repo, number, kind } = item.target;
+      const { owner, repo, kind } = item.target;
+      const number = gqlPositiveInt(item.target.number);
       if (kind === "issue") {
         return `  ${alias}: repository(owner: ${gqlStr(owner)}, name: ${gqlStr(repo)}) {
     issue(number: ${number}) {
@@ -362,7 +375,8 @@ export async function fetchTargetDetail(
   authStore: GitHubAuthStore,
   settings: SidebarHostValues,
 ): Promise<GraphQLCallResult<TargetDetailSnapshot>> {
-  const { host, owner, repo, number, kind } = target;
+  const { host, owner, repo, kind } = target;
+  const number = gqlPositiveInt(target.number);
   const query =
     kind === "issue"
       ? `query {
@@ -446,7 +460,7 @@ export async function fetchTargetDetail(
       .map((c) => ({
         id: String(c.id),
         createdAt: String(c.createdAt),
-        url: typeof c.url === "string" ? c.url : null,
+        url: safeOptionalUrl(c.url),
         actor: parseActor(c.author),
       }));
     return {
@@ -486,7 +500,7 @@ export async function fetchTargetDetail(
       comments.push({
         id: c.id,
         createdAt: c.createdAt,
-        url: typeof c.url === "string" ? c.url : null,
+        url: safeOptionalUrl(c.url),
         actor: parseActor(c.author),
       });
     }
@@ -504,7 +518,7 @@ export async function fetchTargetDetail(
         comments.push({
           id: c.id,
           createdAt: c.createdAt,
-          url: typeof c.url === "string" ? c.url : null,
+          url: safeOptionalUrl(c.url),
           actor: parseActor(c.author),
         });
       }
@@ -519,7 +533,7 @@ export async function fetchTargetDetail(
       id: String(r.id),
       state: String(r.state ?? "COMMENTED").toUpperCase(),
       submittedAt: String(r.submittedAt),
-      url: typeof r.url === "string" ? r.url : null,
+      url: safeOptionalUrl(r.url),
       actor: parseActor(r.author),
     }));
 
@@ -551,7 +565,7 @@ export async function fetchTargetDetail(
     commits.push({
       oid: commit.oid,
       committedDate: commit.committedDate,
-      url: typeof node.url === "string" ? node.url : null,
+      url: safeOptionalUrl(node.url),
       actor: parseActor(commit.author),
     });
   }
@@ -748,10 +762,11 @@ export class BranchPrResolver {
     const candidates: BranchPrCandidate[] = [];
     for (const node of rawNodes) {
       const number = Number(node.number);
-      const url = typeof node.url === "string" ? node.url : "";
+      const url = safeOptionalUrl(node.url);
       const state = String(node.state ?? "").toUpperCase();
       if (
         !Number.isInteger(number) ||
+        number <= 0 ||
         !url ||
         (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED")
       ) {
