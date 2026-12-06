@@ -33,6 +33,7 @@ import { LinkGitHubModal } from "./link-github-modal";
 import { SnoozeModal, type SnoozeModalInitialMode } from "./snooze-modal";
 import {
   clearWorkspaceWoke,
+  hideWorkspace,
   moveWorkspaceInSection,
   requestImmediateGitHubCheck,
   requestRegenerateTitle,
@@ -42,6 +43,7 @@ import {
   snoozeWorkspaceTime,
   toggleAutoSettleWorkspace,
   togglePinWorkspace,
+  unhideWorkspace,
   unsettleWorkspace,
   wakeWorkspace,
   type UndoEntry,
@@ -118,7 +120,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   }, [hosts]);
 
   const toggleShelf = useCallback(
-    (shelf: "working" | "snoozed" | "settled") => {
+    (shelf: "working" | "snoozed" | "settled" | "hidden") => {
       if (layoutSettings.status !== "ready") return;
       void layoutSettings.save(
         {
@@ -279,7 +281,7 @@ function InboxSidebarBody({
   ) => void;
   readonly linkTargetRef: WorkspaceRef | null;
   readonly setLinkTargetRef: (ref: WorkspaceRef | null) => void;
-  readonly toggleShelf: (shelf: "working" | "snoozed" | "settled") => void;
+  readonly toggleShelf: (shelf: "working" | "snoozed" | "settled" | "hidden") => void;
 }) {
   // Multi-host safe project icon map: each host's daemon stores a compact icon once per project
   // in workspace metadata, so icons work across every connected host with zero RPC flicker.
@@ -426,6 +428,18 @@ function InboxSidebarBody({
         if (!entry) return;
         void runAction(() =>
           unsettleWorkspace(
+            paseo,
+            ref,
+            entry.state,
+            entry.snapshot.title ?? entry.snapshot.name,
+          ),
+        );
+      },
+      onUnhide: (ref) => {
+        const entry = byKey.get(ref.key);
+        if (!entry) return;
+        void runAction(() =>
+          unhideWorkspace(
             paseo,
             ref,
             entry.state,
@@ -591,6 +605,23 @@ function InboxSidebarBody({
                 ) : null}
               </>
             )}
+          </View>
+        ) : null}
+
+        {/* 5. Hidden (collapsible shelf for long-running background threads) */}
+        {buckets.hidden.length > 0 ? (
+          <View style={{ marginTop: 8 }}>
+            <ShelfHeader
+              title="Hidden"
+              count={buckets.hidden.length}
+              collapsed={layoutValues.collapsedShelves.hidden}
+              color={colors.foregroundMuted}
+              theme={view.theme}
+              onPress={() => toggleShelf("hidden")}
+            />
+            {layoutValues.collapsedShelves.hidden
+              ? null
+              : buckets.hidden.map((item) => renderRow(item, "hidden"))}
           </View>
         ) : null}
       </ScrollView>
@@ -778,6 +809,30 @@ function InboxSidebarBody({
           if (!menuEntry) return;
           void runAction(() =>
             unsettleWorkspace(
+              paseo,
+              menuEntry.snapshot.ref,
+              menuEntry.state,
+              menuEntry.snapshot.title ?? menuEntry.snapshot.name,
+            ),
+          );
+        }}
+        onHide={() => {
+          if (!menuEntry) return;
+          void runAction(() =>
+            hideWorkspace(
+              paseo,
+              menuEntry.snapshot.ref,
+              menuEntry.snapshot.pinnedAt !== null,
+              menuEntry.snooze,
+              menuEntry.state,
+              menuEntry.snapshot.title ?? menuEntry.snapshot.name,
+            ),
+          );
+        }}
+        onUnhide={() => {
+          if (!menuEntry) return;
+          void runAction(() =>
+            unhideWorkspace(
               paseo,
               menuEntry.snapshot.ref,
               menuEntry.state,

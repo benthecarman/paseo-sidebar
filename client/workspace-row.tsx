@@ -85,6 +85,7 @@ export interface WorkspaceRowCallbacks {
   readonly onWake: (ref: WorkspaceRef) => void;
   readonly onSettle: (ref: WorkspaceRef) => void;
   readonly onUnsettle: (ref: WorkspaceRef) => void;
+  readonly onUnhide: (ref: WorkspaceRef) => void;
   readonly onOpenMenu: (ref: WorkspaceRef, anchor: MenuAnchorPoint | null) => void;
 }
 
@@ -124,6 +125,7 @@ export function WorkspaceRow({
   const handleWake = useCallback(() => callbacks.onWake(reference), [callbacks, reference]);
   const handleSettle = useCallback(() => callbacks.onSettle(reference), [callbacks, reference]);
   const handleUnsettle = useCallback(() => callbacks.onUnsettle(reference), [callbacks, reference]);
+  const handleUnhide = useCallback(() => callbacks.onUnhide(reference), [callbacks, reference]);
   const handleOpenMenu = useCallback(
     (anchor: MenuAnchorPoint | null = null) => callbacks.onOpenMenu(reference, anchor),
     [callbacks, reference],
@@ -152,9 +154,9 @@ export function WorkspaceRow({
       ? "running"
       : row.indicator;
 
-  const woke = section !== "snoozed" && section !== "settled" ? state.woke : null;
+  const woke = section !== "snoozed" && section !== "settled" && section !== "hidden" ? state.woke : null;
   const isWoke = woke !== null;
-  const isSlim = section === "snoozed" || section === "settled";
+  const isSlim = section === "snoozed" || section === "settled" || section === "hidden";
   const snoozeHasError = snooze?.github?.status === "error";
   const showQuickActions = !compact && hovered;
   const hasDiffStat =
@@ -175,7 +177,7 @@ export function WorkspaceRow({
   // and settled rows dim gently until hovered.
   const rowOpacity = hovered
     ? 1
-    : section === "settled"
+    : section === "settled" || section === "hidden"
       ? 0.72
       : shouldRecede && effectiveIndicator === "running"
         ? 0.7
@@ -287,6 +289,14 @@ export function WorkspaceRow({
                   hoverBg={colors.surface2}
                   onPress={handleWake}
                 />
+              ) : section === "hidden" ? (
+                <ActionIconButton
+                  icon="Eye"
+                  label={`Unhide ${row.title}`}
+                  color={colors.foregroundMuted}
+                  hoverBg={colors.surface2}
+                  onPress={handleUnhide}
+                />
               ) : (
                 <ActionIconButton
                   icon="RotateCcw"
@@ -322,6 +332,23 @@ export function WorkspaceRow({
                     }}
                   />
                 </View>
+              ) : section === "hidden" ? (
+                effectiveIndicator === "running" ? (
+                  <View style={metaItemStyle}>
+                    <Icon name="CircleDashed" size={11} color={colors.accent} />
+                    <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 15 }}>Working</Text>
+                  </View>
+                ) : effectiveIndicator === "needs_input" ? (
+                  <View style={metaItemStyle}>
+                    <Icon name="MessageCircleQuestion" size={11} color={colors.statusWarning} />
+                    <Text style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15 }}>Input</Text>
+                  </View>
+                ) : (row.lastPromptAt ?? state.hiddenAt) ? (
+                  <RelativeAgeText
+                    isoTimestamp={(row.lastPromptAt ?? state.hiddenAt)!}
+                    style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
+                  />
+                ) : null
               ) : section === "settled" && state.settledAt ? (
                 <RelativeAgeText
                   isoTimestamp={state.settledAt}

@@ -56,7 +56,7 @@ export function evaluateAutoSettleCandidate(input: {
   };
 
   if (workspace.background || workspace.archivingAt != null) return no;
-  if (state.settled || state.autoSettleDisabled) return no;
+  if (state.settled || state.hidden || state.autoSettleDisabled) return no;
   if (
     workspace.status === "running" ||
     workspace.status === "needs_input" ||

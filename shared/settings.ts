@@ -18,8 +18,9 @@ export const sidebarLayoutSettings = defineSettings({
         working: z.boolean().default(true),
         snoozed: z.boolean().default(true),
         settled: z.boolean().default(true),
+        hidden: z.boolean().default(true),
       })
-      .default({ working: true, snoozed: true, settled: true }),
+      .default({ working: true, snoozed: true, settled: true, hidden: true }),
   }),
 });
 export type SidebarLayoutValues = z.infer<typeof sidebarLayoutSettings.schema>;

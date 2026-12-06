@@ -55,8 +55,15 @@ export async function snoozeWorkspaceTime(
   };
   await writeMeta(paseo, ref, {
     [SNOOZE_META_KEY]: nextSnooze,
-    ...(previousState.woke
-      ? { [STATE_META_KEY]: { ...previousState, woke: null } satisfies WorkspaceSidebarState }
+    ...(previousState.woke || previousState.hidden
+      ? {
+          [STATE_META_KEY]: {
+            ...previousState,
+            woke: null,
+            hidden: false,
+            hiddenAt: null,
+          } satisfies WorkspaceSidebarState,
+        }
       : {}),
   });
   return {
@@ -100,6 +107,8 @@ export async function snoozeWorkspaceGitHub(
   const nextState: WorkspaceSidebarState = {
     ...previousState,
     woke: null,
+    hidden: false,
+    hiddenAt: null,
     githubTarget: options.saveTargetOverride ? options.target : previousState.githubTarget,
   };
   await writeMeta(paseo, ref, {
@@ -174,6 +183,8 @@ export async function settleWorkspace(
     settled: true,
     settledAt: new Date().toISOString(),
     settledReason: "manual",
+    hidden: false,
+    hiddenAt: null,
     pinOrderKey: null,
     activeOrderKey: null,
     woke: null,
@@ -221,6 +232,70 @@ export async function unsettleWorkspace(
   };
 }
 
+export async function hideWorkspace(
+  paseo: PluginPaseoApi,
+  ref: WorkspaceRef,
+  wasPinned: boolean,
+  previousSnooze: WorkspaceSnooze | null,
+  previousState: WorkspaceSidebarState,
+  title: string,
+): Promise<UndoEntry> {
+  if (wasPinned) {
+    await paseo.workspaces.ref(ref).setPinned(false);
+  }
+  const nextState: WorkspaceSidebarState = {
+    ...previousState,
+    hidden: true,
+    hiddenAt: new Date().toISOString(),
+    settled: false,
+    settledAt: null,
+    settledReason: null,
+    pinOrderKey: null,
+    activeOrderKey: null,
+    woke: null,
+  };
+  await writeMeta(paseo, ref, {
+    [SNOOZE_META_KEY]: null,
+    [STATE_META_KEY]: nextState,
+  });
+  return {
+    label: `Hidden "${title}"`,
+    undo: async () => {
+      if (wasPinned) {
+        await paseo.workspaces.ref(ref).setPinned(true);
+      }
+      await writeMeta(paseo, ref, {
+        [SNOOZE_META_KEY]: previousSnooze,
+        [STATE_META_KEY]: previousState,
+      });
+    },
+  };
+}
+
+export async function unhideWorkspace(
+  paseo: PluginPaseoApi,
+  ref: WorkspaceRef,
+  previousState: WorkspaceSidebarState,
+  title: string,
+): Promise<UndoEntry> {
+  const nextState: WorkspaceSidebarState = {
+    ...previousState,
+    hidden: false,
+    hiddenAt: null,
+    unsettledAt: new Date().toISOString(),
+    activeOrderKey: null,
+  };
+  await writeMeta(paseo, ref, {
+    [STATE_META_KEY]: nextState,
+  });
+  return {
+    label: `Unhid "${title}"`,
+    undo: async () => {
+      await writeMeta(paseo, ref, { [STATE_META_KEY]: previousState });
+    },
+  };
+}
+
 export async function togglePinWorkspace(
   paseo: PluginPaseoApi,
   ref: WorkspaceRef,
@@ -230,13 +305,15 @@ export async function togglePinWorkspace(
 ): Promise<UndoEntry> {
   const nextPinned = !currentlyPinned;
   await paseo.workspaces.ref(ref).setPinned(nextPinned);
-  if (previousState.settled && nextPinned) {
+  if ((previousState.settled || previousState.hidden) && nextPinned) {
     await writeMeta(paseo, ref, {
       [STATE_META_KEY]: {
         ...previousState,
         settled: false,
         settledAt: null,
         settledReason: null,
+        hidden: false,
+        hiddenAt: null,
         unsettledAt: new Date().toISOString(),
       } satisfies WorkspaceSidebarState,
     });

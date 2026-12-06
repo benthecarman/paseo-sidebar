@@ -856,3 +856,35 @@ describe("Row recession & working duration formatting", () => {
     expect(formatWorkingDuration(75 * 60_000)).toBe("1h 15m");
   });
 });
+
+describe("Hidden shelf classification & auto-settle guard", () => {
+  it("routes hidden workspaces to the hidden shelf and never auto-settles them", () => {
+    const nowMs = Date.parse("2026-12-10T16:00:00.000Z");
+    const hiddenState: WorkspaceSidebarState = {
+      ...DEFAULT_SIDEBAR_STATE,
+      hidden: true,
+      hiddenAt: "2026-12-01T10:00:00.000Z",
+    };
+
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: "2026-12-01T00:00:00.000Z", indicator: "running" },
+        state: hiddenState,
+        snooze: null,
+        nowMs,
+        showWorkingShelf: false,
+      }),
+    ).toBe("hidden");
+
+    expect(
+      evaluateAutoSettleCandidate({
+        workspace: { id: "1", status: "done", createdAt: "2026-12-01T00:00:00.000Z" },
+        state: hiddenState,
+        snooze: null,
+        pr: null,
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+      }).shouldSettle,
+    ).toBe(false);
+  });
+});

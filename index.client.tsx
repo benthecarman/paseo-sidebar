@@ -9,10 +9,12 @@ import {
 import { InboxSidebarSettingsScreen } from "./client/settings-screen";
 import { InboxSidebarView } from "./client/sidebar-view";
 import {
+  hideWorkspace,
   requestRegenerateTitle,
   settleWorkspace,
   snoozeWorkspaceGitHub,
   togglePinWorkspace,
+  unhideWorkspace,
   unsettleWorkspace,
   wakeWorkspace,
 } from "./client/workspace-actions";
@@ -22,7 +24,7 @@ export default function contribute(client: PluginClientContext) {
     id: "inbox",
     title: "Better Sidebar",
     description:
-      "Pinned, Active, optional Working, Snoozed (with GitHub activity wake), and Settled shelves.",
+      "Pinned, Active, Snoozed (with GitHub activity wake), Settled, and Hidden shelves.",
     Component: InboxSidebarView,
   });
 
@@ -122,6 +124,30 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeToggleHideCmd = client.addCommandCenterItem({
+    id: "toggle-hide",
+    title: "Hide / Unhide workspace",
+    icon: "EyeOff",
+    context: "workspace",
+    async onSelect({ paseo, workspace }) {
+      const state = readSidebarState(workspace.metadata);
+      const snooze = readWorkspaceSnooze(workspace.metadata);
+      const title = workspace.title ?? workspace.name;
+      if (state.hidden) {
+        await unhideWorkspace(paseo, workspace.ref, state, title);
+      } else {
+        await hideWorkspace(
+          paseo,
+          workspace.ref,
+          workspace.pinnedAt !== null,
+          snooze,
+          state,
+          title,
+        );
+      }
+    },
+  });
+
   const removeRegenerateTitleCmd = client.addCommandCenterItem({
     id: "regenerate-title",
     title: "Regenerate workspace title",
@@ -135,6 +161,7 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     removeRegenerateTitleCmd();
+    removeToggleHideCmd();
     removeTogglePinCmd();
     removeToggleSettleCmd();
     removeWakeCmd();

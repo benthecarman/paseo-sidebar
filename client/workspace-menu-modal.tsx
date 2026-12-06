@@ -50,6 +50,8 @@ export function WorkspaceMenuModal({
   onCheckGitHubNow,
   onSettle,
   onUnsettle,
+  onHide,
+  onUnhide,
   onToggleAutoSettle,
   onOpenLinkModal,
   onRename,
@@ -85,6 +87,8 @@ export function WorkspaceMenuModal({
   readonly onCheckGitHubNow: () => void;
   readonly onSettle: () => void;
   readonly onUnsettle: () => void;
+  readonly onHide: () => void;
+  readonly onUnhide: () => void;
   readonly onToggleAutoSettle: () => void;
   readonly onOpenLinkModal: () => void;
   readonly onRename: (nextTitle: string | null) => Promise<void>;
@@ -285,6 +289,24 @@ export function WorkspaceMenuModal({
           onPress={runAndClose(onMoveDown)}
         />
       ) : null}
+
+      {section === "hidden" ? (
+        <MenuItem
+          icon="Eye"
+          label="Unhide"
+          theme={theme}
+          onHoverIn={closeSubmenu}
+          onPress={runAndClose(onUnhide)}
+        />
+      ) : (
+        <MenuItem
+          icon="EyeOff"
+          label="Hide"
+          theme={theme}
+          onHoverIn={closeSubmenu}
+          onPress={runAndClose(onHide)}
+        />
+      )}
 
       <View
         style={{
