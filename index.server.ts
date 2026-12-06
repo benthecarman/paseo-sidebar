@@ -64,6 +64,13 @@ export default function contribute(server: PluginServerContext) {
     ensureMonitor(paseo).onWorkspaceArchived(workspace.id);
   });
 
+  server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
+    const activeMonitor = ensureMonitor(paseo);
+    if (!agent.background && agent.workspaceId) {
+      activeMonitor.onAgentTurnStarted(agent.workspaceId);
+    }
+  });
+
   server.addHook("agent.turn.after", async (_payload, { paseo }) => {
     ensureMonitor(paseo);
   });

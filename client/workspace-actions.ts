@@ -8,7 +8,6 @@ import {
   type WorkspaceSidebarState,
   type WorkspaceSnooze,
 } from "../shared/metadata";
-import type { ClassifiedWorkspace } from "../shared/sections";
 import { computeReorderAssignments } from "../shared/sections";
 
 type MetadataPatch = Record<string, unknown>;
@@ -297,9 +296,14 @@ export async function setManualGitHubTarget(
   await writeMeta(paseo, ref, patch);
 }
 
+export interface ReorderableSectionItem {
+  readonly ref: WorkspaceRef;
+  readonly state: WorkspaceSidebarState;
+}
+
 export async function moveWorkspaceInSection(
   paseo: PluginPaseoApi,
-  sectionItems: ReadonlyArray<ClassifiedWorkspace>,
+  sectionItems: ReadonlyArray<ReorderableSectionItem>,
   section: "pinned" | "active",
   fromIndex: number,
   direction: -1 | 1,
@@ -307,7 +311,7 @@ export async function moveWorkspaceInSection(
   const toIndex = fromIndex + direction;
   const assignments = computeReorderAssignments(
     sectionItems.map((item) => ({
-      key: item.snapshot.ref.key,
+      key: item.ref.key,
       currentOrderKey:
         section === "pinned" ? item.state.pinOrderKey : item.state.activeOrderKey,
     })),
@@ -316,7 +320,7 @@ export async function moveWorkspaceInSection(
   );
   if (assignments.length === 0) return;
 
-  const byKey = new Map(sectionItems.map((item) => [item.snapshot.ref.key, item]));
+  const byKey = new Map(sectionItems.map((item) => [item.ref.key, item]));
   await Promise.all(
     assignments.map(async ({ key, orderKey }) => {
       const entry = byKey.get(key);
@@ -325,7 +329,7 @@ export async function moveWorkspaceInSection(
         section === "pinned"
           ? { ...entry.state, pinOrderKey: orderKey }
           : { ...entry.state, activeOrderKey: orderKey };
-      await writeMeta(paseo, entry.snapshot.ref, { [STATE_META_KEY]: nextState });
+      await writeMeta(paseo, entry.ref, { [STATE_META_KEY]: nextState });
     }),
   );
 }

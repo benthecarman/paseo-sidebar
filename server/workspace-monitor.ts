@@ -23,6 +23,7 @@ import {
   type WorkspaceSidebarState,
   type WorkspaceSnooze,
 } from "../shared/metadata";
+import { isSettledWorkspaceResumed } from "../shared/sections";
 import { DEFAULT_HOST_SETTINGS, type SidebarHostValues } from "../shared/settings";
 import { isTimerElapsed, nextSnoozeWakeMs } from "../shared/snooze";
 import { evaluateAutoSettleCandidate } from "./auto-settle";
@@ -48,6 +49,23 @@ import { cancelTimer, logError, scheduleTimer, type TimerHandle } from "./runtim
 const MAX_TIMER_SLEEP_MS = 60 * 60_000;
 const AUTO_SETTLE_SWEEP_MS = 5 * 60_000;
 const MAX_BACKOFF_MS = 15 * 60_000;
+const STARTUP_CONCURRENCY = 4;
+
+async function runBounded<T>(
+  items: ReadonlyArray<T>,
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  let index = 0;
+  const runWorker = async () => {
+    while (index < items.length) {
+      const current = items[index++]!;
+      await worker(current);
+    }
+  };
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => runWorker());
+  await Promise.all(workers);
+}
 
 export class WorkspaceMonitor {
   private readonly workspaces = new Map<string, PaseoWorkspace>();
@@ -55,6 +73,8 @@ export class WorkspaceMonitor {
   private readonly lastCheckRequestHandled = new Map<string, string>();
   private readonly lastTitleRegenHandled = new Map<string, string>();
   private readonly titleRegenInFlight = new Set<string>();
+  private readonly unsettleInFlight = new Set<string>();
+  private readonly iconSyncInFlight = new Map<string, Promise<void>>();
   private readonly branchResolver = new BranchPrResolver();
   private readonly projectIconStore = new ProjectIconStore();
 
@@ -95,31 +115,43 @@ export class WorkspaceMonitor {
 
   private async syncProjectIconForProject(projectId: string): Promise<void> {
     if (this.disposed) return;
-    const repId = this.pickRepresentativeWorkspaceIdForProject(projectId);
-    if (!repId) return;
-    const rep = this.workspaces.get(repId);
-    if (!rep) return;
+    const active = this.iconSyncInFlight.get(projectId);
+    if (active) return active;
 
-    const icon: ProjectIconPayload | null = await this.projectIconStore.resolve({
-      projectId: rep.projectId,
-      rootPath: rep.projectRootPath,
-      customIconRevision: rep.projectCustomIconRevision ?? null,
+    const promise = (async () => {
+      if (this.disposed) return;
+      const repId = this.pickRepresentativeWorkspaceIdForProject(projectId);
+      if (!repId) return;
+      const rep = this.workspaces.get(repId);
+      if (!rep) return;
+
+      const icon: ProjectIconPayload | null = await this.projectIconStore.resolve({
+        projectId: rep.projectId,
+        rootPath: rep.projectRootPath,
+        customIconRevision: rep.projectCustomIconRevision ?? null,
+      });
+
+      if (this.disposed) return;
+      const currentIcon = readWorkspaceProjectIcon(rep.metadata);
+      if (!projectIconsEqual(currentIcon, icon)) {
+        await this.safeSetMetadata(rep.id, { [ICON_META_KEY]: icon });
+      }
+
+      // Keep icon stored on ONLY the single representative workspace per project to avoid duplication.
+      for (const ws of this.workspaces.values()) {
+        if (ws.id === repId || ws.projectId !== projectId || ws.background || ws.archivingAt != null) {
+          continue;
+        }
+        if (readWorkspaceProjectIcon(ws.metadata) !== null) {
+          await this.safeSetMetadata(ws.id, { [ICON_META_KEY]: null });
+        }
+      }
+    })().finally(() => {
+      this.iconSyncInFlight.delete(projectId);
     });
 
-    const currentIcon = readWorkspaceProjectIcon(rep.metadata);
-    if (!projectIconsEqual(currentIcon, icon)) {
-      await this.safeSetMetadata(rep.id, { [ICON_META_KEY]: icon });
-    }
-
-    // Keep icon stored on ONLY the single representative workspace per project to avoid duplication.
-    for (const ws of this.workspaces.values()) {
-      if (ws.id === repId || ws.projectId !== projectId || ws.background || ws.archivingAt != null) {
-        continue;
-      }
-      if (readWorkspaceProjectIcon(ws.metadata) !== null) {
-        await this.safeSetMetadata(ws.id, { [ICON_META_KEY]: null });
-      }
-    }
+    this.iconSyncInFlight.set(projectId, promise);
+    return promise;
   }
 
   async start(): Promise<void> {
@@ -173,6 +205,16 @@ export class WorkspaceMonitor {
     this.onWorkspaceRemoved(workspaceId);
   }
 
+  onAgentTurnStarted(workspaceId: string): void {
+    if (this.disposed) return;
+    const workspace = this.workspaces.get(workspaceId);
+    if (!workspace || workspace.background || workspace.archivingAt != null) return;
+    const state = readSidebarState(workspace.metadata);
+    if (state.settled && !state.hidden) {
+      void this.unsettleWorkspace(workspaceId, state);
+    }
+  }
+
   private onWorkspaceRemoved(workspaceId: string): void {
     const removed = this.workspaces.get(workspaceId);
     this.workspaces.delete(workspaceId);
@@ -198,6 +240,16 @@ export class WorkspaceMonitor {
     void this.syncProjectIconForProject(workspace.projectId);
 
     const state = readSidebarState(workspace.metadata);
+    if (
+      isSettledWorkspaceResumed({
+        state,
+        indicator: workspace.status,
+        lastPromptAt: workspace.lastUserMessageAt,
+      })
+    ) {
+      void this.unsettleWorkspace(workspace.id, state);
+    }
+
     if (
       state.regenerateTitleRequestedAt &&
       this.lastTitleRegenHandled.get(workspace.id) !== state.regenerateTitleRequestedAt &&
@@ -237,20 +289,56 @@ export class WorkspaceMonitor {
   }
 
   private async runStartupSync(): Promise<void> {
-    const syncedProjects = new Set<string>();
+    // Arm timers immediately so snooze wake/poll never waits behind disk or network work.
+    this.scheduleGitHubPoll();
+    this.scheduleTimeWake();
+
+    const visibleWorkspaces: PaseoWorkspace[] = [];
+    const projectIds = new Set<string>();
+    const pendingBaselineIds: string[] = [];
+    const resumedSettled: Array<{ readonly id: string; readonly state: WorkspaceSidebarState }> = [];
+
     for (const workspace of this.workspaces.values()) {
-      if (this.disposed) return;
       if (workspace.background || workspace.archivingAt != null) continue;
-      await this.syncWorkspacePrMetadata(workspace);
-      if (!syncedProjects.has(workspace.projectId)) {
-        syncedProjects.add(workspace.projectId);
-        await this.syncProjectIconForProject(workspace.projectId);
+      visibleWorkspaces.push(workspace);
+      projectIds.add(workspace.projectId);
+      const state = readSidebarState(workspace.metadata);
+      if (
+        isSettledWorkspaceResumed({
+          state,
+          indicator: workspace.status,
+          lastPromptAt: workspace.lastUserMessageAt,
+        })
+      ) {
+        resumedSettled.push({ id: workspace.id, state });
       }
       const snooze = readWorkspaceSnooze(workspace.metadata);
       if (snooze?.github && snooze.github.status === "pending_baseline" && !snooze.github.baseline) {
-        await this.captureBaselineForWorkspace(workspace.id);
+        pendingBaselineIds.push(workspace.id);
       }
     }
+
+    // Run project icons, PR metadata sync, resumed-settled cleanup, and pending baseline captures concurrently.
+    await Promise.all([
+      runBounded(resumedSettled, STARTUP_CONCURRENCY, async ({ id, state }) => {
+        if (this.disposed) return;
+        await this.unsettleWorkspace(id, state);
+      }),
+      runBounded(Array.from(projectIds), STARTUP_CONCURRENCY, async (projectId) => {
+        if (this.disposed) return;
+        await this.syncProjectIconForProject(projectId);
+      }),
+      runBounded(visibleWorkspaces, STARTUP_CONCURRENCY, async (workspace) => {
+        if (this.disposed) return;
+        await this.syncWorkspacePrMetadata(workspace);
+      }),
+      runBounded(pendingBaselineIds, STARTUP_CONCURRENCY, async (workspaceId) => {
+        if (this.disposed) return;
+        await this.captureBaselineForWorkspace(workspaceId);
+      }),
+    ]);
+
+    if (this.disposed) return;
     this.scheduleGitHubPoll();
     this.scheduleTimeWake();
     await this.runAutoSettleSweep();
@@ -793,6 +881,27 @@ export class WorkspaceMonitor {
       [SNOOZE_META_KEY]: null,
       [STATE_META_KEY]: nextState,
     });
+  }
+
+  private async unsettleWorkspace(
+    workspaceId: string,
+    state: WorkspaceSidebarState,
+  ): Promise<void> {
+    if (this.disposed || !state.settled || this.unsettleInFlight.has(workspaceId)) return;
+    this.unsettleInFlight.add(workspaceId);
+    try {
+      const nextState: WorkspaceSidebarState = {
+        ...state,
+        settled: false,
+        settledAt: null,
+        settledReason: null,
+        unsettledAt: new Date().toISOString(),
+        activeOrderKey: null,
+      };
+      await this.safeSetMetadata(workspaceId, { [STATE_META_KEY]: nextState });
+    } finally {
+      this.unsettleInFlight.delete(workspaceId);
+    }
   }
 
   private async settleWorkspace(

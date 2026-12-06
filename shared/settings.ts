@@ -79,5 +79,30 @@ export const sidebarHostSettings = defineSettings({
 });
 export type SidebarHostValues = z.infer<typeof sidebarHostSettings.schema>;
 
-export const DEFAULT_HOST_SETTINGS: SidebarHostValues = sidebarHostSettings.schema.parse({});
-export const DEFAULT_LAYOUT_SETTINGS: SidebarLayoutValues = sidebarLayoutSettings.schema.parse({});
+export const DEFAULT_HOST_SETTINGS: SidebarHostValues = {
+  githubToken: "",
+  pollIntervalSeconds: 60,
+  defaultTriggers: {
+    comments: true,
+    reviews: true,
+    commits: true,
+    checks: false,
+    prState: false,
+  },
+  ignoreBots: true,
+  ignoreAllBots: false,
+  ignoredActors: [...DEFAULT_IGNORED_ACTORS],
+  settleOnPrMerged: true,
+  settleOnPrClosed: true,
+  inactivitySettleDays: 3,
+  wakeOnAgentAttention: false,
+};
+
+export const DEFAULT_LAYOUT_SETTINGS: SidebarLayoutValues = {
+  collapsedShelves: {
+    snoozed: true,
+    settled: true,
+    hidden: true,
+  },
+  cardDisplay: { ...DEFAULT_CARD_DISPLAY },
+};

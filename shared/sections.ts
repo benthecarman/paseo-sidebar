@@ -1,6 +1,7 @@
 import type { PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
 import {
   readSidebarState,
+  readWorkspaceProjectIcon,
   readWorkspaceSnooze,
   type WorkspaceSidebarState,
   type WorkspaceSnooze,
@@ -8,6 +9,14 @@ import {
 import { isEffectivelySnoozed } from "./snooze";
 
 export type SidebarSection = "pinned" | "active" | "snoozed" | "settled" | "hidden";
+
+const SECTION_RANK: Record<SidebarSection, number> = {
+  pinned: 0,
+  active: 1,
+  snoozed: 2,
+  settled: 3,
+  hidden: 4,
+};
 
 /**
  * Background work and already-read ready rows recede visually so rows needing
@@ -55,8 +64,28 @@ export function isWorkspaceVisible(
   return !snapshot.background && snapshot.archivingAt === null;
 }
 
+export function isSettledWorkspaceResumed(input: {
+  readonly state: WorkspaceSidebarState;
+  readonly indicator?: WorkspaceIndicator;
+  readonly lastPromptAt?: string | null;
+}): boolean {
+  if (!input.state.settled || input.state.hidden) return false;
+  if (
+    input.indicator === "running" ||
+    input.indicator === "needs_input" ||
+    input.indicator === "failed"
+  ) {
+    return true;
+  }
+  const settledAtMs = parseIsoMs(input.state.settledAt);
+  const lastPromptMs = parseIsoMs(input.lastPromptAt);
+  return lastPromptMs > 0 && lastPromptMs > settledAtMs;
+}
+
 export function resolveWorkspaceSection(input: {
-  readonly snapshot: Pick<PluginWorkspaceSnapshot, "pinnedAt" | "indicator">;
+  readonly snapshot: Pick<PluginWorkspaceSnapshot, "pinnedAt" | "indicator"> & {
+    readonly lastPromptAt?: string | null;
+  };
   readonly state: WorkspaceSidebarState;
   readonly snooze: WorkspaceSnooze | null;
   readonly nowMs: number;
@@ -72,7 +101,16 @@ export function resolveWorkspaceSection(input: {
   ) {
     return "snoozed";
   }
-  if (input.state.settled) return "settled";
+  if (
+    input.state.settled &&
+    !isSettledWorkspaceResumed({
+      state: input.state,
+      indicator: input.snapshot.indicator,
+      lastPromptAt: input.snapshot.lastPromptAt,
+    })
+  ) {
+    return "settled";
+  }
   if (input.snapshot.pinnedAt !== null) return "pinned";
   return "active";
 }
@@ -100,12 +138,17 @@ function compareTimestampsDesc(aMs: number, bMs: number): number {
   return 0;
 }
 
+function compareFastStrings(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
 function compareFallbackIdentity(a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot): number {
-  const nameA = a.title ?? a.name;
-  const nameB = b.title ?? b.name;
-  const nameCmp = nameA.localeCompare(nameB);
+  const nameA = (a.title ?? a.name).toLowerCase();
+  const nameB = (b.title ?? b.name).toLowerCase();
+  const nameCmp = compareFastStrings(nameA, nameB);
   if (nameCmp !== 0) return nameCmp;
-  return a.ref.key.localeCompare(b.ref.key);
+  return compareFastStrings(a.ref.key, b.ref.key);
 }
 
 export function comparePinned(a: ClassifiedWorkspace, b: ClassifiedWorkspace): number {
@@ -126,11 +169,15 @@ export function compareActive(a: ClassifiedWorkspace, b: ClassifiedWorkspace): n
     parseIsoMs(a.snapshot.createdAt),
     parseIsoMs(a.state.unsettledAt),
     parseIsoMs(a.state.woke?.at),
+    a.state.settled ? parseIsoMs(a.snapshot.lastPromptAt) : 0,
+    a.state.settled ? parseIsoMs(a.snapshot.statusEnteredAt) : 0,
   );
   const bAnchor = Math.max(
     parseIsoMs(b.snapshot.createdAt),
     parseIsoMs(b.state.unsettledAt),
     parseIsoMs(b.state.woke?.at),
+    b.state.settled ? parseIsoMs(b.snapshot.lastPromptAt) : 0,
+    b.state.settled ? parseIsoMs(b.snapshot.statusEnteredAt) : 0,
   );
   const anchorCmp = compareTimestampsDesc(
     aAnchor || parseIsoMs(a.snapshot.statusEnteredAt),
@@ -210,6 +257,219 @@ export function classifyWorkspaces(
   buckets.hidden.sort(compareHidden);
 
   return buckets;
+}
+
+export type SidebarGroupKey =
+  | SidebarSection
+  | "timed_snooze"
+  | "icon_carrier"
+  | "title_error";
+
+interface CachedClassification {
+  readonly section: SidebarSection;
+  readonly sectionRank: number;
+  readonly groupKeys: SidebarGroupKey | readonly SidebarGroupKey[];
+  readonly pinOrderKey: string | null;
+  readonly activeOrderKey: string | null;
+  readonly pinnedAtMs: number;
+  readonly activeAnchorMs: number;
+  readonly snoozedUntilMs: number;
+  readonly snoozedAtMs: number;
+  readonly settledAtMs: number;
+  readonly hiddenTimeMs: number;
+  readonly fallbackNameLower: string;
+  readonly refKey: string;
+}
+
+function compareCachedIdentity(a: CachedClassification, b: CachedClassification): number {
+  const nameCmp = compareFastStrings(a.fallbackNameLower, b.fallbackNameLower);
+  if (nameCmp !== 0) return nameCmp;
+  return compareFastStrings(a.refKey, b.refKey);
+}
+
+function compareCachedInSameSection(a: CachedClassification, b: CachedClassification): number {
+  switch (a.section) {
+    case "pinned": {
+      const keyCmp = compareOrderKeyAsc(a.pinOrderKey, b.pinOrderKey);
+      if (keyCmp !== 0) return keyCmp;
+      const pinCmp = compareTimestampsDesc(a.pinnedAtMs, b.pinnedAtMs);
+      if (pinCmp !== 0) return pinCmp;
+      return compareCachedIdentity(a, b);
+    }
+    case "active": {
+      const keyCmp = compareOrderKeyAsc(a.activeOrderKey, b.activeOrderKey);
+      if (keyCmp !== 0) return keyCmp;
+      const anchorCmp = compareTimestampsDesc(a.activeAnchorMs, b.activeAnchorMs);
+      if (anchorCmp !== 0) return anchorCmp;
+      return compareCachedIdentity(a, b);
+    }
+    case "snoozed": {
+      if (a.snoozedUntilMs !== b.snoozedUntilMs) return a.snoozedUntilMs - b.snoozedUntilMs;
+      const snoozedCmp = compareTimestampsDesc(a.snoozedAtMs, b.snoozedAtMs);
+      if (snoozedCmp !== 0) return snoozedCmp;
+      return compareCachedIdentity(a, b);
+    }
+    case "settled": {
+      const cmp = compareTimestampsDesc(a.settledAtMs, b.settledAtMs);
+      if (cmp !== 0) return cmp;
+      return compareCachedIdentity(a, b);
+    }
+    case "hidden": {
+      const cmp = compareTimestampsDesc(a.hiddenTimeMs, b.hiddenTimeMs);
+      if (cmp !== 0) return cmp;
+      return compareCachedIdentity(a, b);
+    }
+  }
+}
+
+/**
+ * Builds a single-pass `useWorkspaces({ where, orderBy, groupBy })` query that classifies,
+ * sorts, and tags auxiliary groups (`timed_snooze`, `icon_carrier`, `title_error`) synchronously
+ * inside Paseo's collection projection in one pass, memoizing per-snapshot metadata & parsed
+ * timestamps in a WeakMap so unchanged snapshots stay O(1).
+ */
+export function createSidebarWorkspaceQuery(options: {
+  readonly nowMs: number;
+  readonly wakeOnAgentAttention?: boolean;
+}): {
+  readonly where: (snapshot: PluginWorkspaceSnapshot) => boolean;
+  readonly orderBy: (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) => number;
+  readonly groupBy: (snapshot: PluginWorkspaceSnapshot) => SidebarGroupKey | readonly SidebarGroupKey[];
+} {
+  const cache = new WeakMap<PluginWorkspaceSnapshot, CachedClassification>();
+
+  const getClassified = (snapshot: PluginWorkspaceSnapshot): CachedClassification => {
+    const existing = cache.get(snapshot);
+    if (existing) return existing;
+
+    const state = readSidebarState(snapshot.metadata);
+    const snooze = readWorkspaceSnooze(snapshot.metadata);
+    const section = resolveWorkspaceSection({
+      snapshot,
+      state,
+      snooze,
+      nowMs: options.nowMs,
+      wakeOnAgentAttention: options.wakeOnAgentAttention,
+    });
+
+    const createdAtMs = parseIsoMs(snapshot.createdAt);
+    const statusEnteredAtMs = parseIsoMs(snapshot.statusEnteredAt);
+    const lastPromptAtMs = parseIsoMs(snapshot.lastPromptAt);
+    const activeAnchor = Math.max(
+      createdAtMs,
+      parseIsoMs(state.unsettledAt),
+      parseIsoMs(state.woke?.at),
+      state.settled ? lastPromptAtMs : 0,
+      state.settled ? statusEnteredAtMs : 0,
+    );
+    const snoozedUntilMs = snooze?.snoozedUntil
+      ? parseIsoMs(snooze.snoozedUntil)
+      : Number.POSITIVE_INFINITY;
+
+    const isFutureTimedSnooze =
+      section === "snoozed" &&
+      Number.isFinite(snoozedUntilMs) &&
+      snoozedUntilMs > options.nowMs;
+    const isIconCarrier = readWorkspaceProjectIcon(snapshot.metadata) !== null;
+    const isTitleError = state.regenerateTitleError !== null;
+
+    let groupKeys: SidebarGroupKey | readonly SidebarGroupKey[] = section;
+    if (isFutureTimedSnooze || isIconCarrier || isTitleError) {
+      const keys: SidebarGroupKey[] = [section];
+      if (isFutureTimedSnooze) keys.push("timed_snooze");
+      if (isIconCarrier) keys.push("icon_carrier");
+      if (isTitleError) keys.push("title_error");
+      groupKeys = keys;
+    }
+
+    const entry: CachedClassification = {
+      section,
+      sectionRank: SECTION_RANK[section],
+      groupKeys,
+      pinOrderKey: state.pinOrderKey,
+      activeOrderKey: state.activeOrderKey,
+      pinnedAtMs: parseIsoMs(snapshot.pinnedAt),
+      activeAnchorMs: activeAnchor || statusEnteredAtMs,
+      snoozedUntilMs,
+      snoozedAtMs: parseIsoMs(snooze?.snoozedAt),
+      settledAtMs: parseIsoMs(state.settledAt),
+      hiddenTimeMs: Math.max(
+        lastPromptAtMs,
+        parseIsoMs(state.hiddenAt),
+        createdAtMs,
+      ),
+      fallbackNameLower: (snapshot.title ?? snapshot.name).toLowerCase(),
+      refKey: snapshot.ref.key,
+    };
+    cache.set(snapshot, entry);
+    return entry;
+  };
+
+  return {
+    where: isWorkspaceVisible,
+    orderBy: (a, b) => {
+      const ca = getClassified(a);
+      const cb = getClassified(b);
+      if (ca.sectionRank !== cb.sectionRank) return ca.sectionRank - cb.sectionRank;
+      return compareCachedInSameSection(ca, cb);
+    },
+    groupBy: (snapshot) => getClassified(snapshot).groupKeys,
+  };
+}
+
+/**
+ * Query matching only effectively-snoozed workspaces with a future timer, ordered soonest first,
+ * so the sidebar can subscribe to at most 1 workspace for its wake scheduler.
+ */
+export function createNextTimeSnoozeQuery(options: {
+  readonly nowMs: number;
+  readonly wakeOnAgentAttention?: boolean;
+}): {
+  readonly where: (snapshot: PluginWorkspaceSnapshot) => boolean;
+  readonly orderBy: (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) => number;
+} {
+  const wakeMsCache = new WeakMap<PluginWorkspaceSnapshot, number>();
+
+  const getFutureWakeMs = (snapshot: PluginWorkspaceSnapshot): number => {
+    const cached = wakeMsCache.get(snapshot);
+    if (cached !== undefined) return cached;
+
+    let result = Number.POSITIVE_INFINITY;
+    if (isWorkspaceVisible(snapshot)) {
+      const state = readSidebarState(snapshot.metadata);
+      if (!state.hidden) {
+        const snooze = readWorkspaceSnooze(snapshot.metadata);
+        if (
+          snooze?.snoozedUntil &&
+          isEffectivelySnoozed(snooze, {
+            nowMs: options.nowMs,
+            indicator: snapshot.indicator,
+            wakeOnAgentAttention: options.wakeOnAgentAttention,
+          })
+        ) {
+          const untilMs = Date.parse(snooze.snoozedUntil);
+          if (Number.isFinite(untilMs) && untilMs > options.nowMs) {
+            result = untilMs;
+          }
+        }
+      }
+    }
+    wakeMsCache.set(snapshot, result);
+    return result;
+  };
+
+  return {
+    where: (snapshot) => Number.isFinite(getFutureWakeMs(snapshot)),
+    orderBy: (a, b) => getFutureWakeMs(a) - getFutureWakeMs(b),
+  };
+}
+
+export function hasWorkspaceProjectIcon(snapshot: PluginWorkspaceSnapshot): boolean {
+  return isWorkspaceVisible(snapshot) && readWorkspaceProjectIcon(snapshot.metadata) !== null;
+}
+
+export function hasRegenerateTitleError(snapshot: PluginWorkspaceSnapshot): boolean {
+  return isWorkspaceVisible(snapshot) && readSidebarState(snapshot.metadata).regenerateTitleError !== null;
 }
 
 /**

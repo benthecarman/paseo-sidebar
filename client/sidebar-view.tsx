@@ -1,4 +1,4 @@
-import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   useHosts,
   usePaseo,
@@ -10,25 +10,35 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
+  DEFAULT_SIDEBAR_STATE,
+  ICON_META_KEY,
+  SNOOZE_META_KEY,
+  STATE_META_KEY,
+  parseSidebarStateValue,
+  parseWorkspaceProjectIconValue,
+  parseWorkspaceSnoozeValue,
   readSidebarState,
   readWorkspacePr,
-  readWorkspaceProjectIcon,
+  readWorkspaceSnooze,
   resolveEffectiveGitHubTarget,
-  type ProjectIconPayload,
+  type WorkspaceSidebarState,
 } from "../shared/metadata";
 import { ensureMonitorRpc } from "../shared/rpc";
-import { classifyWorkspaces, type ClassifiedWorkspace, type SidebarSection } from "../shared/sections";
+import {
+  createSidebarWorkspaceQuery,
+  type SidebarSection,
+} from "../shared/sections";
 import {
   DEFAULT_HOST_SETTINGS,
   DEFAULT_LAYOUT_SETTINGS,
   sidebarHostSettings,
   sidebarLayoutSettings,
+  type SidebarHostValues,
 } from "../shared/settings";
-import { nextSnoozeWakeMs } from "../shared/snooze";
-import { reconcileWorkingHolds, type WorkingHoldEntry } from "../shared/working-hold";
+import { reportWorkspaceProjectIcon } from "./icon-store";
 import { LinkGitHubModal } from "./link-github-modal";
 import { SnoozeModal, type SnoozeModalInitialMode } from "./snooze-modal";
 import {
@@ -55,6 +65,46 @@ declare function setTimeout(handler: () => void, timeoutMs: number): unknown;
 declare function clearTimeout(handle: unknown): void;
 
 const SETTLED_PAGE_SIZE = 10;
+const INITIAL_ACTIVE_BATCH = 24;
+const ACTIVE_BATCH_STEP = 32;
+const EMPTY_REFS: readonly WorkspaceRef[] = Object.freeze([]);
+
+const selectSidebarStateRaw = (ws: PluginWorkspaceSnapshot) => ws.metadata?.[STATE_META_KEY] ?? null;
+const selectSnoozeRaw = (ws: PluginWorkspaceSnapshot) => ws.metadata?.[SNOOZE_META_KEY] ?? null;
+const selectProjectIconRaw = (ws: PluginWorkspaceSnapshot) => ({
+  hostId: ws.hostId,
+  projectId: ws.projectId,
+  raw: ws.metadata?.[ICON_META_KEY] ?? null,
+});
+
+function sameThemeColors(a: PluginTheme["colors"], b: PluginTheme["colors"]): boolean {
+  return (
+    a === b ||
+    (a.surface0 === b.surface0 &&
+      a.surface1 === b.surface1 &&
+      a.surface2 === b.surface2 &&
+      a.border === b.border &&
+      a.foreground === b.foreground &&
+      a.foregroundMuted === b.foregroundMuted &&
+      a.accent === b.accent &&
+      a.accentForeground === b.accentForeground &&
+      a.statusSuccess === b.statusSuccess &&
+      a.statusWarning === b.statusWarning &&
+      a.statusDanger === b.statusDanger)
+  );
+}
+
+/**
+ * Paseo's `toPluginTheme(theme)` allocates a fresh `{ colors }` object on every SidebarView render.
+ * Stabilizing by color values lets `React.memo(WorkspaceRow)` skip unrelated rows when selection changes.
+ */
+function useStableTheme(theme: PluginTheme): PluginTheme {
+  const ref = useRef<PluginTheme>(theme);
+  if (!sameThemeColors(ref.current.colors, theme.colors)) {
+    ref.current = theme;
+  }
+  return ref.current;
+}
 
 export function InboxSidebarView(view: PluginSidebarViewProps) {
   const paseo = usePaseo();
@@ -63,6 +113,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const hosts = useHosts();
   const layoutSettings = useSettings(sidebarLayoutSettings);
   const hostSettings = useSettings(sidebarHostSettings);
+  const stableTheme = useStableTheme(view.theme);
 
   const layoutValues =
     layoutSettings.status === "ready" ? layoutSettings.values : DEFAULT_LAYOUT_SETTINGS;
@@ -74,13 +125,9 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     void ensureMonitor({}).catch(() => {});
   }, [ensureMonitor]);
 
-  // Query all non-background, non-archiving workspaces across connected hosts.
-  const workspaceRefs = useWorkspaces({
-    where: (ws) => !ws.background && ws.archivingAt === null,
-  });
-
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [settledLimit, setSettledLimit] = useState(SETTLED_PAGE_SIZE);
+  const [activeRenderLimit, setActiveRenderLimit] = useState(INITIAL_ACTIVE_BATCH);
   const [snoozeTarget, setSnoozeTarget] = useState<{
     readonly ref: WorkspaceRef;
     readonly anchor: MenuAnchorPoint | null;
@@ -88,9 +135,82 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   } | null>(null);
   const [menuTarget, setMenuTarget] = useState<{
     readonly ref: WorkspaceRef;
+    readonly section: SidebarSection;
     readonly anchor: MenuAnchorPoint | null;
   } | null>(null);
   const [linkTargetRef, setLinkTargetRef] = useState<WorkspaceRef | null>(null);
+
+  // Single unified collection query: computes all 5 shelves + auxiliary groups in 1 pass & 1 subscription.
+  const sidebarQuery = useMemo(
+    () =>
+      createSidebarWorkspaceQuery({
+        nowMs,
+        wakeOnAgentAttention: hostValues.wakeOnAgentAttention,
+      }),
+    [nowMs, hostValues.wakeOnAgentAttention],
+  );
+  const groups = useWorkspaces(sidebarQuery);
+
+  const buckets = useMemo(() => {
+    let pinned: readonly WorkspaceRef[] = EMPTY_REFS;
+    let active: readonly WorkspaceRef[] = EMPTY_REFS;
+    let snoozed: readonly WorkspaceRef[] = EMPTY_REFS;
+    let settled: readonly WorkspaceRef[] = EMPTY_REFS;
+    let hidden: readonly WorkspaceRef[] = EMPTY_REFS;
+    let timedSnoozes: readonly WorkspaceRef[] = EMPTY_REFS;
+    let iconCarriers: readonly WorkspaceRef[] = EMPTY_REFS;
+    let titleErrors: readonly WorkspaceRef[] = EMPTY_REFS;
+    for (const group of groups) {
+      switch (group.key) {
+        case "pinned":
+          pinned = group.items;
+          break;
+        case "active":
+          active = group.items;
+          break;
+        case "snoozed":
+          snoozed = group.items;
+          break;
+        case "settled":
+          settled = group.items;
+          break;
+        case "hidden":
+          hidden = group.items;
+          break;
+        case "timed_snooze":
+          timedSnoozes = group.items;
+          break;
+        case "icon_carrier":
+          iconCarriers = group.items;
+          break;
+        case "title_error":
+          titleErrors = group.items;
+          break;
+      }
+    }
+    return { pinned, active, snoozed, settled, hidden, timedSnoozes, iconCarriers, titleErrors };
+  }, [groups]);
+
+  const soonestTimeSnoozeRef = buckets.timedSnoozes[0] ?? null;
+
+  // Progressive initial mount when Active has more rows than fit in the viewport,
+  // painting the first screenful immediately and mounting off-screen rows right after.
+  const needsMoreActive = buckets.active.length > activeRenderLimit;
+  useEffect(() => {
+    if (!needsMoreActive) return;
+    const handle = setTimeout(() => {
+      setActiveRenderLimit((current) => current + ACTIVE_BATCH_STEP);
+    }, 0);
+    return () => clearTimeout(handle);
+  }, [needsMoreActive, activeRenderLimit]);
+
+  const visibleActive = useMemo(
+    () =>
+      buckets.active.length > activeRenderLimit
+        ? buckets.active.slice(0, activeRenderLimit)
+        : buckets.active,
+    [buckets.active, activeRenderLimit],
+  );
 
   const hostLabelsById = useMemo(() => {
     const map = new Map<string, string>();
@@ -100,380 +220,133 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     return map;
   }, [hosts]);
 
-  const toggleShelf = useCallback(
-    (shelf: "snoozed" | "settled" | "hidden") => {
-      if (layoutSettings.status !== "ready") return;
-      void layoutSettings.save(
-        {
-          ...layoutSettings.values,
-          collapsedShelves: {
-            ...layoutSettings.values.collapsedShelves,
-            [shelf]: !layoutSettings.values.collapsedShelves[shelf],
-          },
-        },
-        layoutSettings.revision,
-      );
-    },
-    [layoutSettings],
-  );
-
-  return (
-    <WorkspaceSnapshotsBridge
-      refs={workspaceRefs}
-      render={(snapshots) => (
-        <InboxSidebarBody
-          view={view}
-          paseo={paseo}
-          toast={toast}
-          snapshots={snapshots}
-          nowMs={nowMs}
-          setNowMs={setNowMs}
-          layoutValues={layoutValues}
-          hostValues={hostValues}
-          hostLabelsById={hostLabelsById}
-          settledLimit={settledLimit}
-          setSettledLimit={setSettledLimit}
-          snoozeTarget={snoozeTarget}
-          setSnoozeTarget={setSnoozeTarget}
-          menuTarget={menuTarget}
-          setMenuTarget={setMenuTarget}
-          linkTargetRef={linkTargetRef}
-          setLinkTargetRef={setLinkTargetRef}
-          toggleShelf={toggleShelf}
-        />
-      )}
-    />
-  );
-}
-
-function WorkspaceSnapshotsBridge({
-  refs,
-  render,
-}: {
-  readonly refs: ReadonlyArray<WorkspaceRef>;
-  readonly render: (snapshots: ReadonlyArray<PluginWorkspaceSnapshot>) => import("react").ReactNode;
-}) {
-  const [map, setMap] = useState<ReadonlyMap<string, PluginWorkspaceSnapshot>>(() => new Map());
-
-  const handleUpdate = useCallback((key: string, snapshot: PluginWorkspaceSnapshot | null) => {
-    setMap((current) => {
-      const existing = current.get(key) ?? null;
-      if (existing === snapshot) return current;
-      const next = new Map(current);
-      if (snapshot === null) next.delete(key);
-      else next.set(key, snapshot);
-      return next;
-    });
-  }, []);
-
-  const orderedSnapshots = useMemo(() => {
-    const out: PluginWorkspaceSnapshot[] = [];
-    for (const ref of refs) {
-      const snap = map.get(ref.key);
-      if (snap) out.push(snap);
-    }
-    return out;
-  }, [refs, map]);
-
-  return (
-    <>
-      {refs.map((ref) => (
-        <WorkspaceSnapshotObserver key={ref.key} reference={ref} onSnapshot={handleUpdate} />
-      ))}
-      {render(orderedSnapshots)}
-    </>
-  );
-}
-
-const selectClassificationFields = (ws: PluginWorkspaceSnapshot) => ws;
-
-function WorkspaceSnapshotObserver({
-  reference,
-  onSnapshot,
-}: {
-  readonly reference: WorkspaceRef;
-  readonly onSnapshot: (key: string, snapshot: PluginWorkspaceSnapshot | null) => void;
-}) {
-  const snapshot = useWorkspace(reference, selectClassificationFields);
-  useEffect(() => {
-    onSnapshot(reference.key, snapshot);
-  }, [reference.key, snapshot, onSnapshot]);
-  useEffect(() => {
-    return () => onSnapshot(reference.key, null);
-  }, [reference.key, onSnapshot]);
-  return null;
-}
-
-function InboxSidebarBody({
-  view,
-  paseo,
-  toast,
-  snapshots,
-  nowMs,
-  setNowMs,
-  layoutValues,
-  hostValues,
-  hostLabelsById,
-  settledLimit,
-  setSettledLimit,
-  snoozeTarget,
-  setSnoozeTarget,
-  menuTarget,
-  setMenuTarget,
-  linkTargetRef,
-  setLinkTargetRef,
-  toggleShelf,
-}: {
-  readonly view: PluginSidebarViewProps;
-  readonly paseo: ReturnType<typeof usePaseo>;
-  readonly toast: ReturnType<typeof useToast>;
-  readonly snapshots: ReadonlyArray<PluginWorkspaceSnapshot>;
-  readonly nowMs: number;
-  readonly setNowMs: (ms: number) => void;
-  readonly layoutValues: typeof DEFAULT_LAYOUT_SETTINGS;
-  readonly hostValues: typeof DEFAULT_HOST_SETTINGS;
-  readonly hostLabelsById: ReadonlyMap<string, string>;
-  readonly settledLimit: number;
-  readonly setSettledLimit: (fn: (n: number) => number) => void;
-  readonly snoozeTarget: {
-    readonly ref: WorkspaceRef;
-    readonly anchor: MenuAnchorPoint | null;
-    readonly initialMode: SnoozeModalInitialMode;
-  } | null;
-  readonly setSnoozeTarget: (
-    target: {
-      readonly ref: WorkspaceRef;
-      readonly anchor: MenuAnchorPoint | null;
-      readonly initialMode: SnoozeModalInitialMode;
-    } | null,
-  ) => void;
-  readonly menuTarget: { readonly ref: WorkspaceRef; readonly anchor: MenuAnchorPoint | null } | null;
-  readonly setMenuTarget: (
-    target: { readonly ref: WorkspaceRef; readonly anchor: MenuAnchorPoint | null } | null,
-  ) => void;
-  readonly linkTargetRef: WorkspaceRef | null;
-  readonly setLinkTargetRef: (ref: WorkspaceRef | null) => void;
-  readonly toggleShelf: (shelf: "snoozed" | "settled" | "hidden") => void;
-}) {
-  // Multi-host safe project icon map: each host's daemon stores a compact icon once per project
-  // in workspace metadata, so icons work across every connected host with zero RPC flicker.
-  const projectIconByKey = useMemo(() => {
-    const map = new Map<string, ProjectIconPayload>();
-    for (const snap of snapshots) {
-      const key = `${snap.hostId}:${snap.projectId}`;
-      if (map.has(key)) continue;
-      const icon = readWorkspaceProjectIcon(snap.metadata);
-      if (icon) map.set(key, icon);
-    }
-    return map;
-  }, [snapshots]);
-
   // Only show host badge on rows when visible workspaces actually span multiple hosts.
   const showHostLabels = useMemo(() => {
-    const seen = new Set<string>();
-    for (const snap of snapshots) {
-      seen.add(snap.hostId);
-      if (seen.size > 1) return true;
+    let firstHostId: string | null = null;
+    for (const group of groups) {
+      for (const ref of group.items) {
+        if (firstHostId === null) {
+          firstHostId = ref.hostId;
+        } else if (ref.hostId !== firstHostId) {
+          return true;
+        }
+      }
     }
     return false;
-  }, [snapshots]);
+  }, [groups]);
 
-  // Short exit-hold when leaving "running" so subagent-to-parent handoffs don't flash
-  // a workspace out of Working into Active and right back into Working.
-  const holdEntriesRef = useRef<ReadonlyMap<string, WorkingHoldEntry>>(new Map());
-  const [holdTick, setHoldTick] = useState(0);
+  const layoutSettingsRef = useRef(layoutSettings);
+  layoutSettingsRef.current = layoutSettings;
 
-  const workingHold = useMemo(() => {
-    // Include holdTick so expiry timers trigger re-evaluation cleanly.
-    void holdTick;
-    const result = reconcileWorkingHolds(
-      holdEntriesRef.current,
-      snapshots.map((s) => ({ key: s.ref.key, indicator: s.indicator })),
-      Date.now(),
+  const toggleShelf = useCallback((shelf: "snoozed" | "settled" | "hidden") => {
+    const current = layoutSettingsRef.current;
+    if (current.status !== "ready") return;
+    void current.save(
+      {
+        ...current.values,
+        collapsedShelves: {
+          ...current.values.collapsedShelves,
+          [shelf]: !current.values.collapsedShelves[shelf],
+        },
+      },
+      current.revision,
     );
-    holdEntriesRef.current = result.entries;
-    return result;
-  }, [snapshots, holdTick]);
+  }, []);
 
-  useEffect(() => {
-    if (workingHold.nextExpiryMs === null) return;
-    const delayMs = Math.max(50, workingHold.nextExpiryMs - Date.now() + 25);
-    const handle = setTimeout(() => setHoldTick((n) => n + 1), delayMs);
-    return () => clearTimeout(handle);
-  }, [workingHold.nextExpiryMs]);
+  const actionDepsRef = useRef({ paseo, navigation: view.navigation, toast });
+  actionDepsRef.current = { paseo, navigation: view.navigation, toast };
 
-  const buckets = useMemo(
-    () =>
-      classifyWorkspaces(snapshots, {
-        nowMs,
-        wakeOnAgentAttention: hostValues.wakeOnAgentAttention,
-      }),
-    [snapshots, nowMs, hostValues.wakeOnAgentAttention],
-  );
-
-  // Zero-idle exact wake scheduler: only sets a single setTimeout aimed at the soonest snoozedUntil.
-  const soonestWakeMs = useMemo(
-    () => nextSnoozeWakeMs(buckets.snoozed.map((c) => c.snooze), nowMs),
-    [buckets.snoozed, nowMs],
-  );
-
-  useEffect(() => {
-    if (soonestWakeMs === null) return;
-    const delayMs = Math.max(250, Math.min(60 * 60_000, soonestWakeMs - Date.now() + 250));
-    const handle = setTimeout(() => setNowMs(Date.now()), delayMs);
-    return () => clearTimeout(handle);
-  }, [soonestWakeMs, setNowMs]);
-
-  const byKey = useMemo(() => {
-    const map = new Map<string, ClassifiedWorkspace>();
-    for (const list of Object.values(buckets)) {
-      for (const item of list) map.set(item.snapshot.ref.key, item);
+  const runAction = useCallback(async (fn: () => Promise<void>) => {
+    try {
+      await fn();
+    } catch (error) {
+      actionDepsRef.current.toast.error(error instanceof Error ? error.message : String(error));
     }
-    return map;
-  }, [buckets]);
+  }, []);
 
-  // Automatically clear woke badge if user switches to a woken workspace from outside the sidebar.
-  const activeKey = view.active.workspace?.key ?? null;
-  useEffect(() => {
-    if (!activeKey) return;
-    const entry = byKey.get(activeKey);
-    if (entry?.state.woke) {
-      void clearWorkspaceWoke(paseo, entry.snapshot.ref, entry.state).catch(() => {});
-    }
-  }, [activeKey, byKey, paseo]);
-
-  // Surface title regeneration errors via toast once per new failure (ignoring pre-existing errors on mount).
-  const seenTitleErrorsRef = useRef<Map<string, string | null> | null>(null);
-  useEffect(() => {
-    if (seenTitleErrorsRef.current === null) {
-      const initial = new Map<string, string | null>();
-      for (const [key, entry] of byKey) {
-        initial.set(key, entry.state.regenerateTitleError);
-      }
-      seenTitleErrorsRef.current = initial;
-      return;
-    }
-    const seen = seenTitleErrorsRef.current;
-    for (const [key, entry] of byKey) {
-      const err = entry.state.regenerateTitleError;
-      const prev = seen.get(key) ?? null;
-      if (err !== prev) {
-        seen.set(key, err);
-        if (err) {
-          toast.error(`Title regeneration failed: ${err}`);
-        }
-      }
-    }
-    for (const key of seen.keys()) {
-      if (!byKey.has(key)) seen.delete(key);
-    }
-  }, [byKey, toast]);
-
-  const runAction = useCallback(
-    async (fn: () => Promise<void>) => {
-      try {
-        await fn();
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : String(error));
-      }
-    },
-    [toast],
-  );
-
+  // Permanently stable row callbacks so memoized WorkspaceRows never re-render on unrelated updates.
   const callbacks = useMemo<WorkspaceRowCallbacks>(
     () => ({
-      onOpen: (ref) => {
-        const entry = byKey.get(ref.key);
-        if (entry?.state.woke) {
-          void clearWorkspaceWoke(paseo, ref, entry.state).catch(() => {});
+      onOpen: (ref, state) => {
+        if (state.woke) {
+          void clearWorkspaceWoke(actionDepsRef.current.paseo, ref, state).catch(() => {});
         }
-        view.navigation.openWorkspace(ref);
+        actionDepsRef.current.navigation.openWorkspace(ref);
       },
       onSnooze: (ref, anchor) => setSnoozeTarget({ ref, anchor, initialMode: "menu" }),
-      onWake: (ref) => {
-        const entry = byKey.get(ref.key);
-        if (!entry) return;
-        void runAction(() => wakeWorkspace(paseo, ref, entry.state));
+      onWake: (ref, state) => {
+        void runAction(() => wakeWorkspace(actionDepsRef.current.paseo, ref, state));
       },
-      onSettle: (ref) => {
-        const entry = byKey.get(ref.key);
-        if (!entry) return;
-        void runAction(() =>
-          settleWorkspace(paseo, ref, entry.snapshot.pinnedAt !== null, entry.state),
-        );
+      onSettle: (ref, isPinned, state) => {
+        void runAction(() => settleWorkspace(actionDepsRef.current.paseo, ref, isPinned, state));
       },
-      onUnsettle: (ref) => {
-        const entry = byKey.get(ref.key);
-        if (!entry) return;
-        void runAction(() => unsettleWorkspace(paseo, ref, entry.state));
+      onUnsettle: (ref, state) => {
+        void runAction(() => unsettleWorkspace(actionDepsRef.current.paseo, ref, state));
       },
-      onUnhide: (ref) => {
-        const entry = byKey.get(ref.key);
-        if (!entry) return;
-        void runAction(() => unhideWorkspace(paseo, ref, entry.state));
+      onUnhide: (ref, state) => {
+        void runAction(() => unhideWorkspace(actionDepsRef.current.paseo, ref, state));
       },
-      onOpenMenu: (ref, anchor) => setMenuTarget({ ref, anchor }),
+      onOpenMenu: (ref, section, anchor) => setMenuTarget({ ref, section, anchor }),
     }),
-    [byKey, paseo, view.navigation, runAction, setSnoozeTarget, setMenuTarget],
+    [runAction],
   );
 
-  const { colors } = view.theme;
+  const { colors } = stableTheme;
+  const activeWorkspace = view.active.workspace;
+  const activeKey = activeWorkspace?.key ?? null;
 
-  const snoozeEntry = snoozeTarget ? (byKey.get(snoozeTarget.ref.key) ?? null) : null;
-  const menuEntry = menuTarget ? (byKey.get(menuTarget.ref.key) ?? null) : null;
-  const linkEntry = linkTargetRef ? (byKey.get(linkTargetRef.key) ?? null) : null;
-
-  const snoozeDetectedTarget = snoozeEntry
-    ? resolveEffectiveGitHubTarget(snoozeEntry.state, readWorkspacePr(snoozeEntry.snapshot.metadata))
+  const activeSnoozedRef = activeKey
+    ? (buckets.snoozed.find((ref) => ref.key === activeKey) ?? null)
     : null;
-  const menuPr = menuEntry ? readWorkspacePr(menuEntry.snapshot.metadata) : null;
-  const menuDetectedTarget = menuEntry ? resolveEffectiveGitHubTarget(menuEntry.state, menuPr) : null;
+  const activeSettledRef = activeKey
+    ? (buckets.settled.find((ref) => ref.key === activeKey) ?? null)
+    : null;
+  const activeHiddenRef = activeKey
+    ? (buckets.hidden.find((ref) => ref.key === activeKey) ?? null)
+    : null;
 
-  const menuSectionList =
-    menuEntry?.section === "pinned"
-      ? buckets.pinned
-      : menuEntry?.section === "active"
-        ? buckets.active
-        : [];
-  const menuIndex = menuEntry
-    ? menuSectionList.findIndex((item) => item.snapshot.ref.key === menuEntry.snapshot.ref.key)
-    : -1;
-  const canReorderMenuSection = menuEntry?.section === "pinned" || menuEntry?.section === "active";
-
-  const activeSnoozedItem =
-    activeKey ? (buckets.snoozed.find((item) => item.snapshot.ref.key === activeKey) ?? null) : null;
-  const activeSettledItem =
-    activeKey ? (buckets.settled.find((item) => item.snapshot.ref.key === activeKey) ?? null) : null;
-  const activeHiddenItem =
-    activeKey ? (buckets.hidden.find((item) => item.snapshot.ref.key === activeKey) ?? null) : null;
-
-  const visibleSettledBase = buckets.settled.slice(0, settledLimit);
-  const visibleSettled =
-    activeSettledItem &&
-    !visibleSettledBase.some((item) => item.snapshot.ref.key === activeSettledItem.snapshot.ref.key)
-      ? [...visibleSettledBase, activeSettledItem]
-      : visibleSettledBase;
+  const visibleSettledBase = useMemo(
+    () => buckets.settled.slice(0, settledLimit),
+    [buckets.settled, settledLimit],
+  );
+  const visibleSettled = useMemo(
+    () =>
+      activeSettledRef && !visibleSettledBase.some((ref) => ref.key === activeSettledRef.key)
+        ? [...visibleSettledBase, activeSettledRef]
+        : visibleSettledBase,
+    [visibleSettledBase, activeSettledRef],
+  );
   const remainingSettled = Math.max(0, buckets.settled.length - visibleSettled.length);
 
-  const renderRow = (item: ClassifiedWorkspace, section: SidebarSection) => (
+  const renderRow = (ref: WorkspaceRef, section: SidebarSection) => (
     <WorkspaceRow
-      key={item.snapshot.ref.key}
-      reference={item.snapshot.ref}
+      key={ref.key}
+      reference={ref}
       section={section}
-      hostLabel={showHostLabels ? (hostLabelsById.get(item.snapshot.hostId) ?? null) : null}
-      projectIcon={projectIconByKey.get(`${item.snapshot.hostId}:${item.snapshot.projectId}`) ?? null}
+      isSelected={activeKey === ref.key}
+      compact={view.layout.compact}
+      theme={stableTheme}
+      hostLabel={showHostLabels ? (hostLabelsById.get(ref.hostId) ?? null) : null}
       cardDisplay={layoutValues.cardDisplay}
-      heldWorking={workingHold.heldKeys.has(item.snapshot.ref.key)}
-      view={view}
       callbacks={callbacks}
     />
   );
 
   return (
     <View style={{ flex: 1 }}>
+      {/* Targeted lightweight background observers (only for icon carriers, active workspace, 1 timer, errors) */}
+      {layoutValues.cardDisplay.showProjectIcon && buckets.iconCarriers.length > 0 ? (
+        <ProjectIconBridge refs={buckets.iconCarriers} />
+      ) : null}
+      {soonestTimeSnoozeRef ? (
+        <SnoozeWakeScheduler reference={soonestTimeSnoozeRef} nowMs={nowMs} onWake={setNowMs} />
+      ) : null}
+      {activeWorkspace ? <ActiveWokeClearer reference={activeWorkspace} paseo={paseo} /> : null}
+      <TitleErrorToaster refs={buckets.titleErrors} toast={toast} />
+
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: 6 }}>
         {/* 1. Pinned (no header, subtle bottom divider when followed by Active) */}
-        {buckets.pinned.map((item) => renderRow(item, "pinned"))}
+        {buckets.pinned.map((ref) => renderRow(ref, "pinned"))}
         {buckets.pinned.length > 0 && buckets.active.length > 0 ? (
           <View
             style={{
@@ -486,7 +359,7 @@ function InboxSidebarBody({
         ) : null}
 
         {/* 2. Active (the inbox) */}
-        {buckets.active.map((item) => renderRow(item, "active"))}
+        {visibleActive.map((ref) => renderRow(ref, "active"))}
         {buckets.pinned.length === 0 && buckets.active.length === 0 ? (
           <Text
             style={{
@@ -508,14 +381,14 @@ function InboxSidebarBody({
               count={buckets.snoozed.length}
               collapsed={layoutValues.collapsedShelves.snoozed}
               color={colors.foregroundMuted}
-              theme={view.theme}
+              theme={stableTheme}
               onPress={() => toggleShelf("snoozed")}
             />
             {layoutValues.collapsedShelves.snoozed
-              ? activeSnoozedItem
-                ? renderRow(activeSnoozedItem, "snoozed")
+              ? activeSnoozedRef
+                ? renderRow(activeSnoozedRef, "snoozed")
                 : null
-              : buckets.snoozed.map((item) => renderRow(item, "snoozed"))}
+              : buckets.snoozed.map((ref) => renderRow(ref, "snoozed"))}
           </View>
         ) : null}
 
@@ -527,16 +400,16 @@ function InboxSidebarBody({
               count={buckets.settled.length}
               collapsed={layoutValues.collapsedShelves.settled}
               color={colors.foregroundMuted}
-              theme={view.theme}
+              theme={stableTheme}
               onPress={() => toggleShelf("settled")}
             />
             {layoutValues.collapsedShelves.settled ? (
-              activeSettledItem ? (
-                renderRow(activeSettledItem, "settled")
+              activeSettledRef ? (
+                renderRow(activeSettledRef, "settled")
               ) : null
             ) : (
               <>
-                {visibleSettled.map((item) => renderRow(item, "settled"))}
+                {visibleSettled.map((ref) => renderRow(ref, "settled"))}
                 {remainingSettled > 0 ? (
                   <Pressable
                     accessibilityRole="button"
@@ -562,253 +435,534 @@ function InboxSidebarBody({
               count={buckets.hidden.length}
               collapsed={layoutValues.collapsedShelves.hidden}
               color={colors.foregroundMuted}
-              theme={view.theme}
+              theme={stableTheme}
               onPress={() => toggleShelf("hidden")}
             />
             {layoutValues.collapsedShelves.hidden
-              ? activeHiddenItem
-                ? renderRow(activeHiddenItem, "hidden")
+              ? activeHiddenRef
+                ? renderRow(activeHiddenRef, "hidden")
                 : null
-              : buckets.hidden.map((item) => renderRow(item, "hidden"))}
+              : buckets.hidden.map((ref) => renderRow(ref, "hidden"))}
           </View>
         ) : null}
       </ScrollView>
 
-      {/* Snooze floating dropdown / modal */}
-      <SnoozeModal
-        open={snoozeEntry !== null}
-        onOpenChange={(open) => {
-          if (!open) setSnoozeTarget(null);
-        }}
-        initialMode={snoozeTarget?.initialMode ?? "menu"}
-        anchor={snoozeTarget?.anchor ?? null}
-        compact={view.layout.compact}
-        workspaceTitle={snoozeEntry ? (snoozeEntry.snapshot.title ?? snoozeEntry.snapshot.name) : ""}
-        detectedTarget={snoozeDetectedTarget}
-        defaultTriggers={hostValues.defaultTriggers}
-        theme={view.theme}
-        onSnoozeTime={async (snoozedUntil) => {
-          if (!snoozeEntry) return;
-          await runAction(() =>
-            snoozeWorkspaceTime(paseo, snoozeEntry.snapshot.ref, snoozeEntry.state, snoozedUntil),
-          );
-        }}
-        onSnoozeGitHub={async (input) => {
-          if (!snoozeEntry) return;
-          await runAction(() =>
-            snoozeWorkspaceGitHub(paseo, snoozeEntry.snapshot.ref, snoozeEntry.state, input),
-          );
-        }}
-      />
+      {/* Modals mount lazily only when opened so startup pays zero modal mount cost */}
+      {snoozeTarget ? (
+        <SnoozeModalHost
+          target={snoozeTarget}
+          compact={view.layout.compact}
+          hostValues={hostValues}
+          theme={stableTheme}
+          paseo={paseo}
+          runAction={runAction}
+          onClose={() => setSnoozeTarget(null)}
+        />
+      ) : null}
 
-      {/* Row action / right-click floating context menu */}
+      {menuTarget ? (
+        <WorkspaceMenuModalHost
+          target={menuTarget}
+          sectionRefs={
+            menuTarget.section === "pinned"
+              ? buckets.pinned
+              : menuTarget.section === "active"
+                ? buckets.active
+                : EMPTY_REFS
+          }
+          compact={view.layout.compact}
+          hostValues={hostValues}
+          theme={stableTheme}
+          paseo={paseo}
+          toast={toast}
+          runAction={runAction}
+          onClose={() => setMenuTarget(null)}
+          onOpenSnooze={(ref, initialMode) =>
+            setSnoozeTarget({ ref, anchor: null, initialMode })
+          }
+          onOpenLinkModal={(ref) => setLinkTargetRef(ref)}
+        />
+      ) : null}
+
+      {linkTargetRef ? (
+        <LinkGitHubModalHost
+          targetRef={linkTargetRef}
+          theme={stableTheme}
+          paseo={paseo}
+          toast={toast}
+          onClose={() => setLinkTargetRef(null)}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+/**
+ * Observes ONLY the ~1 representative workspace per project carrying a cached icon,
+ * pushing updates into the per-project icon store so InboxSidebarView never re-renders.
+ */
+const ProjectIconBridge = memo(function ProjectIconBridge({
+  refs,
+}: {
+  readonly refs: ReadonlyArray<WorkspaceRef>;
+}) {
+  return (
+    <>
+      {refs.map((ref) => (
+        <ProjectIconObserver key={ref.key} reference={ref} />
+      ))}
+    </>
+  );
+});
+
+const ProjectIconObserver = memo(function ProjectIconObserver({
+  reference,
+}: {
+  readonly reference: WorkspaceRef;
+}) {
+  const data = useWorkspace(reference, selectProjectIconRaw);
+
+  useEffect(() => {
+    if (!data) {
+      reportWorkspaceProjectIcon(reference.key, null, null);
+      return;
+    }
+    const icon = parseWorkspaceProjectIconValue(data.raw);
+    reportWorkspaceProjectIcon(reference.key, icon ? `${data.hostId}:${data.projectId}` : null, icon);
+  }, [reference.key, data]);
+
+  useEffect(() => {
+    return () => reportWorkspaceProjectIcon(reference.key, null, null);
+  }, [reference.key]);
+
+  return null;
+});
+
+/**
+ * Schedules a single setTimeout for the single soonest-expiring time snooze.
+ */
+const SnoozeWakeScheduler = memo(function SnoozeWakeScheduler({
+  reference,
+  nowMs,
+  onWake,
+}: {
+  readonly reference: WorkspaceRef;
+  readonly nowMs: number;
+  readonly onWake: (nextNowMs: number) => void;
+}) {
+  const snoozeRaw = useWorkspace(reference, selectSnoozeRaw);
+  const snooze = parseWorkspaceSnoozeValue(snoozeRaw);
+  const untilMs = snooze?.snoozedUntil ? Date.parse(snooze.snoozedUntil) : Number.NaN;
+
+  useEffect(() => {
+    if (!Number.isFinite(untilMs) || untilMs <= nowMs) return;
+    const delayMs = Math.max(250, Math.min(60 * 60_000, untilMs - Date.now() + 250));
+    const handle = setTimeout(() => onWake(Date.now()), delayMs);
+    return () => clearTimeout(handle);
+  }, [untilMs, nowMs, onWake]);
+
+  return null;
+});
+
+/**
+ * Clears the woke badge if the user switches to a woken workspace from outside the sidebar.
+ */
+const ActiveWokeClearer = memo(function ActiveWokeClearer({
+  reference,
+  paseo,
+}: {
+  readonly reference: WorkspaceRef;
+  readonly paseo: ReturnType<typeof usePaseo>;
+}) {
+  const stateRaw = useWorkspace(reference, selectSidebarStateRaw);
+  const state = parseSidebarStateValue(stateRaw);
+
+  useEffect(() => {
+    if (state.woke) {
+      void clearWorkspaceWoke(paseo, reference, state).catch(() => {});
+    }
+  }, [paseo, reference, state]);
+
+  return null;
+});
+
+/**
+ * Toasts new title-regeneration failures once while ignoring pre-existing errors on mount.
+ */
+const TitleErrorToaster = memo(function TitleErrorToaster({
+  refs,
+  toast,
+}: {
+  readonly refs: ReadonlyArray<WorkspaceRef>;
+  readonly toast: ReturnType<typeof useToast>;
+}) {
+  const initialKeysRef = useRef<Set<string> | null>(null);
+  if (initialKeysRef.current === null) {
+    initialKeysRef.current = new Set(refs.map((r) => r.key));
+  }
+  const seenRef = useRef<Map<string, string>>(new Map());
+
+  const handleError = useCallback(
+    (refKey: string, errorMessage: string | null) => {
+      if (!errorMessage) {
+        seenRef.current.delete(refKey);
+        initialKeysRef.current?.delete(refKey);
+        return;
+      }
+      const prev = seenRef.current.get(refKey);
+      if (prev === errorMessage) return;
+      seenRef.current.set(refKey, errorMessage);
+      if (initialKeysRef.current?.has(refKey)) {
+        initialKeysRef.current.delete(refKey);
+        return;
+      }
+      toast.error(`Title regeneration failed: ${errorMessage}`);
+    },
+    [toast],
+  );
+
+  if (refs.length === 0) return null;
+
+  return (
+    <>
+      {refs.map((ref) => (
+        <TitleErrorObserver key={ref.key} reference={ref} onError={handleError} />
+      ))}
+    </>
+  );
+});
+
+const TitleErrorObserver = memo(function TitleErrorObserver({
+  reference,
+  onError,
+}: {
+  readonly reference: WorkspaceRef;
+  readonly onError: (refKey: string, errorMessage: string | null) => void;
+}) {
+  const stateRaw = useWorkspace(reference, selectSidebarStateRaw);
+  const errorMessage = parseSidebarStateValue(stateRaw).regenerateTitleError;
+
+  useEffect(() => {
+    onError(reference.key, errorMessage);
+  }, [reference.key, errorMessage, onError]);
+
+  useEffect(() => {
+    return () => onError(reference.key, null);
+  }, [reference.key, onError]);
+
+  return null;
+});
+
+function SnoozeModalHost({
+  target,
+  compact,
+  hostValues,
+  theme,
+  paseo,
+  runAction,
+  onClose,
+}: {
+  readonly target: {
+    readonly ref: WorkspaceRef;
+    readonly anchor: MenuAnchorPoint | null;
+    readonly initialMode: SnoozeModalInitialMode;
+  };
+  readonly compact: boolean;
+  readonly hostValues: SidebarHostValues;
+  readonly theme: PluginTheme;
+  readonly paseo: ReturnType<typeof usePaseo>;
+  readonly runAction: (fn: () => Promise<void>) => Promise<void>;
+  readonly onClose: () => void;
+}) {
+  const snapshot = useWorkspace(target.ref);
+  const state = snapshot ? readSidebarState(snapshot.metadata) : DEFAULT_SIDEBAR_STATE;
+  const detectedTarget = snapshot
+    ? resolveEffectiveGitHubTarget(state, readWorkspacePr(snapshot.metadata))
+    : null;
+
+  return (
+    <SnoozeModal
+      open={snapshot !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      initialMode={target.initialMode}
+      anchor={target.anchor}
+      compact={compact}
+      workspaceTitle={snapshot ? (snapshot.title ?? snapshot.name) : ""}
+      detectedTarget={detectedTarget}
+      defaultTriggers={hostValues.defaultTriggers}
+      theme={theme}
+      onSnoozeTime={async (snoozedUntil) => {
+        if (!snapshot) return;
+        await runAction(() => snoozeWorkspaceTime(paseo, snapshot.ref, state, snoozedUntil));
+      }}
+      onSnoozeGitHub={async (input) => {
+        if (!snapshot) return;
+        await runAction(() => snoozeWorkspaceGitHub(paseo, snapshot.ref, state, input));
+      }}
+    />
+  );
+}
+
+const SectionStateObserver = memo(function SectionStateObserver({
+  reference,
+  statesRef,
+}: {
+  readonly reference: WorkspaceRef;
+  readonly statesRef: { current: Map<string, WorkspaceSidebarState> };
+}) {
+  const stateRaw = useWorkspace(reference, selectSidebarStateRaw);
+  const state = parseSidebarStateValue(stateRaw);
+  statesRef.current.set(reference.key, state);
+  useEffect(() => {
+    statesRef.current.set(reference.key, state);
+  }, [reference.key, state, statesRef]);
+  return null;
+});
+
+function WorkspaceMenuModalHost({
+  target,
+  sectionRefs,
+  compact,
+  hostValues,
+  theme,
+  paseo,
+  toast,
+  runAction,
+  onClose,
+  onOpenSnooze,
+  onOpenLinkModal,
+}: {
+  readonly target: {
+    readonly ref: WorkspaceRef;
+    readonly section: SidebarSection;
+    readonly anchor: MenuAnchorPoint | null;
+  };
+  readonly sectionRefs: ReadonlyArray<WorkspaceRef>;
+  readonly compact: boolean;
+  readonly hostValues: SidebarHostValues;
+  readonly theme: PluginTheme;
+  readonly paseo: ReturnType<typeof usePaseo>;
+  readonly toast: ReturnType<typeof useToast>;
+  readonly runAction: (fn: () => Promise<void>) => Promise<void>;
+  readonly onClose: () => void;
+  readonly onOpenSnooze: (ref: WorkspaceRef, initialMode: SnoozeModalInitialMode) => void;
+  readonly onOpenLinkModal: (ref: WorkspaceRef) => void;
+}) {
+  const snapshot = useWorkspace(target.ref);
+  const sectionStatesRef = useRef<Map<string, WorkspaceSidebarState>>(new Map());
+  const canReorderSection = target.section === "pinned" || target.section === "active";
+
+  const state = snapshot ? readSidebarState(snapshot.metadata) : DEFAULT_SIDEBAR_STATE;
+  const snooze = snapshot ? readWorkspaceSnooze(snapshot.metadata) : null;
+  const pr = snapshot ? readWorkspacePr(snapshot.metadata) : null;
+  const detectedTarget = snapshot ? resolveEffectiveGitHubTarget(state, pr) : null;
+  const menuIndex = canReorderSection
+    ? sectionRefs.findIndex((ref) => ref.key === target.ref.key)
+    : -1;
+
+  const buildSectionItems = () =>
+    sectionRefs.map((ref) => ({
+      ref,
+      state: sectionStatesRef.current.get(ref.key) ?? DEFAULT_SIDEBAR_STATE,
+    }));
+
+  return (
+    <>
+      {canReorderSection
+        ? sectionRefs.map((ref) => (
+            <SectionStateObserver key={ref.key} reference={ref} statesRef={sectionStatesRef} />
+          ))
+        : null}
       <WorkspaceMenuModal
-        open={menuEntry !== null}
+        open={snapshot !== null}
         onOpenChange={(open) => {
-          if (!open) setMenuTarget(null);
+          if (!open) onClose();
         }}
-        anchor={menuTarget?.anchor ?? null}
-        compact={view.layout.compact}
-        workspaceTitle={menuEntry ? (menuEntry.snapshot.title ?? menuEntry.snapshot.name) : ""}
-        branch={menuEntry?.snapshot.branch ?? null}
-        directory={menuEntry?.snapshot.directory ?? ""}
-        section={menuEntry?.section ?? "active"}
-        isPinned={menuEntry?.snapshot.pinnedAt !== null}
-        canMoveUp={canReorderMenuSection && menuIndex > 0}
-        canMoveDown={canReorderMenuSection && menuIndex >= 0 && menuIndex < menuSectionList.length - 1}
-        state={menuEntry?.state ?? readSidebarState(null)}
-        snooze={menuEntry?.snooze ?? null}
-        pr={menuPr}
-        detectedTarget={menuDetectedTarget}
-        theme={view.theme}
+        anchor={target.anchor}
+        compact={compact}
+        workspaceTitle={snapshot ? (snapshot.title ?? snapshot.name) : ""}
+        branch={snapshot?.branch ?? null}
+        directory={snapshot?.directory ?? ""}
+        section={target.section}
+        isPinned={snapshot ? snapshot.pinnedAt !== null : false}
+        canMoveUp={canReorderSection && menuIndex > 0}
+        canMoveDown={canReorderSection && menuIndex >= 0 && menuIndex < sectionRefs.length - 1}
+        state={state}
+        snooze={snooze}
+        pr={pr}
+        detectedTarget={detectedTarget}
+        theme={theme}
         onTogglePin={() => {
-          if (!menuEntry) return;
+          if (!snapshot) return;
           void runAction(() =>
-            togglePinWorkspace(
-              paseo,
-              menuEntry.snapshot.ref,
-              menuEntry.snapshot.pinnedAt !== null,
-              menuEntry.state,
-            ),
+            togglePinWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state),
           );
         }}
         onMoveUp={() => {
-          if (!menuEntry || (menuEntry.section !== "pinned" && menuEntry.section !== "active")) {
-            return;
-          }
-          const reorderSection = menuEntry.section;
+          if (!snapshot || (target.section !== "pinned" && target.section !== "active")) return;
+          const reorderSection = target.section;
           void runAction(() =>
-            moveWorkspaceInSection(paseo, menuSectionList, reorderSection, menuIndex, -1),
+            moveWorkspaceInSection(paseo, buildSectionItems(), reorderSection, menuIndex, -1),
           );
         }}
         onMoveDown={() => {
-          if (!menuEntry || (menuEntry.section !== "pinned" && menuEntry.section !== "active")) {
-            return;
-          }
-          const reorderSection = menuEntry.section;
+          if (!snapshot || (target.section !== "pinned" && target.section !== "active")) return;
+          const reorderSection = target.section;
           void runAction(() =>
-            moveWorkspaceInSection(paseo, menuSectionList, reorderSection, menuIndex, 1),
+            moveWorkspaceInSection(paseo, buildSectionItems(), reorderSection, menuIndex, 1),
           );
         }}
         onSnoozeGitHubQuick={() => {
-          if (!menuEntry) return;
-          if (!menuDetectedTarget) {
-            setSnoozeTarget({
-              ref: menuEntry.snapshot.ref,
-              anchor: null,
-              initialMode: "custom-github",
-            });
+          if (!snapshot) return;
+          if (!detectedTarget) {
+            onOpenSnooze(snapshot.ref, "custom-github");
             return;
           }
           void runAction(() =>
-            snoozeWorkspaceGitHub(paseo, menuEntry.snapshot.ref, menuEntry.state, {
-              target: menuDetectedTarget,
+            snoozeWorkspaceGitHub(paseo, snapshot.ref, state, {
+              target: detectedTarget,
               triggers: hostValues.defaultTriggers,
               fallbackUntil: null,
             }),
           );
         }}
         onSnoozeTimePreset={(snoozedUntil) => {
-          if (!menuEntry) return;
-          void runAction(() =>
-            snoozeWorkspaceTime(paseo, menuEntry.snapshot.ref, menuEntry.state, snoozedUntil),
-          );
+          if (!snapshot) return;
+          void runAction(() => snoozeWorkspaceTime(paseo, snapshot.ref, state, snoozedUntil));
         }}
         onOpenCustomSnooze={() => {
-          if (menuEntry) {
-            setSnoozeTarget({
-              ref: menuEntry.snapshot.ref,
-              anchor: null,
-              initialMode: "custom-time",
-            });
-          }
+          if (snapshot) onOpenSnooze(snapshot.ref, "custom-time");
         }}
         onOpenSnoozeSheet={() => {
-          if (menuEntry) {
-            setSnoozeTarget({
-              ref: menuEntry.snapshot.ref,
-              anchor: null,
-              initialMode: "menu",
-            });
-          }
+          if (snapshot) onOpenSnooze(snapshot.ref, "menu");
         }}
         onWake={() => {
-          if (!menuEntry) return;
-          void runAction(() => wakeWorkspace(paseo, menuEntry.snapshot.ref, menuEntry.state));
+          if (!snapshot) return;
+          void runAction(() => wakeWorkspace(paseo, snapshot.ref, state));
         }}
         onCheckGitHubNow={() => {
-          if (!menuEntry?.snooze) return;
+          if (!snapshot || !snooze) return;
           void runAction(async () => {
-            await requestImmediateGitHubCheck(paseo, menuEntry.snapshot.ref, menuEntry.snooze!);
+            await requestImmediateGitHubCheck(paseo, snapshot.ref, snooze);
             toast.show("Checking GitHub for activity…");
           });
         }}
         onSettle={() => {
-          if (!menuEntry) return;
+          if (!snapshot) return;
           void runAction(() =>
-            settleWorkspace(
-              paseo,
-              menuEntry.snapshot.ref,
-              menuEntry.snapshot.pinnedAt !== null,
-              menuEntry.state,
-            ),
+            settleWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state),
           );
         }}
         onUnsettle={() => {
-          if (!menuEntry) return;
-          void runAction(() => unsettleWorkspace(paseo, menuEntry.snapshot.ref, menuEntry.state));
+          if (!snapshot) return;
+          void runAction(() => unsettleWorkspace(paseo, snapshot.ref, state));
         }}
         onHide={() => {
-          if (!menuEntry) return;
+          if (!snapshot) return;
           void runAction(() =>
-            hideWorkspace(
-              paseo,
-              menuEntry.snapshot.ref,
-              menuEntry.snapshot.pinnedAt !== null,
-              menuEntry.state,
-            ),
+            hideWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state),
           );
         }}
         onUnhide={() => {
-          if (!menuEntry) return;
-          void runAction(() => unhideWorkspace(paseo, menuEntry.snapshot.ref, menuEntry.state));
+          if (!snapshot) return;
+          void runAction(() => unhideWorkspace(paseo, snapshot.ref, state));
         }}
         onToggleAutoSettle={() => {
-          if (!menuEntry) return;
+          if (!snapshot) return;
           void runAction(async () => {
-            await toggleAutoSettleWorkspace(paseo, menuEntry.snapshot.ref, menuEntry.state);
+            await toggleAutoSettleWorkspace(paseo, snapshot.ref, state);
             toast.show(
-              menuEntry.state.autoSettleDisabled
+              state.autoSettleDisabled
                 ? "Auto-settle enabled for workspace"
                 : "Auto-settle disabled for workspace",
             );
           });
         }}
         onOpenLinkModal={() => {
-          if (menuEntry) setLinkTargetRef(menuEntry.snapshot.ref);
+          if (snapshot) onOpenLinkModal(snapshot.ref);
         }}
         onRename={async (nextTitle) => {
-          if (!menuEntry) return;
+          if (!snapshot) return;
           await runAction(async () => {
-            await paseo.workspaces.ref(menuEntry.snapshot.ref).setTitle(nextTitle);
+            await paseo.workspaces.ref(snapshot.ref).setTitle(nextTitle);
             toast.show(nextTitle ? `Renamed to "${nextTitle}"` : "Reset title to branch name");
           });
         }}
         onRegenerateTitle={() => {
-          if (!menuEntry) return;
+          if (!snapshot) return;
           void runAction(async () => {
-            await requestRegenerateTitle(paseo, menuEntry.snapshot.ref, menuEntry.state);
+            await requestRegenerateTitle(paseo, snapshot.ref, state);
             toast.show("Regenerating workspace title…");
           });
         }}
         onCopyBranch={() => {
-          const branch = menuEntry?.snapshot.branch;
+          const branch = snapshot?.branch;
           if (!branch) return;
           void copyText(branch)
             .then(() => toast.show(`Copied branch "${branch}"`))
             .catch(() => toast.error("Could not copy branch name"));
         }}
         onCopyPath={() => {
-          const dir = menuEntry?.snapshot.directory;
+          const dir = snapshot?.directory;
           if (!dir) return;
           void copyText(dir)
             .then(() => toast.show("Copied workspace path"))
             .catch(() => toast.error("Could not copy workspace path"));
         }}
         onArchive={() => {
-          if (!menuEntry) return;
+          if (!snapshot) return;
           void runAction(async () => {
-            const res = await paseo.workspaces.ref(menuEntry.snapshot.ref).archive();
+            const res = await paseo.workspaces.ref(snapshot.ref).archive();
             if (res.error) throw new Error(res.error);
-            toast.show(`Archived "${menuEntry.snapshot.title ?? menuEntry.snapshot.name}"`);
+            toast.show(`Archived "${snapshot.title ?? snapshot.name}"`);
           });
         }}
       />
-
-      {/* Manual PR / Issue link override modal */}
-      <LinkGitHubModal
-        open={linkEntry !== null}
-        onOpenChange={(open) => {
-          if (!open) setLinkTargetRef(null);
-        }}
-        workspaceTitle={linkEntry ? (linkEntry.snapshot.title ?? linkEntry.snapshot.name) : ""}
-        currentTarget={linkEntry?.state.githubTarget ?? null}
-        theme={view.theme}
-        onSave={async (target) => {
-          if (!linkEntry) return;
-          await setManualGitHubTarget(paseo, linkEntry.snapshot.ref, linkEntry.state, target);
-          toast.show(
-            target
-              ? `Linked ${target.kind === "pr" ? "PR" : "Issue"} #${target.number}`
-              : "Restored PR auto-detection",
-          );
-        }}
-      />
-    </View>
+    </>
   );
 }
 
-function ShelfHeader({
+function LinkGitHubModalHost({
+  targetRef,
+  theme,
+  paseo,
+  toast,
+  onClose,
+}: {
+  readonly targetRef: WorkspaceRef;
+  readonly theme: PluginTheme;
+  readonly paseo: ReturnType<typeof usePaseo>;
+  readonly toast: ReturnType<typeof useToast>;
+  readonly onClose: () => void;
+}) {
+  const snapshot = useWorkspace(targetRef);
+  const state = snapshot ? readSidebarState(snapshot.metadata) : DEFAULT_SIDEBAR_STATE;
+
+  return (
+    <LinkGitHubModal
+      open={snapshot !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      workspaceTitle={snapshot ? (snapshot.title ?? snapshot.name) : ""}
+      currentTarget={state.githubTarget}
+      theme={theme}
+      onSave={async (target) => {
+        if (!snapshot) return;
+        await setManualGitHubTarget(paseo, snapshot.ref, state, target);
+        toast.show(
+          target
+            ? `Linked ${target.kind === "pr" ? "PR" : "Issue"} #${target.number}`
+            : "Restored PR auto-detection",
+        );
+      }}
+    />
+  );
+}
+
+const ShelfHeader = memo(function ShelfHeader({
   title,
   count,
   collapsed,
@@ -820,7 +974,7 @@ function ShelfHeader({
   readonly count: number;
   readonly collapsed: boolean;
   readonly color: string;
-  readonly theme: PluginSidebarViewProps["theme"];
+  readonly theme: PluginTheme;
   readonly onPress: () => void;
 }) {
   return (
@@ -845,4 +999,4 @@ function ShelfHeader({
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{count}</Text>
     </Pressable>
   );
-}
+});

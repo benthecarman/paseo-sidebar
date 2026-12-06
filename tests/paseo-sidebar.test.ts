@@ -14,8 +14,12 @@ import { parseGitHubRemoteUrl, parseGitHubUrl } from "../shared/github-url";
 import {
   DEFAULT_GITHUB_TRIGGERS,
   DEFAULT_SIDEBAR_STATE,
+  ICON_META_KEY,
   PR_META_KEY,
   prSummariesEqual,
+  readSidebarState,
+  readWorkspaceProjectIcon,
+  readWorkspaceSnooze,
   SNOOZE_META_KEY,
   STATE_META_KEY,
   type GitHubSnooze,
@@ -26,9 +30,15 @@ import {
 import {
   classifyWorkspaces,
   computeReorderAssignments,
+  createNextTimeSnoozeQuery,
+  createSidebarWorkspaceQuery,
   formatWorkingDuration,
+  hasRegenerateTitleError,
+  hasWorkspaceProjectIcon,
+  isSettledWorkspaceResumed,
   resolveWorkspaceSection,
   shouldRecedeWorkspace,
+  type SidebarGroupKey,
 } from "../shared/sections";
 import { DEFAULT_HOST_SETTINGS } from "../shared/settings";
 import {
@@ -908,5 +918,230 @@ describe("Theme running status color", () => {
   it("picks Paseo running blue matching the active theme brightness", () => {
     expect(runningStatusColor({ surface0: "#181B1A" })).toBe(RUNNING_STATUS_COLOR_DARK);
     expect(runningStatusColor({ surface0: "#ffffff" })).toBe(RUNNING_STATUS_COLOR_LIGHT);
+  });
+});
+
+describe("Single-pass sidebar collection queries & metadata caching", () => {
+  it("matches classifyWorkspaces section membership and ordering across all shelves", () => {
+    const nowMs = Date.parse("2026-12-06T12:00:00.000Z");
+    const fixtures = [
+      makeWorkspace("bg", { background: true }),
+      makeWorkspace("arch", { archivingAt: "2026-12-06T11:00:00.000Z" }),
+      makeWorkspace("pin-2", {
+        pinnedAt: "2026-12-06T09:00:00.000Z",
+        metadata: { [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, pinOrderKey: "00002000" } },
+      }),
+      makeWorkspace("pin-1", {
+        pinnedAt: "2026-12-06T08:00:00.000Z",
+        metadata: { [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, pinOrderKey: "00001000" } },
+      }),
+      makeWorkspace("pin-new", { pinnedAt: "2026-12-06T11:30:00.000Z" }),
+      makeWorkspace("active-old", { createdAt: "2026-12-05T08:00:00.000Z" }),
+      makeWorkspace("active-new", { createdAt: "2026-12-06T10:00:00.000Z" }),
+      makeWorkspace("active-ordered", {
+        createdAt: "2026-12-06T11:00:00.000Z",
+        metadata: { [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, activeOrderKey: "00001000" } },
+      }),
+      makeWorkspace("snooze-later", {
+        metadata: {
+          [SNOOZE_META_KEY]: {
+            mode: "time",
+            snoozedAt: "2026-12-06T10:00:00.000Z",
+            snoozedUntil: "2026-12-06T18:00:00.000Z",
+            github: null,
+          } satisfies WorkspaceSnooze,
+        },
+      }),
+      makeWorkspace("snooze-sooner", {
+        metadata: {
+          [SNOOZE_META_KEY]: {
+            mode: "time",
+            snoozedAt: "2026-12-06T11:00:00.000Z",
+            snoozedUntil: "2026-12-06T14:00:00.000Z",
+            github: null,
+          } satisfies WorkspaceSnooze,
+        },
+      }),
+      makeWorkspace("snooze-gh", {
+        metadata: {
+          [SNOOZE_META_KEY]: {
+            mode: "github",
+            snoozedAt: "2026-12-06T11:30:00.000Z",
+            snoozedUntil: null,
+            github: {
+              target: {
+                kind: "pr",
+                host: "github.com",
+                owner: "org",
+                repo: "repo",
+                number: 1,
+                url: "https://github.com/org/repo/pull/1",
+              },
+              triggers: DEFAULT_GITHUB_TRIGGERS,
+              baseline: null,
+              status: "watching",
+              checkRequestedAt: null,
+              lastError: null,
+            },
+          } satisfies WorkspaceSnooze,
+        },
+      }),
+      makeWorkspace("settled-1", {
+        metadata: {
+          [STATE_META_KEY]: {
+            ...DEFAULT_SIDEBAR_STATE,
+            settled: true,
+            settledAt: "2026-12-06T07:00:00.000Z",
+          },
+        },
+      }),
+      makeWorkspace("settled-2", {
+        metadata: {
+          [STATE_META_KEY]: {
+            ...DEFAULT_SIDEBAR_STATE,
+            settled: true,
+            settledAt: "2026-12-06T09:00:00.000Z",
+          },
+        },
+      }),
+      makeWorkspace("hidden-1", {
+        lastPromptAt: "2026-12-06T05:00:00.000Z",
+        metadata: {
+          [STATE_META_KEY]: {
+            ...DEFAULT_SIDEBAR_STATE,
+            hidden: true,
+            hiddenAt: "2026-12-06T06:00:00.000Z",
+          },
+        },
+      }),
+    ];
+
+    const expected = classifyWorkspaces(fixtures, { nowMs, wakeOnAgentAttention: false });
+    const query = createSidebarWorkspaceQuery({ nowMs, wakeOnAgentAttention: false });
+
+    const filtered = fixtures.filter(query.where);
+    filtered.sort(query.orderBy);
+    const grouped: Record<SidebarGroupKey, string[]> = {
+      pinned: [],
+      active: [],
+      snoozed: [],
+      settled: [],
+      hidden: [],
+      timed_snooze: [],
+      icon_carrier: [],
+      title_error: [],
+    };
+    for (const item of filtered) {
+      const rawKeys = query.groupBy(item);
+      const keys = typeof rawKeys === "string" ? [rawKeys] : rawKeys;
+      for (const k of keys) grouped[k].push(item.id);
+    }
+
+    expect(grouped.pinned).toEqual(expected.pinned.map((x) => x.snapshot.id));
+    expect(grouped.active).toEqual(expected.active.map((x) => x.snapshot.id));
+    expect(grouped.snoozed).toEqual(expected.snoozed.map((x) => x.snapshot.id));
+    expect(grouped.settled).toEqual(expected.settled.map((x) => x.snapshot.id));
+    expect(grouped.hidden).toEqual(expected.hidden.map((x) => x.snapshot.id));
+    expect(grouped.timed_snooze).toEqual(["snooze-sooner", "snooze-later"]);
+
+    const nextSnoozeQuery = createNextTimeSnoozeQuery({ nowMs, wakeOnAgentAttention: false });
+    const timedSnoozes = fixtures.filter(nextSnoozeQuery.where).sort(nextSnoozeQuery.orderBy);
+    expect(timedSnoozes.map((x) => x.id)).toEqual(["snooze-sooner", "snooze-later"]);
+  });
+
+  it("identifies icon carriers and title-error rows and caches parsed metadata by reference", () => {
+    const rawState = { ...DEFAULT_SIDEBAR_STATE, regenerateTitleError: "Provider timeout" };
+    const rawSnooze: WorkspaceSnooze = {
+      mode: "time",
+      snoozedAt: "2026-12-06T10:00:00.000Z",
+      snoozedUntil: "2026-12-06T15:00:00.000Z",
+      github: null,
+    };
+    const rawIcon = { kind: "svg" as const, rev: "abc", svg: "<svg></svg>" };
+    const ws = makeWorkspace("cached", {
+      metadata: {
+        [STATE_META_KEY]: rawState,
+        [SNOOZE_META_KEY]: rawSnooze,
+        [ICON_META_KEY]: rawIcon,
+      },
+    });
+
+    expect(hasWorkspaceProjectIcon(ws)).toBe(true);
+    expect(hasRegenerateTitleError(ws)).toBe(true);
+    expect(hasWorkspaceProjectIcon(makeWorkspace("plain"))).toBe(false);
+    expect(hasRegenerateTitleError(makeWorkspace("plain"))).toBe(false);
+
+    expect(readSidebarState(ws.metadata)).toBe(readSidebarState(ws.metadata));
+    expect(readWorkspaceSnooze(ws.metadata)).toBe(readWorkspaceSnooze(ws.metadata));
+    expect(readWorkspaceProjectIcon(ws.metadata)).toBe(readWorkspaceProjectIcon(ws.metadata));
+
+    // Malformed metadata safely falls back to defaults / null without throwing
+    const badMeta = {
+      [STATE_META_KEY]: { settled: "yes" },
+      [SNOOZE_META_KEY]: { mode: "bogus", snoozedAt: 123 },
+      [PR_META_KEY]: { number: -5, url: 42 },
+      [ICON_META_KEY]: { kind: "gif", rev: "1" },
+    };
+    expect(readSidebarState(badMeta)).toEqual(DEFAULT_SIDEBAR_STATE);
+    expect(readWorkspaceSnooze(badMeta)).toBeNull();
+    expect(readWorkspaceProjectIcon(badMeta)).toBeNull();
+  });
+});
+
+describe("Auto-unsettle when resuming a settled thread", () => {
+  it("moves a settled workspace back to active when running or prompted after settledAt, without affecting hidden", () => {
+    const nowMs = Date.parse("2026-12-06T12:00:00.000Z");
+    const settledState: WorkspaceSidebarState = {
+      ...DEFAULT_SIDEBAR_STATE,
+      settled: true,
+      settledAt: "2026-12-06T10:00:00.000Z",
+    };
+
+    // Idle settled workspace with older prompt stays settled
+    expect(
+      isSettledWorkspaceResumed({
+        state: settledState,
+        indicator: "done",
+        lastPromptAt: "2026-12-06T09:00:00.000Z",
+      }),
+    ).toBe(false);
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "done", lastPromptAt: "2026-12-06T09:00:00.000Z" },
+        state: settledState,
+        snooze: null,
+        nowMs,
+      }),
+    ).toBe("settled");
+
+    // Running settled workspace immediately returns to active
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "running", lastPromptAt: "2026-12-06T09:00:00.000Z" },
+        state: settledState,
+        snooze: null,
+        nowMs,
+      }),
+    ).toBe("active");
+
+    // New prompt after settledAt returns to active even once idle/attention
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "attention", lastPromptAt: "2026-12-06T11:00:00.000Z" },
+        state: settledState,
+        snooze: null,
+        nowMs,
+      }),
+    ).toBe("active");
+
+    // Hidden running threads stay in Hidden
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "running", lastPromptAt: "2026-12-06T11:00:00.000Z" },
+        state: { ...settledState, hidden: true, hiddenAt: "2026-12-06T10:30:00.000Z" },
+        snooze: null,
+        nowMs,
+      }),
+    ).toBe("hidden");
   });
 });

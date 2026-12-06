@@ -1,22 +1,26 @@
 import type { PluginTheme, PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
 import {
   useWorkspace,
-  type PluginSidebarViewProps,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { Fragment, useCallback, useMemo, useState, type ReactNode } from "react";
-import { Image, Pressable, Text, View } from "react-native";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Image, Platform, Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import {
-  readSidebarState,
-  readWorkspacePr,
-  readWorkspaceSnooze,
-  type ProjectIconPayload,
+  PR_META_KEY,
+  SNOOZE_META_KEY,
+  STATE_META_KEY,
+  parseSidebarStateValue,
+  parseWorkspacePrValue,
+  parseWorkspaceSnoozeValue,
   type WorkspacePrSummary,
+  type WorkspaceSidebarState,
 } from "../shared/metadata";
 import { runningStatusColor } from "../shared/colors";
 import { shouldRecedeWorkspace, type SidebarSection } from "../shared/sections";
 import { DEFAULT_CARD_DISPLAY, type CardDisplaySettings } from "../shared/settings";
+import { DEFAULT_WORKING_EXIT_HOLD_MS } from "../shared/working-hold";
+import { useProjectIcon } from "./icon-store";
 import { RelativeAgeText, SnoozeBadgeText, WorkingDurationText } from "./time-labels";
 import {
   extractPressAnchor,
@@ -24,6 +28,39 @@ import {
   webRowContainerProps,
   type MenuAnchorPoint,
 } from "./web";
+
+declare function setTimeout(handler: () => void, timeoutMs: number): unknown;
+declare function clearTimeout(handle: unknown): void;
+
+function useWorkingHold(indicator: WorkspaceIndicator | null): boolean {
+  const prevWasRunningRef = useRef(indicator === "running");
+  const holdUntilRef = useRef<number | null>(null);
+  const [, setTick] = useState(0);
+
+  const nowMs = Date.now();
+  if (indicator === "running") {
+    prevWasRunningRef.current = true;
+    holdUntilRef.current = null;
+  } else if (indicator === "needs_input" || indicator === "failed" || indicator === null) {
+    prevWasRunningRef.current = false;
+    holdUntilRef.current = null;
+  } else if (prevWasRunningRef.current) {
+    prevWasRunningRef.current = false;
+    holdUntilRef.current = nowMs + DEFAULT_WORKING_EXIT_HOLD_MS;
+  } else if (holdUntilRef.current !== null && holdUntilRef.current <= nowMs) {
+    holdUntilRef.current = null;
+  }
+
+  const holdUntilMs = holdUntilRef.current;
+  useEffect(() => {
+    if (holdUntilMs === null) return;
+    const delayMs = Math.max(50, holdUntilMs - Date.now() + 25);
+    const handle = setTimeout(() => setTick((n) => n + 1), delayMs);
+    return () => clearTimeout(handle);
+  }, [holdUntilMs]);
+
+  return holdUntilMs !== null && holdUntilMs > nowMs;
+}
 
 export function projectInitials(displayName: string): string {
   const words = displayName
@@ -88,75 +125,249 @@ export function checksMeta(
 }
 
 const selectRowData = (workspace: PluginWorkspaceSnapshot) => ({
+  hostId: workspace.hostId,
+  projectId: workspace.projectId,
   title: workspace.title ?? workspace.name,
   branch: workspace.branch,
   indicator: workspace.indicator,
-  indicatorLabel: workspace.indicatorLabel,
   statusEnteredAt: workspace.statusEnteredAt,
   lastPromptAt: workspace.lastPromptAt,
   createdAt: workspace.createdAt,
-  diffStat: workspace.diffStat,
+  diffAdditions: workspace.diffStat?.additions ?? 0,
+  diffDeletions: workspace.diffStat?.deletions ?? 0,
   pinnedAt: workspace.pinnedAt,
   projectDisplayName: workspace.projectDisplayName,
-  metadata: workspace.metadata,
+  stateRaw: workspace.metadata?.[STATE_META_KEY] ?? null,
+  snoozeRaw: workspace.metadata?.[SNOOZE_META_KEY] ?? null,
+  prRaw: workspace.metadata?.[PR_META_KEY] ?? null,
 });
 
 export interface WorkspaceRowCallbacks {
-  readonly onOpen: (ref: WorkspaceRef) => void;
+  readonly onOpen: (ref: WorkspaceRef, state: WorkspaceSidebarState) => void;
   readonly onSnooze: (ref: WorkspaceRef, anchor: MenuAnchorPoint | null) => void;
-  readonly onWake: (ref: WorkspaceRef) => void;
-  readonly onSettle: (ref: WorkspaceRef) => void;
-  readonly onUnsettle: (ref: WorkspaceRef) => void;
-  readonly onUnhide: (ref: WorkspaceRef) => void;
-  readonly onOpenMenu: (ref: WorkspaceRef, anchor: MenuAnchorPoint | null) => void;
+  readonly onWake: (ref: WorkspaceRef, state: WorkspaceSidebarState) => void;
+  readonly onSettle: (ref: WorkspaceRef, isPinned: boolean, state: WorkspaceSidebarState) => void;
+  readonly onUnsettle: (ref: WorkspaceRef, state: WorkspaceSidebarState) => void;
+  readonly onUnhide: (ref: WorkspaceRef, state: WorkspaceSidebarState) => void;
+  readonly onOpenMenu: (ref: WorkspaceRef, section: SidebarSection, anchor: MenuAnchorPoint | null) => void;
 }
 
-export function WorkspaceRow({
+const IS_WEB = Platform.OS === "web";
+
+interface RowThemeStyles {
+  readonly runningColor: string;
+  readonly metaText: TextStyle;
+  readonly metaShrinkText: TextStyle;
+  readonly metaSepText: TextStyle;
+  readonly slimMetaText: TextStyle;
+  readonly slimWarningText: TextStyle;
+  readonly slimRunningText: TextStyle;
+  readonly diffAddText: TextStyle;
+  readonly diffDelText: TextStyle;
+  readonly titleAgeText: TextStyle;
+  readonly wokeText: TextStyle;
+  readonly statusRunningText: TextStyle;
+  readonly statusWarningText: TextStyle;
+  readonly statusDangerText: TextStyle;
+  readonly statusSuccessText: TextStyle;
+  readonly branchText: TextStyle;
+  readonly iconFallback18: ViewStyle;
+  readonly iconFallback16: ViewStyle;
+  readonly iconFallback16Dim: ViewStyle;
+  readonly iconInitials18: TextStyle;
+  readonly iconInitials16: TextStyle;
+}
+
+const rowThemeStylesCache = new WeakMap<PluginTheme["colors"], RowThemeStyles>();
+
+function getRowThemeStyles(colors: PluginTheme["colors"]): RowThemeStyles {
+  const cached = rowThemeStylesCache.get(colors);
+  if (cached) return cached;
+
+  const runningColor = runningStatusColor(colors);
+  const styles: RowThemeStyles = {
+    runningColor,
+    metaText: { color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 },
+    metaShrinkText: {
+      color: colors.foregroundMuted,
+      fontSize: 11.5,
+      lineHeight: 16,
+      flexShrink: 1,
+      minWidth: 0,
+    },
+    metaSepText: { color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16, opacity: 0.6 },
+    slimMetaText: { color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 },
+    slimWarningText: { color: colors.statusWarning, fontSize: 11, lineHeight: 15 },
+    slimRunningText: { color: runningColor, fontSize: 11, lineHeight: 15 },
+    diffAddText: { color: colors.statusSuccess, fontSize: 11.5, lineHeight: 16 },
+    diffDelText: { color: colors.statusDanger, fontSize: 11.5, lineHeight: 16 },
+    titleAgeText: { color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 },
+    wokeText: { color: colors.statusWarning, fontSize: 11, lineHeight: 15, flexShrink: 1 },
+    statusRunningText: { color: runningColor, fontSize: 11.5, lineHeight: 16, fontWeight: "500" },
+    statusWarningText: {
+      color: colors.statusWarning,
+      fontSize: 11.5,
+      lineHeight: 16,
+      fontWeight: "500",
+    },
+    statusDangerText: {
+      color: colors.statusDanger,
+      fontSize: 11.5,
+      lineHeight: 16,
+      fontWeight: "500",
+    },
+    statusSuccessText: {
+      color: colors.statusSuccess,
+      fontSize: 11.5,
+      lineHeight: 16,
+      fontWeight: "500",
+    },
+    branchText: {
+      color: colors.foregroundMuted,
+      fontSize: 11.5,
+      lineHeight: 16,
+      flexShrink: 1,
+      minWidth: 0,
+    },
+    iconFallback18: {
+      width: 18,
+      height: 18,
+      borderRadius: 4,
+      alignItems: "center",
+      justifyContent: "center",
+      overflow: "hidden",
+      backgroundColor: colors.surface2,
+      borderWidth: 1,
+      borderColor: colors.border,
+      flexShrink: 0,
+    },
+    iconFallback16: {
+      width: 16,
+      height: 16,
+      borderRadius: 4,
+      alignItems: "center",
+      justifyContent: "center",
+      overflow: "hidden",
+      backgroundColor: colors.surface2,
+      borderWidth: 1,
+      borderColor: colors.border,
+      flexShrink: 0,
+    },
+    iconFallback16Dim: {
+      width: 16,
+      height: 16,
+      borderRadius: 4,
+      alignItems: "center",
+      justifyContent: "center",
+      overflow: "hidden",
+      backgroundColor: colors.surface2,
+      borderWidth: 1,
+      borderColor: colors.border,
+      flexShrink: 0,
+      opacity: 0.45,
+    },
+    iconInitials18: {
+      color: colors.foregroundMuted,
+      fontSize: 9,
+      fontWeight: "700",
+      lineHeight: 11,
+    },
+    iconInitials16: {
+      color: colors.foregroundMuted,
+      fontSize: 8,
+      fontWeight: "700",
+      lineHeight: 10,
+    },
+  };
+  rowThemeStylesCache.set(colors, styles);
+  return styles;
+}
+
+const iconTransparent18Style: ViewStyle = {
+  width: 18,
+  height: 18,
+  borderRadius: 4,
+  alignItems: "center",
+  justifyContent: "center",
+  overflow: "hidden",
+  flexShrink: 0,
+};
+const iconTransparent16Style: ViewStyle = {
+  width: 16,
+  height: 16,
+  borderRadius: 4,
+  alignItems: "center",
+  justifyContent: "center",
+  overflow: "hidden",
+  flexShrink: 0,
+};
+const iconTransparent16DimStyle: ViewStyle = {
+  ...iconTransparent16Style,
+  opacity: 0.45,
+};
+const iconImage18Style = { width: 17, height: 17, borderRadius: 3 } as const;
+const iconImage16Style = { width: 15, height: 15, borderRadius: 3 } as const;
+
+export const WorkspaceRow = memo(function WorkspaceRow({
   reference,
   section,
+  isSelected,
+  compact,
+  theme,
   hostLabel,
-  projectIcon,
   cardDisplay = DEFAULT_CARD_DISPLAY,
-  heldWorking = false,
-  view,
   callbacks,
 }: {
   readonly reference: WorkspaceRef;
   readonly section: SidebarSection;
+  readonly isSelected: boolean;
+  readonly compact: boolean;
+  readonly theme: PluginTheme;
   readonly hostLabel: string | null;
-  readonly projectIcon: ProjectIconPayload | null;
   readonly cardDisplay?: CardDisplaySettings;
-  readonly heldWorking?: boolean;
-  readonly view: PluginSidebarViewProps;
   readonly callbacks: WorkspaceRowCallbacks;
 }) {
   const row = useWorkspace(reference, selectRowData);
   const [hovered, setHovered] = useState(false);
 
-  const isSelected = view.active.workspace?.key === reference.key;
-  const { colors } = view.theme;
-  const compact = view.layout.compact;
+  const { colors } = theme;
+  const styles = getRowThemeStyles(colors);
+  const heldWorking = useWorkingHold(row ? row.indicator : null);
+  const projectIcon = useProjectIcon(
+    cardDisplay.showProjectIcon && row ? `${row.hostId}:${row.projectId}` : null,
+  );
 
-  const state = useMemo(() => (row ? readSidebarState(row.metadata) : null), [row]);
-  const snooze = useMemo(() => (row ? readWorkspaceSnooze(row.metadata) : null), [row]);
-  const pr = useMemo(() => (row ? readWorkspacePr(row.metadata) : null), [row]);
+  const state = row ? parseSidebarStateValue(row.stateRaw) : null;
+  const snooze = row ? parseWorkspaceSnoozeValue(row.snoozeRaw) : null;
+  const pr = row ? parseWorkspacePrValue(row.prRaw) : null;
+  const isPinned = row ? row.pinnedAt !== null : false;
 
-  const handleOpen = useCallback(() => callbacks.onOpen(reference), [callbacks, reference]);
+  const handleOpen = useCallback(() => {
+    if (state) callbacks.onOpen(reference, state);
+  }, [callbacks, reference, state]);
   const handleSnooze = useCallback(
     (event?: unknown) => callbacks.onSnooze(reference, extractPressAnchor(event)),
     [callbacks, reference],
   );
-  const handleWake = useCallback(() => callbacks.onWake(reference), [callbacks, reference]);
-  const handleSettle = useCallback(() => callbacks.onSettle(reference), [callbacks, reference]);
-  const handleUnsettle = useCallback(() => callbacks.onUnsettle(reference), [callbacks, reference]);
-  const handleUnhide = useCallback(() => callbacks.onUnhide(reference), [callbacks, reference]);
+  const handleWake = useCallback(() => {
+    if (state) callbacks.onWake(reference, state);
+  }, [callbacks, reference, state]);
+  const handleSettle = useCallback(() => {
+    if (state) callbacks.onSettle(reference, isPinned, state);
+  }, [callbacks, reference, isPinned, state]);
+  const handleUnsettle = useCallback(() => {
+    if (state) callbacks.onUnsettle(reference, state);
+  }, [callbacks, reference, state]);
+  const handleUnhide = useCallback(() => {
+    if (state) callbacks.onUnhide(reference, state);
+  }, [callbacks, reference, state]);
   const handleOpenMenu = useCallback(
-    (anchor: MenuAnchorPoint | null = null) => callbacks.onOpenMenu(reference, anchor),
-    [callbacks, reference],
+    (anchor: MenuAnchorPoint | null = null) => callbacks.onOpenMenu(reference, section, anchor),
+    [callbacks, reference, section],
   );
   const handleOpenMenuFromPress = useCallback(
-    (event?: unknown) => callbacks.onOpenMenu(reference, extractPressAnchor(event)),
-    [callbacks, reference],
+    (event?: unknown) => callbacks.onOpenMenu(reference, section, extractPressAnchor(event)),
+    [callbacks, reference, section],
   );
   const handleOpenPr = useCallback(() => {
     if (pr?.url) void openExternal(pr.url);
@@ -184,9 +395,7 @@ export function WorkspaceRow({
   const snoozeHasError = snooze?.github?.status === "error";
   const showQuickActions = !compact && hovered;
   const hasDiffStat =
-    cardDisplay.showDiffStat &&
-    row.diffStat !== null &&
-    (row.diffStat.additions > 0 || row.diffStat.deletions > 0);
+    cardDisplay.showDiffStat && (row.diffAdditions > 0 || row.diffDeletions > 0);
 
   const regenMs = state.regenerateTitleRequestedAt
     ? Date.parse(state.regenerateTitleRequestedAt)
@@ -214,47 +423,70 @@ export function WorkspaceRow({
   const rowBgColor = isSelected ? colors.surface2 : hovered ? colors.surface1 : colors.surface0;
   const dotColor = statusDotColor(effectiveIndicator, isWoke, colors);
 
-  const renderProjectIcon = (size: number, dimWhenSlim: boolean) => (
-    <View
-      style={{
-        width: size,
-        height: size,
-        borderRadius: 4,
-        alignItems: "center",
-        justifyContent: "center",
-        overflow: "hidden",
-        backgroundColor: projectIcon ? "transparent" : colors.surface2,
-        borderWidth: projectIcon ? 0 : 1,
-        borderColor: colors.border,
-        opacity: dimWhenSlim && !isSelected && !hovered ? 0.45 : 1,
-      }}
-    >
-      {projectIcon?.kind === "svg" ? (
-        <Icon icon={{ svg: projectIcon.svg }} size={size - 2} color={colors.foreground} />
-      ) : projectIcon?.kind === "image" ? (
-        <Image
-          source={{ uri: projectIcon.dataUri }}
-          style={{ width: size - 1, height: size - 1, borderRadius: 3 }}
-          resizeMode="contain"
-        />
-      ) : (
-        <Text
-          numberOfLines={1}
-          style={{
-            color: colors.foregroundMuted,
-            fontSize: size >= 18 ? 9 : 8,
-            fontWeight: "700",
-            lineHeight: size >= 18 ? 11 : 10,
-          }}
-        >
-          {projectInitials(row.projectDisplayName || row.title)}
-        </Text>
-      )}
-    </View>
-  );
+  const renderProjectIcon = (size: 16 | 18, dimWhenSlim: boolean) => {
+    const dim = dimWhenSlim && !isSelected && !hovered;
+    const boxStyle =
+      size === 18
+        ? projectIcon
+          ? iconTransparent18Style
+          : styles.iconFallback18
+        : projectIcon
+          ? dim
+            ? iconTransparent16DimStyle
+            : iconTransparent16Style
+          : dim
+            ? styles.iconFallback16Dim
+            : styles.iconFallback16;
+    return (
+      <View style={boxStyle}>
+        {projectIcon?.kind === "svg" ? (
+          <Icon icon={{ svg: projectIcon.svg }} size={size - 2} color={colors.foreground} />
+        ) : projectIcon?.kind === "image" ? (
+          <Image
+            source={{ uri: projectIcon.dataUri }}
+            style={size === 18 ? iconImage18Style : iconImage16Style}
+            resizeMode="contain"
+          />
+        ) : (
+          <Text numberOfLines={1} style={size === 18 ? styles.iconInitials18 : styles.iconInitials16}>
+            {projectInitials(row.projectDisplayName || row.title)}
+          </Text>
+        )}
+      </View>
+    );
+  };
 
   // ── Slim row for Snoozed, Settled & Hidden shelves ──
   if (isSlim) {
+    const prVisual = cardDisplay.showPullRequest && pr && !showQuickActions ? prIconAndColor(pr, colors) : null;
+    const slimTrailingContent =
+      section === "snoozed" && snooze ? (
+        <>
+          <Icon
+            name={snoozeHasError ? "AlertTriangle" : snooze.mode === "time" ? "Clock" : "BellOff"}
+            size={11}
+            color={snoozeHasError ? colors.statusWarning : colors.foregroundMuted}
+          />
+          <SnoozeBadgeText
+            snooze={snooze}
+            style={snoozeHasError ? styles.slimWarningText : styles.slimMetaText}
+          />
+        </>
+      ) : section === "hidden" ? (
+        cardDisplay.showStatusBadge && effectiveIndicator === "running" ? (
+          <Text style={styles.slimRunningText}>Working</Text>
+        ) : cardDisplay.showStatusBadge && effectiveIndicator === "needs_input" ? (
+          <Text style={styles.slimWarningText}>Input</Text>
+        ) : cardDisplay.showRelativeAge && (row.lastPromptAt ?? state.hiddenAt) ? (
+          <RelativeAgeText
+            isoTimestamp={(row.lastPromptAt ?? state.hiddenAt)!}
+            style={styles.slimMetaText}
+          />
+        ) : null
+      ) : section === "settled" && cardDisplay.showRelativeAge && state.settledAt ? (
+        <RelativeAgeText isoTimestamp={state.settledAt} style={styles.slimMetaText} />
+      ) : null;
+
     return (
       <View
         {...webProps}
@@ -278,9 +510,7 @@ export function WorkspaceRow({
 
         <View pointerEvents="box-none" style={slimRowLineStyle}>
           <View pointerEvents="none" style={slimPressAreaStyle}>
-            {cardDisplay.showProjectIcon ? (
-              <View style={fixedIconWrapStyle}>{renderProjectIcon(16, true)}</View>
-            ) : null}
+            {cardDisplay.showProjectIcon ? renderProjectIcon(16, true) : null}
             <Text
               numberOfLines={1}
               style={{
@@ -297,19 +527,15 @@ export function WorkspaceRow({
             </Text>
           </View>
 
-          {cardDisplay.showPullRequest && pr && !showQuickActions ? (
+          {prVisual && pr ? (
             <Pressable
               accessibilityRole="link"
               accessibilityLabel={`Open pull request #${pr.number}`}
               onPress={handleOpenPr}
               style={metaItemStyle}
             >
-              <Icon
-                name={prIconAndColor(pr, colors).icon}
-                size={12}
-                color={prIconAndColor(pr, colors).color}
-              />
-              <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+              <Icon name={prVisual.icon} size={12} color={prVisual.color} />
+              <Text numberOfLines={1} style={styles.slimMetaText}>
                 #{pr.number}
               </Text>
             </Pressable>
@@ -350,43 +576,17 @@ export function WorkspaceRow({
                 onPress={handleOpenMenuFromPress}
               />
             </View>
-          ) : (
+          ) : slimTrailingContent || compact ? (
             <View pointerEvents={compact ? "box-none" : "none"} style={trailingMetaStyle}>
-              <View pointerEvents="none" style={metaItemStyle}>
-                {section === "snoozed" && snooze ? (
-                  <View style={metaItemStyle}>
-                    <Icon
-                      name={snoozeHasError ? "AlertTriangle" : snooze.mode === "time" ? "Clock" : "BellOff"}
-                      size={11}
-                      color={snoozeHasError ? colors.statusWarning : colors.foregroundMuted}
-                    />
-                    <SnoozeBadgeText
-                      snooze={snooze}
-                      style={{
-                        color: snoozeHasError ? colors.statusWarning : colors.foregroundMuted,
-                        fontSize: 11,
-                        lineHeight: 15,
-                      }}
-                    />
+              {slimTrailingContent ? (
+                compact ? (
+                  <View pointerEvents="none" style={metaItemStyle}>
+                    {slimTrailingContent}
                   </View>
-                ) : section === "hidden" ? (
-                  cardDisplay.showStatusBadge && effectiveIndicator === "running" ? (
-                    <Text style={{ color: runningStatusColor(colors), fontSize: 11, lineHeight: 15 }}>Working</Text>
-                  ) : cardDisplay.showStatusBadge && effectiveIndicator === "needs_input" ? (
-                    <Text style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15 }}>Input</Text>
-                  ) : cardDisplay.showRelativeAge && (row.lastPromptAt ?? state.hiddenAt) ? (
-                    <RelativeAgeText
-                      isoTimestamp={(row.lastPromptAt ?? state.hiddenAt)!}
-                      style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
-                    />
-                  ) : null
-                ) : section === "settled" && cardDisplay.showRelativeAge && state.settledAt ? (
-                  <RelativeAgeText
-                    isoTimestamp={state.settledAt}
-                    style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
-                  />
-                ) : null}
-              </View>
+                ) : (
+                  slimTrailingContent
+                )
+              ) : null}
               {compact ? (
                 <ActionIconButton
                   icon="MoreHorizontal"
@@ -397,14 +597,14 @@ export function WorkspaceRow({
                 />
               ) : null}
             </View>
-          )}
+          ) : null}
         </View>
 
         {section === "snoozed" && snoozeHasError && snooze?.github?.lastError ? (
           <Pressable accessibilityRole="button" onPress={handleOpenMenuFromPress} style={subLineStyle}>
             <Text
               numberOfLines={1}
-              style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
+              style={styles.wokeText}
             >
               {snooze.github.lastError}
             </Text>
@@ -417,19 +617,19 @@ export function WorkspaceRow({
   // ── Native Paseo-style 2-line row (auto-collapses to 1 line when meta is empty) ──
   const statusBadge: {
     readonly label: string;
-    readonly color: string;
+    readonly textStyle: TextStyle;
     readonly showDuration?: boolean;
   } | null = cardDisplay.showStatusBadge
     ? effectiveIndicator === "running"
-      ? { label: "Working", color: runningStatusColor(colors), showDuration: true }
+      ? { label: "Working", textStyle: styles.statusRunningText, showDuration: true }
       : effectiveIndicator === "needs_input"
-        ? { label: "Input", color: colors.statusWarning }
+        ? { label: "Input", textStyle: styles.statusWarningText }
         : effectiveIndicator === "failed"
-          ? { label: "Failed", color: colors.statusDanger }
+          ? { label: "Failed", textStyle: styles.statusDangerText }
           : isWoke
-            ? { label: "Woke", color: colors.statusWarning }
+            ? { label: "Woke", textStyle: styles.statusWarningText }
             : effectiveIndicator === "attention"
-              ? { label: "Done", color: colors.statusSuccess }
+              ? { label: "Done", textStyle: styles.statusSuccessText }
               : null
     : null;
 
@@ -439,41 +639,50 @@ export function WorkspaceRow({
   const workingStartedAt = row.statusEnteredAt ?? row.lastPromptAt ?? row.createdAt;
   const showAgeOnTitleLine = Boolean(restingAgeIso) && !hasDiffStat && !statusBadge;
 
+  const hasInteractiveMeta =
+    cardDisplay.showPullRequest && (pr !== null || state.githubTarget?.kind === "issue");
+  const wrapNonInteractiveForWeb = IS_WEB && hasInteractiveMeta;
+
   // Flat `·`-separated subtitle items (mirrors Paseo's WorkspaceMetaRow).
   const metaNodes: Array<{ readonly key: string; readonly node: ReactNode }> = [];
 
   if (cardDisplay.showProjectName && row.projectDisplayName) {
+    const projectText = (
+      <Text numberOfLines={1} style={styles.metaShrinkText}>
+        {row.projectDisplayName}
+      </Text>
+    );
     metaNodes.push({
       key: "project",
-      node: (
+      node: wrapNonInteractiveForWeb ? (
         <View pointerEvents="none" style={metaShrinkStyle}>
-          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
-            {row.projectDisplayName}
-          </Text>
+          {projectText}
         </View>
+      ) : (
+        projectText
       ),
     });
   }
 
   if (statusBadge) {
+    const showDuration = Boolean(statusBadge.showDuration && cardDisplay.showWorkingDuration);
     metaNodes.push({
       key: "status",
-      node: (
-        <View pointerEvents="none" style={metaItemStyle}>
-          <Text
-            numberOfLines={1}
-            style={{ color: statusBadge.color, fontSize: 11.5, lineHeight: 16, fontWeight: "500" }}
-          >
+      node:
+        showDuration || wrapNonInteractiveForWeb ? (
+          <View pointerEvents="none" style={metaItemStyle}>
+            <Text numberOfLines={1} style={statusBadge.textStyle}>
+              {statusBadge.label}
+            </Text>
+            {showDuration ? (
+              <WorkingDurationText startedAt={workingStartedAt} style={statusBadge.textStyle} />
+            ) : null}
+          </View>
+        ) : (
+          <Text numberOfLines={1} style={statusBadge.textStyle}>
             {statusBadge.label}
           </Text>
-          {statusBadge.showDuration && cardDisplay.showWorkingDuration ? (
-            <WorkingDurationText
-              startedAt={workingStartedAt}
-              style={{ color: statusBadge.color, fontSize: 11.5, lineHeight: 16, fontWeight: "500" }}
-            />
-          ) : null}
-        </View>
-      ),
+        ),
     });
   }
 
@@ -482,14 +691,8 @@ export function WorkspaceRow({
       key: "branch",
       node: (
         <View pointerEvents="none" style={branchInlineStyle}>
-          <View style={fixedIconWrapStyle}>
-            <Icon name="GitBranch" size={11} color={colors.foregroundMuted} />
-          </View>
-          <Text
-            numberOfLines={1}
-            ellipsizeMode="tail"
-            style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16, flexShrink: 1, minWidth: 0 }}
-          >
+          <Icon name="GitBranch" size={11} color={colors.foregroundMuted} />
+          <Text numberOfLines={1} ellipsizeMode="tail" style={styles.branchText}>
             {row.branch}
           </Text>
         </View>
@@ -510,7 +713,7 @@ export function WorkspaceRow({
           style={metaItemStyle}
         >
           <Icon name={prVisual.icon} size={12} color={prVisual.color} />
-          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+          <Text numberOfLines={1} style={styles.metaText}>
             #{pr.number}
             {prVisual.suffix}
           </Text>
@@ -535,7 +738,7 @@ export function WorkspaceRow({
           style={metaItemStyle}
         >
           <Icon name="CircleDot" size={12} color={colors.statusSuccess} />
-          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+          <Text numberOfLines={1} style={styles.metaText}>
             #{issue.number}
           </Text>
         </Pressable>
@@ -544,29 +747,28 @@ export function WorkspaceRow({
   }
 
   if (cardDisplay.showHostLabel && hostLabel) {
+    const hostText = (
+      <Text numberOfLines={1} style={styles.metaShrinkText}>
+        {hostLabel}
+      </Text>
+    );
     metaNodes.push({
       key: "host",
-      node: (
+      node: wrapNonInteractiveForWeb ? (
         <View pointerEvents="none" style={metaShrinkStyle}>
-          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
-            {hostLabel}
-          </Text>
+          {hostText}
         </View>
+      ) : (
+        hostText
       ),
     });
   }
 
   if (restingAgeIso && !showAgeOnTitleLine && !statusBadge) {
+    const ageEl = <RelativeAgeText isoTimestamp={restingAgeIso} style={styles.metaText} />;
     metaNodes.push({
       key: "age",
-      node: (
-        <View pointerEvents="none">
-          <RelativeAgeText
-            isoTimestamp={restingAgeIso}
-            style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}
-          />
-        </View>
-      ),
+      node: wrapNonInteractiveForWeb ? <View pointerEvents="none">{ageEl}</View> : ageEl,
     });
   }
 
@@ -574,6 +776,22 @@ export function WorkspaceRow({
   const hasMetaRow = metaNodes.length > 0;
   const isSingleLine = !hasMetaRow && !woke;
   const leadingWidthOffset = cardDisplay.showProjectIcon ? 26 : dotColor !== null ? 16 : 0;
+  const hasTrailingInfo =
+    section === "pinned" || hasDiffStat || (showAgeOnTitleLine && Boolean(restingAgeIso));
+
+  const trailingInfoNodes = hasTrailingInfo ? (
+    <>
+      {section === "pinned" ? <Icon name="Pin" size={11} color={colors.foregroundMuted} /> : null}
+      {hasDiffStat ? (
+        <>
+          <Text style={styles.diffAddText}>+{row.diffAdditions}</Text>
+          <Text style={styles.diffDelText}>-{row.diffDeletions}</Text>
+        </>
+      ) : showAgeOnTitleLine && restingAgeIso ? (
+        <RelativeAgeText isoTimestamp={restingAgeIso} style={styles.titleAgeText} />
+      ) : null}
+    </>
+  ) : null;
 
   return (
     <View
@@ -598,7 +816,7 @@ export function WorkspaceRow({
       />
 
       {/* Line 1: Leading visual (icon + corner status dot) + Title + SIBLING trailing diffstat / age / hover actions */}
-      <View pointerEvents="box-none" style={titleLineStyle}>
+      <View pointerEvents={showQuickActions || compact ? "box-none" : "none"} style={titleLineStyle}>
         <View pointerEvents="none" style={titlePressAreaStyle}>
           {hasLeadingVisual ? (
             cardDisplay.showProjectIcon ? (
@@ -674,28 +892,17 @@ export function WorkspaceRow({
               onPress={handleOpenMenuFromPress}
             />
           </View>
-        ) : (
+        ) : trailingInfoNodes || compact ? (
           <View pointerEvents={compact ? "box-none" : "none"} style={trailingMetaStyle}>
-            <View pointerEvents="none" style={metaItemStyle}>
-              {section === "pinned" ? (
-                <Icon name="Pin" size={11} color={colors.foregroundMuted} />
-              ) : null}
-              {hasDiffStat && row.diffStat ? (
-                <View style={diffStatStyle}>
-                  <Text style={{ color: colors.statusSuccess, fontSize: 11.5, lineHeight: 16 }}>
-                    +{row.diffStat.additions}
-                  </Text>
-                  <Text style={{ color: colors.statusDanger, fontSize: 11.5, lineHeight: 16 }}>
-                    -{row.diffStat.deletions}
-                  </Text>
+            {trailingInfoNodes ? (
+              compact ? (
+                <View pointerEvents="none" style={metaItemStyle}>
+                  {trailingInfoNodes}
                 </View>
-              ) : showAgeOnTitleLine && restingAgeIso ? (
-                <RelativeAgeText
-                  isoTimestamp={restingAgeIso}
-                  style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}
-                />
-              ) : null}
-            </View>
+              ) : (
+                trailingInfoNodes
+              )
+            ) : null}
             {compact ? (
               <ActionIconButton
                 icon="MoreHorizontal"
@@ -706,20 +913,25 @@ export function WorkspaceRow({
               />
             ) : null}
           </View>
-        )}
+        ) : null}
       </View>
 
       {/* Line 2: Flat `·`-separated native Paseo subtitle aligned beneath the title */}
       {hasMetaRow ? (
-        <View pointerEvents="box-none" style={[metaLineStyle, { paddingLeft: leadingWidthOffset }]}>
+        <View
+          pointerEvents={hasInteractiveMeta ? "box-none" : "none"}
+          style={[metaLineStyle, { paddingLeft: leadingWidthOffset }]}
+        >
           {metaNodes.map((item, idx) => (
             <Fragment key={item.key}>
               {idx > 0 ? (
-                <View pointerEvents="none">
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16, opacity: 0.6 }}>
-                    ·
-                  </Text>
-                </View>
+                wrapNonInteractiveForWeb ? (
+                  <View pointerEvents="none">
+                    <Text style={styles.metaSepText}>·</Text>
+                  </View>
+                ) : (
+                  <Text style={styles.metaSepText}>·</Text>
+                )
               ) : null}
               {item.node}
             </Fragment>
@@ -731,17 +943,14 @@ export function WorkspaceRow({
       {woke ? (
         <View pointerEvents="none" style={[wokeLineStyle, { paddingLeft: leadingWidthOffset }]}>
           <Icon name="Bell" size={11} color={colors.statusWarning} />
-          <Text
-            numberOfLines={1}
-            style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
-          >
+          <Text numberOfLines={1} style={styles.wokeText}>
             {woke.summary}
           </Text>
         </View>
       ) : null}
     </View>
   );
-}
+});
 
 function ActionIconButton({
   icon,

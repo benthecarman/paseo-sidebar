@@ -84,38 +84,56 @@ function detectImageMime(buf: Buffer): string | null {
   return null;
 }
 
+let magickUnavailable = false;
+let sipsUnavailable = false;
+
+function isCommandNotFound(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "ENOENT") return true;
+  const message = (error as { message?: unknown }).message;
+  return typeof message === "string" && /\bENOENT\b/i.test(message);
+}
+
 async function maybeShrinkRasterFile(filePath: string, originalBuf: Buffer): Promise<Buffer> {
   if (originalBuf.length <= RESIZE_THRESHOLD_BYTES) return originalBuf;
-  try {
-    const { stdout } = await execCommand(
-      "magick",
-      [filePath, "-resize", "48x48>", "-strip", "PNG:-"],
-      { encoding: "base64", timeout: 5_000, maxBuffer: 512 * 1024 },
-    );
-    const resized = Buffer.from(stdout, "base64");
-    if (resized.length > 0 && resized.length < originalBuf.length && detectImageMime(resized) === "image/png") {
-      return resized;
+
+  if (!magickUnavailable) {
+    try {
+      const { stdout } = await execCommand(
+        "magick",
+        [filePath, "-resize", "48x48>", "-strip", "PNG:-"],
+        { encoding: "base64", timeout: 5_000, maxBuffer: 512 * 1024 },
+      );
+      const resized = Buffer.from(stdout, "base64");
+      if (resized.length > 0 && resized.length < originalBuf.length && detectImageMime(resized) === "image/png") {
+        return resized;
+      }
+    } catch (error) {
+      if (isCommandNotFound(error)) magickUnavailable = true;
+      // magick not installed or unsupported input; try macOS sips fallback next.
     }
-  } catch {
-    // magick not installed or unsupported input; try macOS sips fallback next.
   }
 
-  let tempDir: string | null = null;
-  try {
-    tempDir = await mkdtemp(join(tmpdir(), "paseo-sidebar-icon-"));
-    const outPath = join(tempDir, "icon.png");
-    await execCommand("sips", ["-s", "format", "png", "-Z", "48", filePath, "--out", outPath], {
-      timeout: 5_000,
-    });
-    const resized = await readFile(outPath);
-    if (resized.length > 0 && resized.length < originalBuf.length && detectImageMime(resized) === "image/png") {
-      return resized;
-    }
-  } catch {
-    // sips unavailable (non-macOS) or unsupported input; fall back to original bytes.
-  } finally {
-    if (tempDir) {
-      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  if (!sipsUnavailable) {
+    let tempDir: string | null = null;
+    try {
+      tempDir = await mkdtemp(join(tmpdir(), "paseo-sidebar-icon-"));
+      const outPath = join(tempDir, "icon.png");
+      await execCommand("sips", ["-s", "format", "png", "-Z", "48", filePath, "--out", outPath], {
+        timeout: 5_000,
+      });
+      const resized = await readFile(outPath);
+      if (resized.length > 0 && resized.length < originalBuf.length && detectImageMime(resized) === "image/png") {
+        return resized;
+      }
+    } catch (error) {
+      if (isCommandNotFound(error)) sipsUnavailable = true;
+      // sips unavailable (non-macOS) or unsupported input; fall back to original bytes.
+    } finally {
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   }
 
@@ -196,8 +214,9 @@ async function discoverAutomaticProjectIcon(rootPath: string): Promise<ProjectIc
     candidateDirs.push(join(rootPath, rel));
   }
 
-  for (const dir of candidateDirs) {
-    const found = await findIconInDirectory(dir);
+  // Probe top-level candidate directories in parallel while preserving priority order.
+  const topResults = await Promise.all(candidateDirs.map((dir) => findIconInDirectory(dir)));
+  for (const found of topResults) {
     if (found) return found;
   }
 
@@ -211,8 +230,9 @@ async function discoverAutomaticProjectIcon(rootPath: string): Promise<ProjectIc
     }
     for (const child of children.slice(0, 12)) {
       const pkgDir = join(monoRoot, child);
-      for (const rel of ["", ...PRIORITY_DIRS]) {
-        const found = await findIconInDirectory(rel ? join(pkgDir, rel) : pkgDir);
+      const pkgDirs = ["", ...PRIORITY_DIRS].map((rel) => (rel ? join(pkgDir, rel) : pkgDir));
+      const pkgResults = await Promise.all(pkgDirs.map((dir) => findIconInDirectory(dir)));
+      for (const found of pkgResults) {
         if (found) return found;
       }
     }
@@ -223,6 +243,7 @@ async function discoverAutomaticProjectIcon(rootPath: string): Promise<ProjectIc
 
 export class ProjectIconStore {
   private readonly cache = new Map<string, ProjectIconPayload | null>();
+  private readonly inFlight = new Map<string, Promise<ProjectIconPayload | null>>();
 
   constructor(private readonly paseoHome: string = getPaseoHome()) {}
 
@@ -231,21 +252,32 @@ export class ProjectIconStore {
     if (this.cache.has(cacheKey)) {
       return this.cache.get(cacheKey) ?? null;
     }
-
-    let resolved: ProjectIconPayload | null = null;
-    const customPath = customIconCachePath(this.paseoHome, target.projectId);
-    try {
-      const bytes = await readFile(customPath);
-      resolved = await fileBufferToPayload(customPath, bytes, MAX_CUSTOM_ICON_BYTES);
-    } catch {
-      resolved = null;
+    const existing = this.inFlight.get(cacheKey);
+    if (existing) {
+      return existing;
     }
 
-    if (!resolved && target.rootPath) {
-      resolved = await discoverAutomaticProjectIcon(target.rootPath);
-    }
+    const promise = (async () => {
+      let resolved: ProjectIconPayload | null = null;
+      const customPath = customIconCachePath(this.paseoHome, target.projectId);
+      try {
+        const bytes = await readFile(customPath);
+        resolved = await fileBufferToPayload(customPath, bytes, MAX_CUSTOM_ICON_BYTES);
+      } catch {
+        resolved = null;
+      }
 
-    this.cache.set(cacheKey, resolved);
-    return resolved;
+      if (!resolved && target.rootPath) {
+        resolved = await discoverAutomaticProjectIcon(target.rootPath);
+      }
+
+      this.cache.set(cacheKey, resolved);
+      return resolved;
+    })().finally(() => {
+      this.inFlight.delete(cacheKey);
+    });
+
+    this.inFlight.set(cacheKey, promise);
+    return promise;
   }
 }

@@ -136,31 +136,328 @@ export const WorkspacePrSummarySchema = z.object({
 });
 export type WorkspacePrSummary = z.infer<typeof WorkspacePrSummarySchema>;
 
+const VALID_WOKE_REASONS = new Set<WokeReason>([
+  "github_comment",
+  "github_review",
+  "github_commit",
+  "github_checks",
+  "github_pr_state",
+  "timer",
+  "fallback_timer",
+  "agent_attention",
+]);
+const VALID_SETTLED_REASONS = new Set<SettledReason>([
+  "manual",
+  "pr_merged",
+  "pr_closed",
+  "inactivity",
+]);
+const VALID_CHECKS_STATES = new Set<ChecksState>(["passed", "failed", "running"]);
+const VALID_REVIEW_DECISIONS = new Set<"approved" | "changes_requested" | "pending">([
+  "approved",
+  "changes_requested",
+  "pending",
+]);
+const VALID_SNOOZE_MODES = new Set<WorkspaceSnooze["mode"]>(["time", "github", "github+time"]);
+const VALID_GITHUB_STATUSES = new Set<GitHubSnooze["status"]>([
+  "pending_baseline",
+  "watching",
+  "error",
+]);
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function nullableString(value: unknown): string | null | undefined {
+  if (value === undefined || value === null) return null;
+  return typeof value === "string" ? value : undefined;
+}
+
+function parseGitHubTargetFast(raw: unknown): GitHubTarget | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const kind = obj.kind;
+  if (kind !== "pr" && kind !== "issue") return null;
+  const host = obj.host === undefined ? "github.com" : obj.host;
+  if (
+    typeof host !== "string" ||
+    typeof obj.owner !== "string" ||
+    typeof obj.repo !== "string" ||
+    typeof obj.url !== "string" ||
+    typeof obj.number !== "number" ||
+    !Number.isInteger(obj.number) ||
+    obj.number <= 0
+  ) {
+    return null;
+  }
+  return { kind, host, owner: obj.owner, repo: obj.repo, number: obj.number, url: obj.url };
+}
+
+function parseGitHubTriggersFast(raw: unknown): GitHubTriggers | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const comments = obj.comments === undefined ? true : obj.comments;
+  const reviews = obj.reviews === undefined ? true : obj.reviews;
+  const commits = obj.commits === undefined ? true : obj.commits;
+  const checks = obj.checks === undefined ? false : obj.checks;
+  const prState = obj.prState === undefined ? false : obj.prState;
+  if (
+    typeof comments !== "boolean" ||
+    typeof reviews !== "boolean" ||
+    typeof commits !== "boolean" ||
+    typeof checks !== "boolean" ||
+    typeof prState !== "boolean"
+  ) {
+    return null;
+  }
+  return { comments, reviews, commits, checks, prState };
+}
+
+function parseGitHubBaselineFast(raw: unknown): GitHubBaseline | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const updatedAt = nullableString(obj.updatedAt);
+  const headSha = nullableString(obj.headSha);
+  const checksState = obj.checksState === undefined ? null : obj.checksState;
+  if (
+    typeof obj.capturedAt !== "string" ||
+    typeof obj.prState !== "string" ||
+    typeof obj.lastCommentAt !== "string" ||
+    typeof obj.lastReviewAt !== "string" ||
+    updatedAt === undefined ||
+    headSha === undefined ||
+    (checksState !== null && !VALID_CHECKS_STATES.has(checksState as ChecksState))
+  ) {
+    return null;
+  }
+  return {
+    capturedAt: obj.capturedAt,
+    prState: obj.prState,
+    updatedAt,
+    headSha,
+    lastCommentAt: obj.lastCommentAt,
+    lastReviewAt: obj.lastReviewAt,
+    checksState: checksState as ChecksState | null,
+  };
+}
+
+function parseWokeInfoFast(raw: unknown): WokeInfo | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const actor = nullableString(obj.actor);
+  const url = nullableString(obj.url);
+  if (
+    typeof obj.at !== "string" ||
+    typeof obj.summary !== "string" ||
+    !VALID_WOKE_REASONS.has(obj.reason as WokeReason) ||
+    actor === undefined ||
+    url === undefined
+  ) {
+    return null;
+  }
+  return {
+    at: obj.at,
+    reason: obj.reason as WokeReason,
+    summary: obj.summary,
+    actor,
+    url,
+  };
+}
+
+const stateParseCache = new WeakMap<object, WorkspaceSidebarState>();
+const snoozeParseCache = new WeakMap<object, WorkspaceSnooze | null>();
+const prParseCache = new WeakMap<object, WorkspacePrSummary | null>();
+const iconParseCache = new WeakMap<object, ProjectIconPayload | null>();
+
+export function parseSidebarStateValue(raw: unknown): WorkspaceSidebarState {
+  const obj = asRecord(raw);
+  if (!obj) return DEFAULT_SIDEBAR_STATE;
+  const cached = stateParseCache.get(obj);
+  if (cached !== undefined) return cached;
+
+  const settled = obj.settled === undefined ? false : obj.settled;
+  const hidden = obj.hidden === undefined ? false : obj.hidden;
+  const autoSettleDisabled = obj.autoSettleDisabled === undefined ? false : obj.autoSettleDisabled;
+  const settledAt = nullableString(obj.settledAt);
+  const unsettledAt = nullableString(obj.unsettledAt);
+  const hiddenAt = nullableString(obj.hiddenAt);
+  const pinOrderKey = nullableString(obj.pinOrderKey);
+  const activeOrderKey = nullableString(obj.activeOrderKey);
+  const regenerateTitleRequestedAt = nullableString(obj.regenerateTitleRequestedAt);
+  const regenerateTitleError = nullableString(obj.regenerateTitleError);
+  const settledReason = obj.settledReason === undefined ? null : obj.settledReason;
+
+  let result: WorkspaceSidebarState = DEFAULT_SIDEBAR_STATE;
+  if (
+    typeof settled === "boolean" &&
+    typeof hidden === "boolean" &&
+    typeof autoSettleDisabled === "boolean" &&
+    settledAt !== undefined &&
+    unsettledAt !== undefined &&
+    hiddenAt !== undefined &&
+    pinOrderKey !== undefined &&
+    activeOrderKey !== undefined &&
+    regenerateTitleRequestedAt !== undefined &&
+    regenerateTitleError !== undefined &&
+    (settledReason === null || VALID_SETTLED_REASONS.has(settledReason as SettledReason))
+  ) {
+    const woke = obj.woke === undefined || obj.woke === null ? null : parseWokeInfoFast(obj.woke);
+    const githubTarget =
+      obj.githubTarget === undefined || obj.githubTarget === null
+        ? null
+        : parseGitHubTargetFast(obj.githubTarget);
+    const wokeValid = obj.woke === undefined || obj.woke === null || woke !== null;
+    const targetValid =
+      obj.githubTarget === undefined || obj.githubTarget === null || githubTarget !== null;
+    if (wokeValid && targetValid) {
+      result = {
+        settled,
+        settledAt,
+        settledReason: settledReason as SettledReason | null,
+        unsettledAt,
+        hidden,
+        hiddenAt,
+        autoSettleDisabled,
+        pinOrderKey,
+        activeOrderKey,
+        woke,
+        githubTarget,
+        regenerateTitleRequestedAt,
+        regenerateTitleError,
+      };
+    }
+  }
+  stateParseCache.set(obj, result);
+  return result;
+}
+
 export function readSidebarState(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): WorkspaceSidebarState {
-  const raw = metadata?.[STATE_META_KEY];
-  if (!raw || typeof raw !== "object") return DEFAULT_SIDEBAR_STATE;
-  const parsed = WorkspaceSidebarStateSchema.safeParse(raw);
-  return parsed.success ? parsed.data : DEFAULT_SIDEBAR_STATE;
+  return parseSidebarStateValue(metadata?.[STATE_META_KEY]);
+}
+
+export function parseWorkspaceSnoozeValue(raw: unknown): WorkspaceSnooze | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  if (snoozeParseCache.has(obj)) return snoozeParseCache.get(obj) ?? null;
+
+  let result: WorkspaceSnooze | null = null;
+  const snoozedUntil = nullableString(obj.snoozedUntil);
+  if (
+    VALID_SNOOZE_MODES.has(obj.mode as WorkspaceSnooze["mode"]) &&
+    typeof obj.snoozedAt === "string" &&
+    snoozedUntil !== undefined
+  ) {
+    if (obj.github === undefined || obj.github === null) {
+      result = {
+        mode: obj.mode as WorkspaceSnooze["mode"],
+        snoozedAt: obj.snoozedAt,
+        snoozedUntil,
+        github: null,
+      };
+    } else {
+      const ghObj = asRecord(obj.github);
+      const target = ghObj ? parseGitHubTargetFast(ghObj.target) : null;
+      const triggers = ghObj ? parseGitHubTriggersFast(ghObj.triggers) : null;
+      const status = ghObj?.status === undefined ? "pending_baseline" : ghObj.status;
+      const checkRequestedAt = ghObj ? nullableString(ghObj.checkRequestedAt) : undefined;
+      const lastError = ghObj ? nullableString(ghObj.lastError) : undefined;
+      const baseline =
+        !ghObj || ghObj.baseline === undefined || ghObj.baseline === null
+          ? null
+          : parseGitHubBaselineFast(ghObj.baseline);
+      const baselineValid =
+        ghObj !== null &&
+        (ghObj.baseline === undefined || ghObj.baseline === null || baseline !== null);
+      if (
+        ghObj &&
+        target &&
+        triggers &&
+        baselineValid &&
+        VALID_GITHUB_STATUSES.has(status as GitHubSnooze["status"]) &&
+        checkRequestedAt !== undefined &&
+        lastError !== undefined
+      ) {
+        result = {
+          mode: obj.mode as WorkspaceSnooze["mode"],
+          snoozedAt: obj.snoozedAt,
+          snoozedUntil,
+          github: {
+            target,
+            triggers,
+            baseline,
+            status: status as GitHubSnooze["status"],
+            checkRequestedAt,
+            lastError,
+          },
+        };
+      }
+    }
+  }
+  snoozeParseCache.set(obj, result);
+  return result;
 }
 
 export function readWorkspaceSnooze(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): WorkspaceSnooze | null {
-  const raw = metadata?.[SNOOZE_META_KEY];
-  if (!raw || typeof raw !== "object") return null;
-  const parsed = WorkspaceSnoozeSchema.safeParse(raw);
-  return parsed.success ? parsed.data : null;
+  return parseWorkspaceSnoozeValue(metadata?.[SNOOZE_META_KEY]);
+}
+
+export function parseWorkspacePrValue(raw: unknown): WorkspacePrSummary | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  if (prParseCache.has(obj)) return prParseCache.get(obj) ?? null;
+
+  let result: WorkspacePrSummary | null = null;
+  const isDraft = obj.isDraft === undefined ? false : obj.isDraft;
+  const isMerged = obj.isMerged === undefined ? false : obj.isMerged;
+  const isManualOverride = obj.isManualOverride === undefined ? false : obj.isManualOverride;
+  const checksState = obj.checksState === undefined ? null : obj.checksState;
+  const reviewDecision = obj.reviewDecision === undefined ? null : obj.reviewDecision;
+  const repoOwner = nullableString(obj.repoOwner);
+  const repoName = nullableString(obj.repoName);
+
+  if (
+    typeof obj.number === "number" &&
+    Number.isInteger(obj.number) &&
+    obj.number > 0 &&
+    typeof obj.url === "string" &&
+    typeof obj.state === "string" &&
+    typeof isDraft === "boolean" &&
+    typeof isMerged === "boolean" &&
+    typeof isManualOverride === "boolean" &&
+    (checksState === null || VALID_CHECKS_STATES.has(checksState as ChecksState)) &&
+    (reviewDecision === null ||
+      VALID_REVIEW_DECISIONS.has(reviewDecision as "approved" | "changes_requested" | "pending")) &&
+    repoOwner !== undefined &&
+    repoName !== undefined
+  ) {
+    result = {
+      number: obj.number,
+      url: obj.url,
+      state: obj.state,
+      isDraft,
+      isMerged,
+      checksState: checksState as ChecksState | null,
+      reviewDecision: reviewDecision as "approved" | "changes_requested" | "pending" | null,
+      repoOwner,
+      repoName,
+      isManualOverride,
+    };
+  }
+  prParseCache.set(obj, result);
+  return result;
 }
 
 export function readWorkspacePr(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): WorkspacePrSummary | null {
-  const raw = metadata?.[PR_META_KEY];
-  if (!raw || typeof raw !== "object") return null;
-  const parsed = WorkspacePrSummarySchema.safeParse(raw);
-  return parsed.success ? parsed.data : null;
+  return parseWorkspacePrValue(metadata?.[PR_META_KEY]);
 }
 
 export const ProjectIconSchema = z.discriminatedUnion("kind", [
@@ -169,13 +466,29 @@ export const ProjectIconSchema = z.discriminatedUnion("kind", [
 ]);
 export type ProjectIconPayload = z.infer<typeof ProjectIconSchema>;
 
+export function parseWorkspaceProjectIconValue(raw: unknown): ProjectIconPayload | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  if (iconParseCache.has(obj)) return iconParseCache.get(obj) ?? null;
+
+  let result: ProjectIconPayload | null = null;
+  if (obj.kind === "svg" && typeof obj.rev === "string" && typeof obj.svg === "string") {
+    result = { kind: "svg", rev: obj.rev, svg: obj.svg };
+  } else if (
+    obj.kind === "image" &&
+    typeof obj.rev === "string" &&
+    typeof obj.dataUri === "string"
+  ) {
+    result = { kind: "image", rev: obj.rev, dataUri: obj.dataUri };
+  }
+  iconParseCache.set(obj, result);
+  return result;
+}
+
 export function readWorkspaceProjectIcon(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): ProjectIconPayload | null {
-  const raw = metadata?.[ICON_META_KEY];
-  if (!raw || typeof raw !== "object") return null;
-  const parsed = ProjectIconSchema.safeParse(raw);
-  return parsed.success ? parsed.data : null;
+  return parseWorkspaceProjectIconValue(metadata?.[ICON_META_KEY]);
 }
 
 export function projectIconsEqual(
