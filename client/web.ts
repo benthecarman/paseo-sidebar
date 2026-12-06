@@ -1,11 +1,11 @@
+import { openExternalUrl } from "@getpaseo/plugin/client";
 import { useEffect } from "react";
-import { Linking, Platform } from "react-native";
+import { Platform } from "react-native";
 
 // This plugin typechecks without the DOM library. Declare only what this module uses.
 declare const window: {
   readonly innerWidth: number;
   readonly innerHeight: number;
-  open(url: string, target: string, features: string): unknown;
   addEventListener(type: string, listener: (event: WebKeyEventLike) => void): void;
   removeEventListener(type: string, listener: (event: WebKeyEventLike) => void): void;
 };
@@ -29,11 +29,7 @@ export interface MenuAnchorPoint {
 }
 
 export async function openExternal(url: string): Promise<void> {
-  if (Platform.OS === "web") {
-    window.open(url, "_blank", "noopener,noreferrer");
-    return;
-  }
-  await Linking.openURL(url);
+  await openExternalUrl(url);
 }
 
 /**
