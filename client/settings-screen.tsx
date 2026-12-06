@@ -22,6 +22,7 @@ import {
   sidebarLayoutSettings,
   type CardDisplaySettings,
 } from "../shared/settings";
+import { CardDisplayPreview } from "./workspace-row";
 
 type ReadyHostSettings = Extract<SettingsState<typeof sidebarHostSettings.schema>, { status: "ready" }>;
 type ReadyLayoutSettings = Extract<
@@ -56,7 +57,7 @@ export function InboxSidebarSettingsScreen({ theme }: PluginSurfaceProps) {
     return (
       <View style={{ gap: 16 }}>
         {layoutSettings.status === "ready" ? (
-          <CardDisplaySettingsSection layoutSettings={layoutSettings} />
+          <CardDisplaySettingsSection layoutSettings={layoutSettings} theme={theme} />
         ) : null}
         {settings.status === "loading" ? (
           <Text style={textStyle}>Loading host settings…</Text>
@@ -83,8 +84,10 @@ export function InboxSidebarSettingsScreen({ theme }: PluginSurfaceProps) {
 
 function CardDisplaySettingsSection({
   layoutSettings,
+  theme,
 }: {
   readonly layoutSettings: ReadyLayoutSettings;
+  readonly theme: PluginSurfaceProps["theme"];
 }) {
   const card = layoutSettings.values.cardDisplay;
 
@@ -106,6 +109,7 @@ function CardDisplaySettingsSection({
 
   return (
     <SettingsSection title="Card display">
+      <CardDisplayPreview cardDisplay={card} theme={theme} />
       <SettingsCard>
         <SettingsSwitch
           label="Project icon"
@@ -230,7 +234,9 @@ function ReadySettingsForm({
 
   return (
     <View style={{ gap: 16 }}>
-      {layoutSettings ? <CardDisplaySettingsSection layoutSettings={layoutSettings} /> : null}
+      {layoutSettings ? (
+        <CardDisplaySettingsSection layoutSettings={layoutSettings} theme={theme} />
+      ) : null}
 
       <SettingsSection title="GitHub connection">
         <SettingsCard>

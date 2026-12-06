@@ -1,4 +1,4 @@
-import type { PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
+import type { PluginTheme, PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
 import {
   useWorkspace,
   type PluginSidebarViewProps,
@@ -717,6 +717,363 @@ export function WorkspaceRow({
           </Text>
         </Pressable>
       ) : null}
+    </View>
+  );
+}
+
+interface PreviewSampleCard {
+  readonly id: string;
+  readonly projectDisplayName: string;
+  readonly hostLabel: string;
+  readonly title: string;
+  readonly branch: string;
+  readonly indicator: WorkspaceIndicator;
+  readonly workingDurationLabel?: string;
+  readonly relativeAgeLabel?: string;
+  readonly pr?: WorkspacePrSummary;
+  readonly diffStat?: { readonly additions: number; readonly deletions: number };
+}
+
+const PREVIEW_SAMPLE_CARDS: ReadonlyArray<PreviewSampleCard> = [
+  {
+    id: "done",
+    projectDisplayName: "paseo",
+    hostLabel: "dev-server",
+    title: "Add card display preview to settings",
+    branch: "feat/card-display-preview",
+    indicator: "attention",
+    pr: {
+      number: 1284,
+      url: "https://github.com/example/paseo/pull/1284",
+      state: "OPEN",
+      isDraft: false,
+      isMerged: false,
+      checksState: "passed",
+      reviewDecision: "approved",
+      repoOwner: "example",
+      repoName: "paseo",
+      isManualOverride: false,
+    },
+    diffStat: { additions: 184, deletions: 42 },
+  },
+  {
+    id: "working",
+    projectDisplayName: "mesh-llm",
+    hostLabel: "dev-server",
+    title: "Refactor streaming response parser",
+    branch: "fix/stream-parser-backoff",
+    indicator: "running",
+    workingDurationLabel: "3m",
+    pr: {
+      number: 3265,
+      url: "https://github.com/example/mesh-llm/pull/3265",
+      state: "OPEN",
+      isDraft: false,
+      isMerged: false,
+      checksState: "running",
+      reviewDecision: null,
+      repoOwner: "example",
+      repoName: "mesh-llm",
+      isManualOverride: false,
+    },
+    diffStat: { additions: 412, deletions: 89 },
+  },
+  {
+    id: "resting",
+    projectDisplayName: "paseo",
+    hostLabel: "dev-server",
+    title: "Update release notes for plugin API",
+    branch: "docs/plugin-release-notes",
+    indicator: "done",
+    relativeAgeLabel: "1d",
+  },
+];
+
+/**
+ * Live sidebar card preview used in Settings so toggling any Card display
+ * option immediately shows the exact resulting layout and visual hierarchy.
+ */
+export function CardDisplayPreview({
+  cardDisplay,
+  theme,
+}: {
+  readonly cardDisplay: CardDisplaySettings;
+  readonly theme: PluginTheme;
+}) {
+  const { colors } = theme;
+
+  return (
+    <View style={{ gap: 6 }}>
+      <Text
+        style={{
+          color: colors.foregroundMuted,
+          fontSize: 11,
+          fontWeight: "600",
+          letterSpacing: 0.4,
+          textTransform: "uppercase",
+        }}
+      >
+        Live preview
+      </Text>
+      <View
+        style={{
+          maxWidth: 320,
+          width: "100%",
+          backgroundColor: colors.surface0,
+          borderWidth: 1,
+          borderColor: colors.border,
+          borderRadius: 10,
+          paddingVertical: 6,
+          paddingHorizontal: 2,
+          gap: 2,
+        }}
+      >
+        {PREVIEW_SAMPLE_CARDS.map((sample) => {
+          const shouldRecede =
+            cardDisplay.recedeWorkingRows &&
+            shouldRecedeWorkspace({
+              indicator: sample.indicator,
+              isWoke: false,
+              isSelected: false,
+            });
+          const rowOpacity = shouldRecede && sample.indicator === "running" ? 0.7 : 1;
+
+          const topStatus = cardDisplay.showStatusBadge
+            ? sample.indicator === "running"
+              ? { icon: "CircleDashed", label: "Working", color: colors.accent, showDuration: true }
+              : sample.indicator === "attention"
+                ? { icon: "CircleCheck", label: "Done", color: colors.statusSuccess, showDuration: false }
+                : null
+            : null;
+          const ageLabel = cardDisplay.showRelativeAge ? (sample.relativeAgeLabel ?? null) : null;
+          const visibleProjectName = cardDisplay.showProjectName ? sample.projectDisplayName : null;
+          const visibleHostLabel = cardDisplay.showHostLabel ? sample.hostLabel : null;
+          const hasHeaderLeft =
+            cardDisplay.showProjectIcon || Boolean(visibleProjectName) || Boolean(visibleHostLabel);
+          const hasHeaderRight = Boolean(topStatus) || Boolean(ageLabel);
+          const showHeaderRow = hasHeaderLeft || hasHeaderRight;
+
+          const visibleBranch = cardDisplay.showBranch ? sample.branch : null;
+          const visiblePr = cardDisplay.showPullRequest ? (sample.pr ?? null) : null;
+          const prVisual = visiblePr ? prIconAndColor(visiblePr, colors) : null;
+          const checks =
+            visiblePr && cardDisplay.showPrChecks ? checksMeta(visiblePr.checksState, colors) : null;
+          const visibleDiffStat = cardDisplay.showDiffStat ? (sample.diffStat ?? null) : null;
+          const hasBottomMeta =
+            Boolean(visibleBranch) || Boolean(visiblePr) || Boolean(visibleDiffStat);
+
+          return (
+            <View
+              key={sample.id}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 7,
+                marginHorizontal: 4,
+                marginVertical: 1,
+                borderRadius: 6,
+                backgroundColor: "transparent",
+                opacity: rowOpacity,
+              }}
+            >
+              {showHeaderRow ? (
+                <View style={headerLineStyle}>
+                  <View style={headerLeftPressStyle}>
+                    {cardDisplay.showProjectIcon ? (
+                      <View style={fixedIconWrapStyle}>
+                        <View
+                          style={{
+                            width: 16,
+                            height: 16,
+                            borderRadius: 4,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            backgroundColor: colors.surface2,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                          }}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: colors.foregroundMuted,
+                              fontSize: 8,
+                              fontWeight: "700",
+                              lineHeight: 10,
+                            }}
+                          >
+                            {projectInitials(sample.projectDisplayName)}
+                          </Text>
+                        </View>
+                      </View>
+                    ) : null}
+                    {visibleProjectName ? (
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: colors.foregroundMuted,
+                          fontSize: 11.5,
+                          lineHeight: 16,
+                          fontWeight: shouldRecede ? "400" : "500",
+                          flexShrink: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        {visibleProjectName}
+                      </Text>
+                    ) : null}
+                    {visibleHostLabel ? (
+                      <>
+                        {visibleProjectName ? (
+                          <Text
+                            style={{
+                              color: colors.foregroundMuted,
+                              fontSize: 11,
+                              lineHeight: 16,
+                              opacity: 0.6,
+                            }}
+                          >
+                            ·
+                          </Text>
+                        ) : null}
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: colors.foregroundMuted,
+                            fontSize: 11,
+                            lineHeight: 16,
+                            opacity: 0.75,
+                            flexShrink: 2,
+                            minWidth: 0,
+                          }}
+                        >
+                          {visibleHostLabel}
+                        </Text>
+                      </>
+                    ) : null}
+                  </View>
+
+                  <View style={trailingMetaStyle}>
+                    {topStatus ? (
+                      <View style={statusPillStyle}>
+                        <Icon name={topStatus.icon} size={13} color={topStatus.color} />
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: topStatus.color,
+                            fontSize: 11.5,
+                            lineHeight: 16,
+                            fontWeight: "500",
+                          }}
+                        >
+                          {topStatus.label}
+                        </Text>
+                        {topStatus.showDuration &&
+                        cardDisplay.showWorkingDuration &&
+                        sample.workingDurationLabel ? (
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: topStatus.color,
+                              fontSize: 11.5,
+                              lineHeight: 16,
+                              fontWeight: "500",
+                            }}
+                          >
+                            {sample.workingDurationLabel}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : ageLabel ? (
+                      <Text
+                        numberOfLines={1}
+                        style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}
+                      >
+                        {ageLabel}
+                      </Text>
+                    ) : null}
+                  </View>
+                </View>
+              ) : null}
+
+              <View style={showHeaderRow ? titleRowStyle : titleRowCompactStyle}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: shouldRecede ? colors.foregroundMuted : colors.foreground,
+                    fontSize: 13,
+                    lineHeight: 18,
+                    fontWeight: shouldRecede ? "400" : "500",
+                    flex: 1,
+                    minWidth: 0,
+                  }}
+                >
+                  {sample.title}
+                </Text>
+              </View>
+
+              {hasBottomMeta ? (
+                <View style={bottomMetaLineStyle}>
+                  {visibleBranch ? (
+                    <View style={branchItemStyle}>
+                      <View style={fixedIconWrapStyle}>
+                        <Icon name="GitBranch" size={11} color={colors.foregroundMuted} />
+                      </View>
+                      <Text
+                        numberOfLines={1}
+                        ellipsizeMode="tail"
+                        style={{
+                          color: colors.foregroundMuted,
+                          fontSize: 11,
+                          lineHeight: 15,
+                          opacity: 0.85,
+                          flexShrink: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        {visibleBranch}
+                      </Text>
+                    </View>
+                  ) : (
+                    <View style={{ flex: 1 }} />
+                  )}
+
+                  <View style={bottomMetaRightStyle}>
+                    {visiblePr && prVisual ? (
+                      <View style={metaItemStyle}>
+                        <Icon name={prVisual.icon} size={12} color={prVisual.color} />
+                        <Text
+                          numberOfLines={1}
+                          style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
+                        >
+                          #{visiblePr.number}
+                          {prVisual.suffix}
+                        </Text>
+                        {checks ? <Icon name={checks.icon} size={11} color={checks.color} /> : null}
+                        {cardDisplay.showPrChecks &&
+                        visiblePr.reviewDecision === "approved" &&
+                        visiblePr.state === "OPEN" ? (
+                          <Icon name="Check" size={11} color={colors.statusSuccess} />
+                        ) : null}
+                      </View>
+                    ) : null}
+
+                    {visibleDiffStat ? (
+                      <View style={diffStatStyle}>
+                        <Text style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15 }}>
+                          +{visibleDiffStat.additions}
+                        </Text>
+                        <Text style={{ color: colors.statusDanger, fontSize: 11, lineHeight: 15 }}>
+                          -{visibleDiffStat.deletions}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                </View>
+              ) : null}
+            </View>
+          );
+        })}
+      </View>
     </View>
   );
 }
