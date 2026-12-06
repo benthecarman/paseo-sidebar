@@ -328,12 +328,13 @@ function InboxSidebarBody({
     return () => clearTimeout(handle);
   }, [workingHold.nextExpiryMs]);
 
-  // Working shelf is always enabled below Active.
+  // No separate Working shelf: working workspaces stay in place in Active/Pinned
+  // and visually recede until they need attention.
   const buckets = useMemo(
     () =>
       classifyWorkspaces(snapshots, {
         nowMs,
-        showWorkingShelf: true,
+        showWorkingShelf: false,
         wakeOnAgentAttention: hostValues.wakeOnAgentAttention,
         heldWorkingKeys: workingHold.heldKeys,
       }),
@@ -449,11 +450,16 @@ function InboxSidebarBody({
   const menuPr = menuEntry ? readWorkspacePr(menuEntry.snapshot.metadata) : null;
   const menuDetectedTarget = menuEntry ? resolveEffectiveGitHubTarget(menuEntry.state, menuPr) : null;
 
-  const menuSectionList = menuEntry?.section === "pinned" ? buckets.pinned : [];
+  const menuSectionList =
+    menuEntry?.section === "pinned"
+      ? buckets.pinned
+      : menuEntry?.section === "active"
+        ? buckets.active
+        : [];
   const menuIndex = menuEntry
     ? menuSectionList.findIndex((item) => item.snapshot.ref.key === menuEntry.snapshot.ref.key)
     : -1;
-  const canReorderMenuSection = menuEntry?.section === "pinned";
+  const canReorderMenuSection = menuEntry?.section === "pinned" || menuEntry?.section === "active";
 
   const visibleSettled = buckets.settled.slice(0, settledLimit);
   const remainingSettled = buckets.settled.length - visibleSettled.length;
@@ -540,24 +546,7 @@ function InboxSidebarBody({
           </Text>
         ) : null}
 
-        {/* 3. Working (always below Active, collapsible) */}
-        {buckets.working.length > 0 ? (
-          <View style={{ marginTop: 8 }}>
-            <ShelfHeader
-              title="Working"
-              count={buckets.working.length}
-              collapsed={layoutValues.collapsedShelves.working}
-              color={colors.accent}
-              theme={view.theme}
-              onPress={() => toggleShelf("working")}
-            />
-            {layoutValues.collapsedShelves.working
-              ? null
-              : buckets.working.map((item) => renderRow(item, "working"))}
-          </View>
-        ) : null}
-
-        {/* 4. Snoozed (collapsible shelf) */}
+        {/* 3. Snoozed (collapsible shelf) */}
         {buckets.snoozed.length > 0 ? (
           <View style={{ marginTop: 8 }}>
             <ShelfHeader
@@ -574,7 +563,7 @@ function InboxSidebarBody({
           </View>
         ) : null}
 
-        {/* 5. Settled (collapsible, paged shelf) */}
+        {/* 4. Settled (collapsible, paged shelf) */}
         {buckets.settled.length > 0 ? (
           <View style={{ marginTop: 8 }}>
             <ShelfHeader
@@ -680,15 +669,21 @@ function InboxSidebarBody({
           );
         }}
         onMoveUp={() => {
-          if (!menuEntry || menuEntry.section !== "pinned") return;
+          if (!menuEntry || (menuEntry.section !== "pinned" && menuEntry.section !== "active")) {
+            return;
+          }
+          const reorderSection = menuEntry.section;
           void runAction(() =>
-            moveWorkspaceInSection(paseo, menuSectionList, "pinned", menuIndex, -1),
+            moveWorkspaceInSection(paseo, menuSectionList, reorderSection, menuIndex, -1),
           );
         }}
         onMoveDown={() => {
-          if (!menuEntry || menuEntry.section !== "pinned") return;
+          if (!menuEntry || (menuEntry.section !== "pinned" && menuEntry.section !== "active")) {
+            return;
+          }
+          const reorderSection = menuEntry.section;
           void runAction(() =>
-            moveWorkspaceInSection(paseo, menuSectionList, "pinned", menuIndex, 1),
+            moveWorkspaceInSection(paseo, menuSectionList, reorderSection, menuIndex, 1),
           );
         }}
         onSnoozeGitHubQuick={() => {

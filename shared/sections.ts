@@ -1,4 +1,4 @@
-import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import type { PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
 import {
   readSidebarState,
   readWorkspaceSnooze,
@@ -8,6 +8,39 @@ import {
 import { isEffectivelySnoozed } from "./snooze";
 
 export type SidebarSection = "pinned" | "active" | "working" | "snoozed" | "settled";
+
+/**
+ * Background work and already-read ready rows recede visually so rows needing
+ * a human (unread completions, input requests, failures, freshly woken, or selected)
+ * stand out.
+ */
+export function shouldRecedeWorkspace(input: {
+  readonly indicator: WorkspaceIndicator;
+  readonly isWoke: boolean;
+  readonly isSelected: boolean;
+}): boolean {
+  if (input.isSelected || input.indicator === "needs_input" || input.indicator === "failed") {
+    return false;
+  }
+  if (input.indicator === "running") {
+    return true;
+  }
+  if (input.indicator === "attention") {
+    return false;
+  }
+  return !input.isWoke;
+}
+
+/**
+ * Compact elapsed duration shown next to "Working" (e.g. "42s", "3m", "1h 5m").
+ */
+export function formatWorkingDuration(elapsedMs: number): string {
+  const seconds = Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs / 1000)) : 0;
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
 
 export interface ClassifiedWorkspace {
   readonly snapshot: PluginWorkspaceSnapshot;
@@ -116,11 +149,21 @@ export function compareActive(
 
   const keyCmp = compareOrderKeyAsc(a.state.activeOrderKey, b.state.activeOrderKey);
   if (keyCmp !== 0) return keyCmp;
-  const createdCmp = compareTimestampsDesc(
-    parseIsoMs(a.snapshot.createdAt) || parseIsoMs(a.snapshot.statusEnteredAt),
-    parseIsoMs(b.snapshot.createdAt) || parseIsoMs(b.snapshot.statusEnteredAt),
+  const aAnchor = Math.max(
+    parseIsoMs(a.snapshot.createdAt),
+    parseIsoMs(a.state.unsettledAt),
+    parseIsoMs(a.state.woke?.at),
   );
-  if (createdCmp !== 0) return createdCmp;
+  const bAnchor = Math.max(
+    parseIsoMs(b.snapshot.createdAt),
+    parseIsoMs(b.state.unsettledAt),
+    parseIsoMs(b.state.woke?.at),
+  );
+  const anchorCmp = compareTimestampsDesc(
+    aAnchor || parseIsoMs(a.snapshot.statusEnteredAt),
+    bAnchor || parseIsoMs(b.snapshot.statusEnteredAt),
+  );
+  if (anchorCmp !== 0) return anchorCmp;
   return compareFallbackIdentity(a.snapshot, b.snapshot);
 }
 

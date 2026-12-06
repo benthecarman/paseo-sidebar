@@ -20,7 +20,9 @@ import {
 import {
   classifyWorkspaces,
   computeReorderAssignments,
+  formatWorkingDuration,
   resolveWorkspaceSection,
+  shouldRecedeWorkspace,
 } from "../shared/sections";
 import { DEFAULT_HOST_SETTINGS } from "../shared/settings";
 import {
@@ -831,5 +833,26 @@ describe("Title regeneration provider selection & output cleanup", () => {
     expect(sanitizeGeneratedTitle("# - Clean up watcher state...")).toBe("Clean up watcher state");
     expect(sanitizeGeneratedTitle("   \n  ")).toBeNull();
     expect(sanitizeGeneratedTitle("a".repeat(100))?.length).toBe(80);
+  });
+});
+
+describe("Row recession & working duration formatting", () => {
+  it("recedes unselected working and read-done rows while keeping attention/input/failed/woke prominent", () => {
+    expect(shouldRecedeWorkspace({ indicator: "running", isWoke: false, isSelected: false })).toBe(true);
+    expect(shouldRecedeWorkspace({ indicator: "running", isWoke: true, isSelected: false })).toBe(true);
+    expect(shouldRecedeWorkspace({ indicator: "running", isWoke: false, isSelected: true })).toBe(false);
+    expect(shouldRecedeWorkspace({ indicator: "done", isWoke: false, isSelected: false })).toBe(true);
+    expect(shouldRecedeWorkspace({ indicator: "done", isWoke: true, isSelected: false })).toBe(false);
+    expect(shouldRecedeWorkspace({ indicator: "attention", isWoke: false, isSelected: false })).toBe(false);
+    expect(shouldRecedeWorkspace({ indicator: "needs_input", isWoke: false, isSelected: false })).toBe(false);
+    expect(shouldRecedeWorkspace({ indicator: "failed", isWoke: false, isSelected: false })).toBe(false);
+  });
+
+  it("formats elapsed working duration cleanly in seconds, minutes, and hours", () => {
+    expect(formatWorkingDuration(0)).toBe("0s");
+    expect(formatWorkingDuration(42_900)).toBe("42s");
+    expect(formatWorkingDuration(60_000)).toBe("1m");
+    expect(formatWorkingDuration(5 * 60_000 + 20_000)).toBe("5m");
+    expect(formatWorkingDuration(75 * 60_000)).toBe("1h 15m");
   });
 });

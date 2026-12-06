@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Text, type TextStyle } from "react-native";
 import type { WorkspaceSnooze } from "../shared/metadata";
+import { formatWorkingDuration } from "../shared/sections";
 import { formatRelativeAge, formatSnoozeBadge } from "../shared/snooze";
 
 declare function setInterval(handler: () => void, timeoutMs: number): unknown;
@@ -54,6 +55,38 @@ export function RelativeAgeText({
   return (
     <Text numberOfLines={1} style={style}>
       {formatRelativeAge(isoTimestamp, nowMs)}
+    </Text>
+  );
+}
+
+/**
+ * Isolated leaf <Text> component for live working duration ("12s", "3m", "1h 5m").
+ * Ticks every second under 1 minute, then every 15 seconds, without re-rendering the row.
+ */
+export function WorkingDurationText({
+  startedAt,
+  style,
+}: {
+  readonly startedAt: string | null;
+  readonly style: TextStyle;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const startMs = startedAt ? Date.parse(startedAt) : Number.NaN;
+  const elapsedMs = Number.isFinite(startMs) ? Math.max(0, nowMs - startMs) : 0;
+  const isUnderMinute = elapsedMs < 60_000;
+
+  useEffect(() => {
+    if (!Number.isFinite(startMs)) return;
+    const intervalMs = isUnderMinute ? 1_000 : 15_000;
+    const handle = setInterval(() => setNowMs(Date.now()), intervalMs);
+    return () => clearInterval(handle);
+  }, [startMs, isUnderMinute]);
+
+  if (!Number.isFinite(startMs)) return null;
+
+  return (
+    <Text numberOfLines={1} style={style}>
+      {formatWorkingDuration(elapsedMs)}
     </Text>
   );
 }

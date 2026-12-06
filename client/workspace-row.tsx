@@ -14,8 +14,8 @@ import {
   type ProjectIconPayload,
   type WorkspacePrSummary,
 } from "../shared/metadata";
-import type { SidebarSection } from "../shared/sections";
-import { RelativeAgeText, SnoozeBadgeText } from "./time-labels";
+import { shouldRecedeWorkspace, type SidebarSection } from "../shared/sections";
+import { RelativeAgeText, SnoozeBadgeText, WorkingDurationText } from "./time-labels";
 import {
   extractPressAnchor,
   openExternal,
@@ -31,25 +31,6 @@ function projectInitials(displayName: string): string {
   if (words.length === 0) return "?";
   if (words.length === 1) return words[0]!.slice(0, 2).toUpperCase();
   return `${words[0]![0] ?? ""}${words[1]![0] ?? ""}`.toUpperCase();
-}
-
-function indicatorColor(
-  indicator: WorkspaceIndicator,
-  colors: PluginSidebarViewProps["theme"]["colors"],
-): string {
-  switch (indicator) {
-    case "needs_input":
-      return colors.statusWarning;
-    case "failed":
-      return colors.statusDanger;
-    case "attention":
-      return colors.statusSuccess;
-    case "running":
-      return colors.accent;
-    case "done":
-    default:
-      return colors.foregroundMuted;
-  }
 }
 
 function prIconAndColor(
@@ -86,8 +67,12 @@ function checksMeta(
 
 const selectRowData = (workspace: PluginWorkspaceSnapshot) => ({
   title: workspace.title ?? workspace.name,
+  branch: workspace.branch,
   indicator: workspace.indicator,
   indicatorLabel: workspace.indicatorLabel,
+  statusEnteredAt: workspace.statusEnteredAt,
+  lastPromptAt: workspace.lastPromptAt,
+  createdAt: workspace.createdAt,
   diffStat: workspace.diffStat,
   pinnedAt: workspace.pinnedAt,
   projectDisplayName: workspace.projectDisplayName,
@@ -160,46 +145,273 @@ export function WorkspaceRow({
     [handleOpenMenu],
   );
 
-  const rowContainerStyle = useMemo(
-    () => ({
-      paddingHorizontal: 10,
-      paddingVertical: 6,
-      marginHorizontal: 4,
-      borderRadius: 6,
-      backgroundColor: isSelected ? colors.surface2 : hovered ? colors.surface1 : "transparent",
-      opacity: section === "settled" ? 0.78 : 1,
-    }),
-    [isSelected, hovered, colors.surface2, colors.surface1, section],
-  );
-
   if (!row || !state) return null;
 
   const effectiveIndicator: WorkspaceIndicator =
     heldWorking && (row.indicator === "done" || row.indicator === "attention")
       ? "running"
       : row.indicator;
-  const dotColor = indicatorColor(effectiveIndicator, colors);
-  const showStatusCornerDot = effectiveIndicator !== "done";
-  const rowBgColor = isSelected ? colors.surface2 : hovered ? colors.surface1 : colors.surface0;
+
+  const woke = section !== "snoozed" && section !== "settled" ? state.woke : null;
+  const isWoke = woke !== null;
+  const isSlim = section === "snoozed" || section === "settled";
+  const snoozeHasError = snooze?.github?.status === "error";
   const showQuickActions = !compact && hovered;
   const hasDiffStat =
     row.diffStat !== null && (row.diffStat.additions > 0 || row.diffStat.deletions > 0);
-  const woke = state.woke;
-  const snoozeHasError = snooze?.github?.status === "error";
 
-  // Build flat Paseo-native meta row items separated by "·" (project name always first).
+  const regenMs = state.regenerateTitleRequestedAt
+    ? Date.parse(state.regenerateTitleRequestedAt)
+    : Number.NaN;
+  const isRegeneratingTitle = Number.isFinite(regenMs) && Date.now() - regenMs < 90_000;
+
+  const shouldRecede = shouldRecedeWorkspace({
+    indicator: effectiveIndicator,
+    isWoke,
+    isSelected,
+  });
+
+  // Row recession: working rows fade to ~70% at rest (restoring on hover),
+  // and settled rows dim gently until hovered.
+  const rowOpacity = hovered
+    ? 1
+    : section === "settled"
+      ? 0.72
+      : shouldRecede && effectiveIndicator === "running"
+        ? 0.7
+        : 1;
+
+  const rowContainerStyle = {
+    paddingHorizontal: 10,
+    paddingVertical: isSlim ? 6 : 7,
+    marginHorizontal: 4,
+    marginVertical: isSlim ? 0 : 1,
+    borderRadius: 6,
+    backgroundColor: isSelected ? colors.surface2 : hovered ? colors.surface1 : "transparent",
+    opacity: rowOpacity,
+  } as const;
+
+  const projectIconElement = (
+    <View
+      style={{
+        width: 16,
+        height: 16,
+        borderRadius: 4,
+        alignItems: "center",
+        justifyContent: "center",
+        overflow: "hidden",
+        backgroundColor: projectIcon ? "transparent" : colors.surface2,
+        borderWidth: projectIcon ? 0 : 1,
+        borderColor: colors.border,
+        opacity: isSlim && !isSelected && !hovered ? 0.45 : 1,
+      }}
+    >
+      {projectIcon?.kind === "svg" ? (
+        <Icon icon={{ svg: projectIcon.svg }} size={14} color={colors.foreground} />
+      ) : projectIcon?.kind === "image" ? (
+        <Image
+          source={{ uri: projectIcon.dataUri }}
+          style={{ width: 15, height: 15, borderRadius: 3 }}
+          resizeMode="contain"
+        />
+      ) : (
+        <Text
+          numberOfLines={1}
+          style={{
+            color: colors.foregroundMuted,
+            fontSize: 8,
+            fontWeight: "700",
+            lineHeight: 10,
+          }}
+        >
+          {projectInitials(row.projectDisplayName || row.title)}
+        </Text>
+      )}
+    </View>
+  );
+
+  // ── Slim row for Snoozed & Settled shelves ──
+  if (isSlim) {
+    return (
+      <View {...webProps} style={rowContainerStyle}>
+        <View style={slimRowLineStyle}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={row.title}
+            onPress={handleOpen}
+            onLongPress={() => handleOpenMenu(null)}
+            style={slimPressAreaStyle}
+          >
+            {projectIconElement}
+            <Text
+              numberOfLines={1}
+              style={{
+                color: isSelected || hovered ? colors.foreground : colors.foregroundMuted,
+                fontSize: 13,
+                lineHeight: 18,
+                fontWeight: isSelected ? "500" : "400",
+                opacity: isRegeneratingTitle ? 0.55 : 1,
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
+              {row.title}
+            </Text>
+          </Pressable>
+
+          {pr && !showQuickActions ? (
+            <Pressable
+              accessibilityRole="link"
+              accessibilityLabel={`Open pull request #${pr.number}`}
+              onPress={handleOpenPr}
+              style={metaItemStyle}
+            >
+              <Icon
+                name={prIconAndColor(pr, colors).icon}
+                size={12}
+                color={prIconAndColor(pr, colors).color}
+              />
+              <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+                #{pr.number}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {showQuickActions ? (
+            <View style={quickActionsStyle}>
+              {section === "snoozed" ? (
+                <ActionIconButton
+                  icon="Bell"
+                  label={`Wake ${row.title}`}
+                  color={colors.accent}
+                  hoverBg={colors.surface2}
+                  onPress={handleWake}
+                />
+              ) : (
+                <ActionIconButton
+                  icon="RotateCcw"
+                  label={`Un-settle ${row.title}`}
+                  color={colors.foregroundMuted}
+                  hoverBg={colors.surface2}
+                  onPress={handleUnsettle}
+                />
+              )}
+              <ActionIconButton
+                icon="MoreHorizontal"
+                label={`Actions for ${row.title}`}
+                color={colors.foregroundMuted}
+                hoverBg={colors.surface2}
+                onPress={handleOpenMenuFromPress}
+              />
+            </View>
+          ) : (
+            <View style={trailingMetaStyle}>
+              {section === "snoozed" && snooze ? (
+                <View style={metaItemStyle}>
+                  <Icon
+                    name={snoozeHasError ? "AlertTriangle" : snooze.mode === "time" ? "Clock" : "BellOff"}
+                    size={11}
+                    color={snoozeHasError ? colors.statusWarning : colors.accent}
+                  />
+                  <SnoozeBadgeText
+                    snooze={snooze}
+                    style={{
+                      color: snoozeHasError ? colors.statusWarning : colors.accent,
+                      fontSize: 11,
+                      lineHeight: 15,
+                    }}
+                  />
+                </View>
+              ) : section === "settled" && state.settledAt ? (
+                <RelativeAgeText
+                  isoTimestamp={state.settledAt}
+                  style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
+                />
+              ) : null}
+              {compact ? (
+                <ActionIconButton
+                  icon="MoreHorizontal"
+                  label={`Actions for ${row.title}`}
+                  color={colors.foregroundMuted}
+                  hoverBg={colors.surface2}
+                  onPress={handleOpenMenuFromPress}
+                />
+              ) : null}
+            </View>
+          )}
+        </View>
+
+        {section === "snoozed" && snoozeHasError && snooze?.github?.lastError ? (
+          <Pressable accessibilityRole="button" onPress={handleOpenMenuFromPress} style={subLineStyle}>
+            <Text
+              numberOfLines={1}
+              style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
+            >
+              {snooze.github.lastError}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  }
+
+  // ── Card row for Pinned & Active ──
+  const topStatus: {
+    readonly icon: string;
+    readonly label: string;
+    readonly color: string;
+    readonly showDuration?: boolean;
+  } | null =
+    effectiveIndicator === "running"
+      ? {
+          icon: "CircleDashed",
+          label: "Working",
+          color: colors.accent,
+          showDuration: true,
+        }
+      : effectiveIndicator === "needs_input"
+        ? {
+            icon: "MessageCircleQuestion",
+            label: "Input",
+            color: colors.statusWarning,
+          }
+        : effectiveIndicator === "failed"
+          ? {
+              icon: "CircleAlert",
+              label: "Failed",
+              color: colors.statusDanger,
+            }
+          : isWoke
+            ? {
+                icon: "AlarmClock",
+                label: "Woke",
+                color: colors.statusWarning,
+              }
+            : effectiveIndicator === "attention"
+              ? {
+                  icon: "CircleCheck",
+                  label: "Done",
+                  color: colors.statusSuccess,
+                }
+              : null;
+
+  const restingAgeIso = row.statusEnteredAt ?? row.lastPromptAt ?? row.createdAt;
+  const workingStartedAt = row.statusEnteredAt ?? row.lastPromptAt ?? row.createdAt;
+
+  // Bottom meta items (branch, PR + checks + review, or issue, plus host label if multi-host).
   const metaNodes: Array<{ readonly key: string; readonly node: ReactNode }> = [];
 
-  if (row.projectDisplayName) {
+  if (row.branch) {
     metaNodes.push({
-      key: "project",
+      key: "branch",
       node: (
-        <Pressable accessibilityRole="button" onPress={handleOpen} style={{ flexShrink: 1, minWidth: 0 }}>
+        <Pressable accessibilityRole="button" onPress={handleOpen} style={branchItemStyle}>
+          <Icon name="GitBranch" size={11} color={colors.foregroundMuted} />
           <Text
             numberOfLines={1}
-            style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
+            style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
           >
-            {row.projectDisplayName}
+            {row.branch}
           </Text>
         </Pressable>
       ),
@@ -219,7 +431,7 @@ export function WorkspaceRow({
         >
           <Icon name={prVisual.icon} size={12} color={prVisual.color} />
           <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-            {pr.number}
+            #{pr.number}
             {prVisual.suffix}
           </Text>
         </Pressable>
@@ -283,29 +495,6 @@ export function WorkspaceRow({
     });
   }
 
-  if (section === "snoozed" && snooze) {
-    metaNodes.push({
-      key: "snooze",
-      node: (
-        <Pressable accessibilityRole="button" onPress={handleOpen} style={metaItemStyle}>
-          <Icon
-            name={snoozeHasError ? "AlertTriangle" : snooze.mode === "time" ? "Clock" : "BellOff"}
-            size={11}
-            color={snoozeHasError ? colors.statusWarning : colors.accent}
-          />
-          <SnoozeBadgeText
-            snooze={snooze}
-            style={{
-              color: snoozeHasError ? colors.statusWarning : colors.accent,
-              fontSize: 11,
-              lineHeight: 15,
-            }}
-          />
-        </Pressable>
-      ),
-    });
-  }
-
   if (hostLabel) {
     metaNodes.push({
       key: "host",
@@ -321,119 +510,53 @@ export function WorkspaceRow({
 
   return (
     <View {...webProps} style={rowContainerStyle}>
-      {/* Line 1: clickable left area + SIBLING trailing action slot (never nested Pressables!) */}
-      <View style={titleLineStyle}>
+      {/* Line 1: Project icon + project name + Pin + SIBLING top-right status / hover actions */}
+      <View style={headerLineStyle}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`${row.title}${row.indicatorLabel ? `, ${row.indicatorLabel}` : ""}`}
+          accessibilityLabel={`${row.title}${topStatus ? `, ${topStatus.label}` : ""}${row.projectDisplayName ? `, ${row.projectDisplayName}` : ""}`}
           onPress={handleOpen}
           onLongPress={() => handleOpenMenu(null)}
-          style={titlePressAreaStyle}
+          style={headerLeftPressStyle}
         >
-          <View style={projectIconSlotStyle}>
-            <View
+          {projectIconElement}
+          {row.projectDisplayName ? (
+            <Text
+              numberOfLines={1}
               style={{
-                width: 18,
-                height: 18,
-                borderRadius: 4,
-                alignItems: "center",
-                justifyContent: "center",
-                overflow: "hidden",
-                backgroundColor: projectIcon ? "transparent" : colors.surface2,
-                borderWidth: projectIcon ? 0 : 1,
-                borderColor: colors.border,
+                color: colors.foregroundMuted,
+                fontSize: 11.5,
+                lineHeight: 16,
+                fontWeight: shouldRecede ? "400" : "500",
+                flexShrink: 1,
+                minWidth: 0,
               }}
             >
-              {projectIcon?.kind === "svg" ? (
-                <Icon icon={{ svg: projectIcon.svg }} size={16} color={colors.foreground} />
-              ) : projectIcon?.kind === "image" ? (
-                <Image
-                  source={{ uri: projectIcon.dataUri }}
-                  style={{ width: 16, height: 16, borderRadius: 3 }}
-                  resizeMode="contain"
-                />
-              ) : (
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color: colors.foregroundMuted,
-                    fontSize: 9,
-                    fontWeight: "700",
-                    lineHeight: 11,
-                  }}
-                >
-                  {projectInitials(row.projectDisplayName || row.title)}
-                </Text>
-              )}
-            </View>
-            {showStatusCornerDot ? (
-              <View
-                style={{
-                  position: "absolute",
-                  right: -3,
-                  bottom: -3,
-                  width: 9,
-                  height: 9,
-                  borderRadius: 5,
-                  backgroundColor: dotColor,
-                  borderWidth: 1.5,
-                  borderColor: rowBgColor,
-                }}
-              />
-            ) : null}
-          </View>
-          <Text
-            numberOfLines={1}
-            style={{
-              color: colors.foreground,
-              fontSize: 13,
-              lineHeight: 18,
-              fontWeight: isSelected || woke ? "600" : "400",
-              flex: 1,
-              minWidth: 0,
-            }}
-          >
-            {row.title}
-          </Text>
+              {row.projectDisplayName}
+            </Text>
+          ) : null}
+          {section === "pinned" ? (
+            <Icon name="Pin" size={11} color={colors.foregroundMuted} />
+          ) : null}
         </Pressable>
 
-        {/* Sibling trailing slot: action buttons press independently without fighting the row */}
+        {/* Sibling right slot: status label at rest, swaps to hover actions on hover */}
         {showQuickActions ? (
           <View style={quickActionsStyle}>
-            {section === "snoozed" ? (
-              <ActionIconButton
-                icon="Bell"
-                label={`Wake ${row.title}`}
-                color={colors.accent}
-                hoverBg={colors.surface2}
-                onPress={handleWake}
-              />
-            ) : section === "settled" ? (
-              <ActionIconButton
-                icon="RotateCcw"
-                label={`Un-settle ${row.title}`}
-                color={colors.foregroundMuted}
-                hoverBg={colors.surface2}
-                onPress={handleUnsettle}
-              />
-            ) : (
-              <>
-                <ActionIconButton
-                  icon="BellOff"
-                  label={`Snooze ${row.title}`}
-                  color={colors.foregroundMuted}
-                  hoverBg={colors.surface2}
-                  onPress={handleSnooze}
-                />
-                <ActionIconButton
-                  icon="CheckCheck"
-                  label={`Settle ${row.title}`}
-                  color={colors.foregroundMuted}
-                  hoverBg={colors.surface2}
-                  onPress={handleSettle}
-                />
-              </>
-            )}
+            <ActionIconButton
+              icon="BellOff"
+              label={`Snooze ${row.title}`}
+              color={colors.foregroundMuted}
+              hoverBg={colors.surface2}
+              onPress={handleSnooze}
+            />
+            <ActionIconButton
+              icon="CheckCheck"
+              label={`Settle ${row.title}`}
+              color={colors.foregroundMuted}
+              hoverBg={colors.surface2}
+              onPress={handleSettle}
+            />
             <ActionIconButton
               icon="MoreHorizontal"
               label={`Actions for ${row.title}`}
@@ -444,23 +567,37 @@ export function WorkspaceRow({
           </View>
         ) : (
           <View style={trailingMetaStyle}>
-            {section === "pinned" ? (
-              <Icon name="Pin" size={11} color={colors.foregroundMuted} />
-            ) : null}
-            {section === "settled" && state.settledAt ? (
-              <RelativeAgeText
-                isoTimestamp={state.settledAt}
-                style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
-              />
-            ) : hasDiffStat && row.diffStat ? (
-              <Pressable accessibilityRole="button" onPress={handleOpen} style={diffStatStyle}>
-                <Text style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15 }}>
-                  +{row.diffStat.additions}
+            {topStatus ? (
+              <Pressable accessibilityRole="button" onPress={handleOpen} style={statusPillStyle}>
+                <Icon name={topStatus.icon} size={13} color={topStatus.color} />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: topStatus.color,
+                    fontSize: 11.5,
+                    lineHeight: 16,
+                    fontWeight: "500",
+                  }}
+                >
+                  {topStatus.label}
                 </Text>
-                <Text style={{ color: colors.statusDanger, fontSize: 11, lineHeight: 15 }}>
-                  -{row.diffStat.deletions}
-                </Text>
+                {topStatus.showDuration ? (
+                  <WorkingDurationText
+                    startedAt={workingStartedAt}
+                    style={{
+                      color: topStatus.color,
+                      fontSize: 11.5,
+                      lineHeight: 16,
+                      fontWeight: "500",
+                    }}
+                  />
+                ) : null}
               </Pressable>
+            ) : restingAgeIso ? (
+              <RelativeAgeText
+                isoTimestamp={restingAgeIso}
+                style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}
+              />
             ) : null}
             {compact ? (
               <ActionIconButton
@@ -475,41 +612,64 @@ export function WorkspaceRow({
         )}
       </View>
 
-      {/* Line 2: Paseo native-style flat meta line (project name always visible first) */}
-      {metaNodes.length > 0 ? (
-        <View style={metaLineStyle}>
-          {metaNodes.map((item, idx) => (
-            <Fragment key={item.key}>
-              {idx > 0 ? (
-                <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>·</Text>
-              ) : null}
-              {item.node}
-            </Fragment>
-          ))}
+      {/* Line 2: Full-width workspace title */}
+      <Pressable
+        accessibilityRole="button"
+        onPress={handleOpen}
+        onLongPress={() => handleOpenMenu(null)}
+        style={titleRowStyle}
+      >
+        <Text
+          numberOfLines={1}
+          style={{
+            color: shouldRecede && !hovered ? colors.foregroundMuted : colors.foreground,
+            fontSize: 13,
+            lineHeight: 18,
+            fontWeight: shouldRecede ? "400" : "500",
+            opacity: isRegeneratingTitle ? 0.55 : 1,
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
+          {row.title}
+        </Text>
+      </Pressable>
+
+      {/* Line 3: Bottom meta (branch · PR · checks · review · host) + right-aligned diffstat */}
+      {metaNodes.length > 0 || hasDiffStat ? (
+        <View style={bottomMetaLineStyle}>
+          <View style={metaLeftGroupStyle}>
+            {metaNodes.map((item, idx) => (
+              <Fragment key={item.key}>
+                {idx > 0 ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>·</Text>
+                ) : null}
+                {item.node}
+              </Fragment>
+            ))}
+          </View>
+          {hasDiffStat && row.diffStat ? (
+            <Pressable accessibilityRole="button" onPress={handleOpen} style={diffStatStyle}>
+              <Text style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15 }}>
+                +{row.diffStat.additions}
+              </Text>
+              <Text style={{ color: colors.statusDanger, fontSize: 11, lineHeight: 15 }}>
+                -{row.diffStat.deletions}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
 
       {/* Woke reason line (only while freshly woken & unvisited) */}
-      {woke && section !== "snoozed" && section !== "settled" ? (
+      {woke ? (
         <Pressable accessibilityRole="button" onPress={handleOpen} style={wokeLineStyle}>
-          <Icon name="Bell" size={11} color={colors.accent} />
-          <Text
-            numberOfLines={1}
-            style={{ color: colors.accent, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
-          >
-            {woke.summary}
-          </Text>
-        </Pressable>
-      ) : null}
-
-      {/* GitHub snooze error detail when expanded in Snoozed */}
-      {section === "snoozed" && snoozeHasError && snooze?.github?.lastError ? (
-        <Pressable accessibilityRole="button" onPress={handleOpenMenuFromPress} style={wokeLineStyle}>
+          <Icon name="Bell" size={11} color={colors.statusWarning} />
           <Text
             numberOfLines={1}
             style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
           >
-            {snooze.github.lastError}
+            {woke.summary}
           </Text>
         </Pressable>
       ) : null}
@@ -546,15 +706,58 @@ function ActionIconButton({
   );
 }
 
-const titleLineStyle = {
+const headerLineStyle = {
   flexDirection: "row",
   alignItems: "center",
-  minHeight: 20,
+  minHeight: 18,
+  gap: 6,
 } as const;
 
-const titlePressAreaStyle = {
+const headerLeftPressStyle = {
   flexDirection: "row",
   alignItems: "center",
+  gap: 6,
+  flex: 1,
+  minWidth: 0,
+} as const;
+
+const titleRowStyle = {
+  flexDirection: "row",
+  alignItems: "center",
+  marginTop: 3,
+  minWidth: 0,
+} as const;
+
+const bottomMetaLineStyle = {
+  flexDirection: "row",
+  alignItems: "center",
+  justifyContent: "space-between",
+  gap: 8,
+  marginTop: 3,
+  minWidth: 0,
+} as const;
+
+const metaLeftGroupStyle = {
+  flexDirection: "row",
+  alignItems: "center",
+  flexWrap: "nowrap",
+  gap: 5,
+  flex: 1,
+  minWidth: 0,
+  overflow: "hidden",
+} as const;
+
+const slimRowLineStyle = {
+  flexDirection: "row",
+  alignItems: "center",
+  minHeight: 22,
+  gap: 8,
+} as const;
+
+const slimPressAreaStyle = {
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 8,
   flex: 1,
   minWidth: 0,
 } as const;
@@ -563,7 +766,14 @@ const trailingMetaStyle = {
   flexDirection: "row",
   alignItems: "center",
   gap: 6,
-  marginLeft: 8,
+  marginLeft: 6,
+  flexShrink: 0,
+} as const;
+
+const statusPillStyle = {
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 4,
   flexShrink: 0,
 } as const;
 
@@ -571,6 +781,7 @@ const diffStatStyle = {
   flexDirection: "row",
   alignItems: "center",
   gap: 4,
+  flexShrink: 0,
 } as const;
 
 const quickActionsStyle = {
@@ -582,25 +793,15 @@ const quickActionsStyle = {
 } as const;
 
 const iconButtonStyle = {
-  padding: 4,
+  padding: 3,
   borderRadius: 4,
 } as const;
 
-const projectIconSlotStyle = {
-  width: 18,
-  height: 18,
-  marginRight: 8,
-  flexShrink: 0,
-  position: "relative",
-} as const;
-
-const metaLineStyle = {
+const branchItemStyle = {
   flexDirection: "row",
   alignItems: "center",
-  flexWrap: "nowrap",
-  gap: 5,
-  paddingLeft: 26,
-  marginTop: 2,
+  gap: 3,
+  flexShrink: 1,
   minWidth: 0,
 } as const;
 
@@ -611,11 +812,19 @@ const metaItemStyle = {
   flexShrink: 0,
 } as const;
 
+const subLineStyle = {
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 4,
+  paddingLeft: 24,
+  marginTop: 2,
+  minWidth: 0,
+} as const;
+
 const wokeLineStyle = {
   flexDirection: "row",
   alignItems: "center",
   gap: 4,
-  paddingLeft: 26,
-  marginTop: 2,
+  marginTop: 3,
   minWidth: 0,
 } as const;
