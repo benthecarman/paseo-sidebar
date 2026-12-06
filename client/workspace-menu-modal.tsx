@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Modal as RNModal, Text, View } from "react-native";
 import type {
   GitHubTarget,
@@ -100,6 +100,7 @@ export function WorkspaceMenuModal({
   const [submenuHeight, setSubmenuHeight] = useState(210);
   const [snoozeRowTop, setSnoozeRowTop] = useState(32);
   const [snoozeSubmenuOpen, setSnoozeSubmenuOpen] = useState(false);
+  const renameInputRef = useRef<ComponentRef<typeof TextInput>>(null);
 
   useEffect(() => {
     if (open) {
@@ -109,6 +110,35 @@ export function WorkspaceMenuModal({
       setSnoozeSubmenuOpen(false);
     }
   }, [open, workspaceTitle]);
+
+  useEffect(() => {
+    if (!open || !renaming) return;
+    const focusAndSelect = () => {
+      const input = renameInputRef.current;
+      if (!input) return;
+      input.focus();
+      if (Platform.OS === "web") {
+        (input as unknown as { select?: () => void }).select?.();
+      }
+    };
+    const first = setTimeout(focusAndSelect, 50);
+    const retry = setTimeout(() => {
+      const input = renameInputRef.current;
+      if (input && !input.isFocused?.()) {
+        focusAndSelect();
+      }
+    }, 180);
+    return () => {
+      clearTimeout(first);
+      clearTimeout(retry);
+    };
+  }, [open, renaming]);
+
+  const submitRename = useCallback(async () => {
+    const trimmed = titleDraft.trim();
+    await onRename(trimmed.length > 0 ? trimmed : null);
+    onOpenChange(false);
+  }, [onOpenChange, onRename, titleDraft]);
 
   const close = useCallback(() => onOpenChange(false), [onOpenChange]);
   const useFloatingMenu = open && !renaming && !compact && Platform.OS === "web" && anchor !== null;
@@ -465,9 +495,15 @@ export function WorkspaceMenuModal({
               Rename workspace (leave empty to reset to branch name):
             </Text>
             <TextInput
+              ref={renameInputRef}
               value={titleDraft}
               onChangeText={setTitleDraft}
               autoFocus
+              selectTextOnFocus
+              returnKeyType="done"
+              onSubmitEditing={() => {
+                void submitRename();
+              }}
               style={{
                 color: colors.foreground,
                 backgroundColor: colors.surface1,
@@ -498,10 +534,8 @@ export function WorkspaceMenuModal({
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                onPress={async () => {
-                  const trimmed = titleDraft.trim();
-                  await onRename(trimmed.length > 0 ? trimmed : null);
-                  onOpenChange(false);
+                onPress={() => {
+                  void submitRename();
                 }}
                 style={{
                   paddingHorizontal: 14,
