@@ -28,6 +28,7 @@ import {
   sidebarLayoutSettings,
 } from "../shared/settings";
 import { nextSnoozeWakeMs } from "../shared/snooze";
+import { reconcileWorkingHolds, type WorkingHoldEntry } from "../shared/working-hold";
 import { LinkGitHubModal } from "./link-github-modal";
 import { SnoozeModal } from "./snooze-modal";
 import {
@@ -282,6 +283,30 @@ function InboxSidebarBody({
     return false;
   }, [snapshots]);
 
+  // Short exit-hold when leaving "running" so subagent-to-parent handoffs don't flash
+  // a workspace out of Working into Active and right back into Working.
+  const holdEntriesRef = useRef<ReadonlyMap<string, WorkingHoldEntry>>(new Map());
+  const [holdTick, setHoldTick] = useState(0);
+
+  const workingHold = useMemo(() => {
+    // Include holdTick so expiry timers trigger re-evaluation cleanly.
+    void holdTick;
+    const result = reconcileWorkingHolds(
+      holdEntriesRef.current,
+      snapshots.map((s) => ({ key: s.ref.key, indicator: s.indicator })),
+      Date.now(),
+    );
+    holdEntriesRef.current = result.entries;
+    return result;
+  }, [snapshots, holdTick]);
+
+  useEffect(() => {
+    if (workingHold.nextExpiryMs === null) return;
+    const delayMs = Math.max(50, workingHold.nextExpiryMs - Date.now() + 25);
+    const handle = setTimeout(() => setHoldTick((n) => n + 1), delayMs);
+    return () => clearTimeout(handle);
+  }, [workingHold.nextExpiryMs]);
+
   // Working shelf is always enabled below Active.
   const buckets = useMemo(
     () =>
@@ -289,8 +314,9 @@ function InboxSidebarBody({
         nowMs,
         showWorkingShelf: true,
         wakeOnAgentAttention: hostValues.wakeOnAgentAttention,
+        heldWorkingKeys: workingHold.heldKeys,
       }),
-    [snapshots, nowMs, hostValues.wakeOnAgentAttention],
+    [snapshots, nowMs, hostValues.wakeOnAgentAttention, workingHold.heldKeys],
   );
 
   // Zero-idle exact wake scheduler: only sets a single setTimeout aimed at the soonest snoozedUntil.
@@ -418,6 +444,7 @@ function InboxSidebarBody({
       section={section}
       hostLabel={showHostLabels ? (hostLabelsById.get(item.snapshot.hostId) ?? null) : null}
       projectIcon={projectIconByKey.get(`${item.snapshot.hostId}:${item.snapshot.projectId}`) ?? null}
+      heldWorking={workingHold.heldKeys.has(item.snapshot.ref.key)}
       view={view}
       callbacks={callbacks}
     />

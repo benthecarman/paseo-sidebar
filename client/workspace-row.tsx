@@ -103,6 +103,7 @@ export function WorkspaceRow({
   section,
   hostLabel,
   projectIcon,
+  heldWorking = false,
   view,
   callbacks,
 }: {
@@ -110,6 +111,7 @@ export function WorkspaceRow({
   readonly section: SidebarSection;
   readonly hostLabel: string | null;
   readonly projectIcon: ProjectIconPayload | null;
+  readonly heldWorking?: boolean;
   readonly view: PluginSidebarViewProps;
   readonly callbacks: WorkspaceRowCallbacks;
 }) {
@@ -157,8 +159,12 @@ export function WorkspaceRow({
 
   if (!row || !state) return null;
 
-  const dotColor = indicatorColor(row.indicator, colors);
-  const showStatusCornerDot = row.indicator !== "done";
+  const effectiveIndicator: WorkspaceIndicator =
+    heldWorking && (row.indicator === "done" || row.indicator === "attention")
+      ? "running"
+      : row.indicator;
+  const dotColor = indicatorColor(effectiveIndicator, colors);
+  const showStatusCornerDot = effectiveIndicator !== "done";
   const rowBgColor = isSelected ? colors.surface2 : hovered ? colors.surface1 : colors.surface0;
   const showQuickActions = !compact && hovered;
   const hasDiffStat =

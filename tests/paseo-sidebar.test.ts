@@ -46,6 +46,7 @@ import {
 } from "../server/github-watcher";
 import { deriveChecksState, normalizeRuntimePrSummary } from "../server/pr-sync";
 import { ProjectIconStore } from "../server/project-icons";
+import { reconcileWorkingHolds } from "../shared/working-hold";
 
 function makeWorkspace(
   id: string,
@@ -704,5 +705,53 @@ describe("ProjectIconStore", () => {
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Working shelf exit-hold hysteresis", () => {
+  it("holds a briefly-done workspace in Working across subagent handoffs and releases after hold window", () => {
+    const t0 = 100_000;
+    const step1 = reconcileWorkingHolds(new Map(), [{ key: "w1", indicator: "running" }], t0, 3_500);
+    expect(step1.heldKeys.has("w1")).toBe(false);
+
+    // Subagent finishes: workspace briefly drops to "done"
+    const step2 = reconcileWorkingHolds(step1.entries, [{ key: "w1", indicator: "done" }], t0 + 100, 3_500);
+    expect(step2.heldKeys.has("w1")).toBe(true);
+    expect(step2.nextExpiryMs).toBe(t0 + 3_600);
+
+    // Parent wakes up 500ms later: hold clears cleanly without ever leaving Working
+    const step3 = reconcileWorkingHolds(step2.entries, [{ key: "w1", indicator: "running" }], t0 + 600, 3_500);
+    expect(step3.heldKeys.has("w1")).toBe(false);
+    expect(step3.nextExpiryMs).toBeNull();
+
+    // Truly finishes: stays held for 3.5s, then releases to Active
+    const step4 = reconcileWorkingHolds(step3.entries, [{ key: "w1", indicator: "attention" }], t0 + 1_000, 3_500);
+    expect(step4.heldKeys.has("w1")).toBe(true);
+    const step5 = reconcileWorkingHolds(step4.entries, [{ key: "w1", indicator: "attention" }], t0 + 4_500, 3_500);
+    expect(step5.heldKeys.has("w1")).toBe(false);
+  });
+
+  it("releases immediately on needs_input or failed without waiting for hold", () => {
+    const t0 = 200_000;
+    const step1 = reconcileWorkingHolds(
+      new Map(),
+      [
+        { key: "w1", indicator: "running" },
+        { key: "w2", indicator: "running" },
+      ],
+      t0,
+      3_500,
+    );
+    const step2 = reconcileWorkingHolds(
+      step1.entries,
+      [
+        { key: "w1", indicator: "needs_input" },
+        { key: "w2", indicator: "failed" },
+      ],
+      t0 + 100,
+      3_500,
+    );
+    expect(step2.heldKeys.size).toBe(0);
+    expect(step2.nextExpiryMs).toBeNull();
   });
 });

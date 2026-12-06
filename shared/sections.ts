@@ -21,12 +21,15 @@ export function isWorkspaceVisible(snapshot: Pick<PluginWorkspaceSnapshot, "back
 }
 
 export function resolveWorkspaceSection(input: {
-  readonly snapshot: Pick<PluginWorkspaceSnapshot, "pinnedAt" | "indicator">;
+  readonly snapshot: Pick<PluginWorkspaceSnapshot, "pinnedAt" | "indicator"> & {
+    readonly ref?: { readonly key: string };
+  };
   readonly state: WorkspaceSidebarState;
   readonly snooze: WorkspaceSnooze | null;
   readonly nowMs: number;
   readonly showWorkingShelf: boolean;
   readonly wakeOnAgentAttention?: boolean;
+  readonly heldWorkingKeys?: ReadonlySet<string>;
 }): SidebarSection {
   if (
     isEffectivelySnoozed(input.snooze, {
@@ -39,7 +42,10 @@ export function resolveWorkspaceSection(input: {
   }
   if (input.state.settled) return "settled";
   if (input.snapshot.pinnedAt !== null) return "pinned";
-  if (input.showWorkingShelf && input.snapshot.indicator === "running") return "working";
+  const isRunningOrHeld =
+    input.snapshot.indicator === "running" ||
+    (input.snapshot.ref !== undefined && input.heldWorkingKeys?.has(input.snapshot.ref.key) === true);
+  if (input.showWorkingShelf && isRunningOrHeld) return "working";
   return "active";
 }
 
@@ -158,6 +164,7 @@ export function classifyWorkspaces(
     readonly nowMs: number;
     readonly showWorkingShelf: boolean;
     readonly wakeOnAgentAttention?: boolean;
+    readonly heldWorkingKeys?: ReadonlySet<string>;
   },
 ): Record<SidebarSection, ClassifiedWorkspace[]> {
   const buckets: Record<SidebarSection, ClassifiedWorkspace[]> = {
@@ -179,6 +186,7 @@ export function classifyWorkspaces(
       nowMs: options.nowMs,
       showWorkingShelf: options.showWorkingShelf,
       wakeOnAgentAttention: options.wakeOnAgentAttention,
+      heldWorkingKeys: options.heldWorkingKeys,
     });
     buckets[section].push({ snapshot, state, snooze, section });
   }
