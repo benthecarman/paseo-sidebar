@@ -5,7 +5,7 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { Fragment, useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Image, Pressable, Text, View } from "react-native";
 import {
   readSidebarState,
@@ -398,119 +398,18 @@ export function WorkspaceRow({
   const restingAgeIso = row.statusEnteredAt ?? row.lastPromptAt ?? row.createdAt;
   const workingStartedAt = row.statusEnteredAt ?? row.lastPromptAt ?? row.createdAt;
 
-  // Bottom meta items (branch, PR + checks + review, or issue, plus host label if multi-host).
-  const metaNodes: Array<{ readonly key: string; readonly node: ReactNode }> = [];
-
-  if (row.branch) {
-    metaNodes.push({
-      key: "branch",
-      node: (
-        <Pressable accessibilityRole="button" onPress={handleOpen} style={branchItemStyle}>
-          <Icon name="GitBranch" size={11} color={colors.foregroundMuted} />
-          <Text
-            numberOfLines={1}
-            style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, flexShrink: 1 }}
-          >
-            {row.branch}
-          </Text>
-        </Pressable>
-      ),
-    });
-  }
-
-  if (pr) {
-    const prVisual = prIconAndColor(pr, colors);
-    metaNodes.push({
-      key: "pr",
-      node: (
-        <Pressable
-          accessibilityRole="link"
-          accessibilityLabel={`Open pull request #${pr.number}`}
-          onPress={handleOpenPr}
-          style={metaItemStyle}
-        >
-          <Icon name={prVisual.icon} size={12} color={prVisual.color} />
-          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-            #{pr.number}
-            {prVisual.suffix}
-          </Text>
-        </Pressable>
-      ),
-    });
-
-    const checks = checksMeta(pr.checksState, colors);
-    if (checks) {
-      metaNodes.push({
-        key: "checks",
-        node: (
-          <Pressable accessibilityRole="button" onPress={handleOpen} style={metaItemStyle}>
-            <Icon name={checks.icon} size={12} color={checks.color} />
-            <Text numberOfLines={1} style={{ color: checks.color, fontSize: 11, lineHeight: 15 }}>
-              {checks.label}
-            </Text>
-          </Pressable>
-        ),
-      });
-    }
-
-    if (pr.reviewDecision === "changes_requested") {
-      metaNodes.push({
-        key: "review",
-        node: (
-          <Pressable accessibilityRole="button" onPress={handleOpen}>
-            <Text numberOfLines={1} style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15 }}>
-              changes requested
-            </Text>
-          </Pressable>
-        ),
-      });
-    } else if (pr.reviewDecision === "approved" && pr.state === "OPEN") {
-      metaNodes.push({
-        key: "review",
-        node: (
-          <Pressable accessibilityRole="button" onPress={handleOpen}>
-            <Text numberOfLines={1} style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15 }}>
-              approved
-            </Text>
-          </Pressable>
-        ),
-      });
-    }
-  } else if (state.githubTarget && state.githubTarget.kind === "issue") {
-    metaNodes.push({
-      key: "issue",
-      node: (
-        <Pressable
-          accessibilityRole="link"
-          accessibilityLabel={`Open issue #${state.githubTarget.number}`}
-          onPress={() => void openExternal(state.githubTarget!.url)}
-          style={metaItemStyle}
-        >
-          <Icon name="CircleDot" size={12} color={colors.statusSuccess} />
-          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-            #{state.githubTarget.number}
-          </Text>
-        </Pressable>
-      ),
-    });
-  }
-
-  if (hostLabel) {
-    metaNodes.push({
-      key: "host",
-      node: (
-        <Pressable accessibilityRole="button" onPress={handleOpen}>
-          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-            {hostLabel}
-          </Text>
-        </Pressable>
-      ),
-    });
-  }
+  // Bottom meta: branch (flexible, truncates cleanly) on the left; PR/issue + diffstat fixed on the right.
+  const prVisual = pr ? prIconAndColor(pr, colors) : null;
+  const checks = pr ? checksMeta(pr.checksState, colors) : null;
+  const hasBottomMeta =
+    Boolean(row.branch) ||
+    Boolean(pr) ||
+    Boolean(state.githubTarget && state.githubTarget.kind === "issue") ||
+    hasDiffStat;
 
   return (
     <View {...webProps} style={rowContainerStyle}>
-      {/* Line 1: Project icon + project name + Pin + SIBLING top-right status / hover actions */}
+      {/* Line 1: Project icon + project name (+ host in multi-host) + Pin + SIBLING top-right status / hover actions */}
       <View style={headerLineStyle}>
         <Pressable
           accessibilityRole="button"
@@ -519,7 +418,7 @@ export function WorkspaceRow({
           onLongPress={() => handleOpenMenu(null)}
           style={headerLeftPressStyle}
         >
-          {projectIconElement}
+          <View style={fixedIconWrapStyle}>{projectIconElement}</View>
           {row.projectDisplayName ? (
             <Text
               numberOfLines={1}
@@ -535,8 +434,32 @@ export function WorkspaceRow({
               {row.projectDisplayName}
             </Text>
           ) : null}
+          {hostLabel ? (
+            <>
+              {row.projectDisplayName ? (
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, opacity: 0.6 }}>
+                  ·
+                </Text>
+              ) : null}
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: 11,
+                  lineHeight: 16,
+                  opacity: 0.75,
+                  flexShrink: 2,
+                  minWidth: 0,
+                }}
+              >
+                {hostLabel}
+              </Text>
+            </>
+          ) : null}
           {section === "pinned" ? (
-            <Icon name="Pin" size={11} color={colors.foregroundMuted} />
+            <View style={fixedIconWrapStyle}>
+              <Icon name="Pin" size={11} color={colors.foregroundMuted} />
+            </View>
           ) : null}
         </Pressable>
 
@@ -635,29 +558,78 @@ export function WorkspaceRow({
         </Text>
       </Pressable>
 
-      {/* Line 3: Bottom meta (branch · PR · checks · review · host) + right-aligned diffstat */}
-      {metaNodes.length > 0 || hasDiffStat ? (
+      {/* Line 3: Branch (left, truncates cleanly) + PR/checks/review + diffstat (right, never squished) */}
+      {hasBottomMeta ? (
         <View style={bottomMetaLineStyle}>
-          <View style={metaLeftGroupStyle}>
-            {metaNodes.map((item, idx) => (
-              <Fragment key={item.key}>
-                {idx > 0 ? (
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>·</Text>
-                ) : null}
-                {item.node}
-              </Fragment>
-            ))}
-          </View>
-          {hasDiffStat && row.diffStat ? (
-            <Pressable accessibilityRole="button" onPress={handleOpen} style={diffStatStyle}>
-              <Text style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15 }}>
-                +{row.diffStat.additions}
-              </Text>
-              <Text style={{ color: colors.statusDanger, fontSize: 11, lineHeight: 15 }}>
-                -{row.diffStat.deletions}
+          {row.branch ? (
+            <Pressable accessibilityRole="button" onPress={handleOpen} style={branchItemStyle}>
+              <View style={fixedIconWrapStyle}>
+                <Icon name="GitBranch" size={11} color={colors.foregroundMuted} />
+              </View>
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: 11,
+                  lineHeight: 15,
+                  opacity: 0.85,
+                  flexShrink: 1,
+                  minWidth: 0,
+                }}
+              >
+                {row.branch}
               </Text>
             </Pressable>
-          ) : null}
+          ) : (
+            <View style={{ flex: 1 }} />
+          )}
+
+          <View style={bottomMetaRightStyle}>
+            {pr && prVisual ? (
+              <Pressable
+                accessibilityRole="link"
+                accessibilityLabel={`Open pull request #${pr.number}${checks ? `, checks ${checks.label}` : ""}`}
+                onPress={handleOpenPr}
+                style={metaItemStyle}
+              >
+                <Icon name={prVisual.icon} size={12} color={prVisual.color} />
+                <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+                  #{pr.number}
+                  {prVisual.suffix}
+                </Text>
+                {checks ? <Icon name={checks.icon} size={11} color={checks.color} /> : null}
+                {pr.reviewDecision === "changes_requested" ? (
+                  <Icon name="MessageSquareWarning" size={11} color={colors.statusWarning} />
+                ) : pr.reviewDecision === "approved" && pr.state === "OPEN" ? (
+                  <Icon name="Check" size={11} color={colors.statusSuccess} />
+                ) : null}
+              </Pressable>
+            ) : state.githubTarget && state.githubTarget.kind === "issue" ? (
+              <Pressable
+                accessibilityRole="link"
+                accessibilityLabel={`Open issue #${state.githubTarget.number}`}
+                onPress={() => void openExternal(state.githubTarget!.url)}
+                style={metaItemStyle}
+              >
+                <Icon name="CircleDot" size={12} color={colors.statusSuccess} />
+                <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+                  #{state.githubTarget.number}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {hasDiffStat && row.diffStat ? (
+              <Pressable accessibilityRole="button" onPress={handleOpen} style={diffStatStyle}>
+                <Text style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15 }}>
+                  +{row.diffStat.additions}
+                </Text>
+                <Text style={{ color: colors.statusDanger, fontSize: 11, lineHeight: 15 }}>
+                  -{row.diffStat.deletions}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         </View>
       ) : null}
 
@@ -737,14 +709,15 @@ const bottomMetaLineStyle = {
   minWidth: 0,
 } as const;
 
-const metaLeftGroupStyle = {
+const bottomMetaRightStyle = {
   flexDirection: "row",
   alignItems: "center",
-  flexWrap: "nowrap",
-  gap: 5,
-  flex: 1,
-  minWidth: 0,
-  overflow: "hidden",
+  gap: 8,
+  flexShrink: 0,
+} as const;
+
+const fixedIconWrapStyle = {
+  flexShrink: 0,
 } as const;
 
 const slimRowLineStyle = {
@@ -800,9 +773,10 @@ const iconButtonStyle = {
 const branchItemStyle = {
   flexDirection: "row",
   alignItems: "center",
-  gap: 3,
-  flexShrink: 1,
+  gap: 4,
+  flex: 1,
   minWidth: 0,
+  overflow: "hidden",
 } as const;
 
 const metaItemStyle = {
