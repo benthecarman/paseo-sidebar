@@ -727,6 +727,7 @@ const PASEO_FAVICON_SVG =
 interface PreviewSampleCard {
   readonly id: string;
   readonly projectDisplayName: string;
+  readonly usePaseoIcon?: boolean;
   readonly hostLabel: string;
   readonly title: string;
   readonly branch: string;
@@ -741,6 +742,7 @@ const PREVIEW_SAMPLE_CARDS: ReadonlyArray<PreviewSampleCard> = [
   {
     id: "done",
     projectDisplayName: "paseo",
+    usePaseoIcon: true,
     hostLabel: "dev-server",
     title: "Add card display preview to settings",
     branch: "feat/card-display-preview",
@@ -761,7 +763,7 @@ const PREVIEW_SAMPLE_CARDS: ReadonlyArray<PreviewSampleCard> = [
   },
   {
     id: "working",
-    projectDisplayName: "paseo",
+    projectDisplayName: "mesh-llm",
     hostLabel: "dev-server",
     title: "Refactor streaming response parser",
     branch: "fix/stream-parser-backoff",
@@ -769,14 +771,14 @@ const PREVIEW_SAMPLE_CARDS: ReadonlyArray<PreviewSampleCard> = [
     workingDurationLabel: "3m",
     pr: {
       number: 3265,
-      url: "https://github.com/example/paseo/pull/3265",
+      url: "https://github.com/example/mesh-llm/pull/3265",
       state: "OPEN",
       isDraft: false,
       isMerged: false,
       checksState: "running",
       reviewDecision: null,
       repoOwner: "example",
-      repoName: "paseo",
+      repoName: "mesh-llm",
       isManualOverride: false,
     },
     diffStat: { additions: 412, deletions: 89 },
@@ -784,6 +786,7 @@ const PREVIEW_SAMPLE_CARDS: ReadonlyArray<PreviewSampleCard> = [
   {
     id: "resting",
     projectDisplayName: "paseo",
+    usePaseoIcon: true,
     hostLabel: "dev-server",
     title: "Update release notes for plugin API",
     branch: "docs/plugin-release-notes",
@@ -891,9 +894,26 @@ export function CardDisplayPreview({
                             alignItems: "center",
                             justifyContent: "center",
                             overflow: "hidden",
+                            backgroundColor: sample.usePaseoIcon ? "transparent" : colors.surface2,
+                            borderWidth: sample.usePaseoIcon ? 0 : 1,
+                            borderColor: colors.border,
                           }}
                         >
-                          <Icon icon={{ svg: PASEO_FAVICON_SVG }} size={16} color={colors.foreground} />
+                          {sample.usePaseoIcon ? (
+                            <Icon icon={{ svg: PASEO_FAVICON_SVG }} size={16} color={colors.foreground} />
+                          ) : (
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                color: colors.foregroundMuted,
+                                fontSize: 8,
+                                fontWeight: "700",
+                                lineHeight: 10,
+                              }}
+                            >
+                              {projectInitials(sample.projectDisplayName)}
+                            </Text>
+                          )}
                         </View>
                       </View>
                     ) : null}
