@@ -668,9 +668,7 @@ export function WorkspaceRow({
                 {visibleBranch}
               </Text>
             </Pressable>
-          ) : (
-            <View style={{ flex: 1 }} />
-          )}
+          ) : null}
 
           <View style={bottomMetaRightStyle}>
             {visiblePr && prVisual ? (
@@ -1086,9 +1084,7 @@ export function CardDisplayPreview({
                         {visibleBranch}
                       </Text>
                     </View>
-                  ) : (
-                    <View style={{ flex: 1 }} />
-                  )}
+                  ) : null}
 
                   <View style={bottomMetaRightStyle}>
                     {visiblePr && prVisual ? (
@@ -1207,7 +1203,7 @@ const inlineTitlePressStyle = {
 const bottomMetaLineStyle = {
   flexDirection: "row",
   alignItems: "center",
-  justifyContent: "space-between",
+  justifyContent: "flex-start",
   gap: 8,
   marginTop: 3,
   minWidth: 0,
