@@ -42,6 +42,7 @@ import {
 } from "./github-watcher";
 import { normalizeRuntimePrSummary } from "./pr-sync";
 import { ProjectIconStore } from "./project-icons";
+import { generateWorkspaceTitle } from "./title-generator";
 import { cancelTimer, logError, scheduleTimer, type TimerHandle } from "./runtime-globals";
 
 const MAX_TIMER_SLEEP_MS = 60 * 60_000;
@@ -52,6 +53,8 @@ export class WorkspaceMonitor {
   private readonly workspaces = new Map<string, PaseoWorkspace>();
   private readonly probeMemory = new Map<string, ProbeMemoryState>();
   private readonly lastCheckRequestHandled = new Map<string, string>();
+  private readonly lastTitleRegenHandled = new Map<string, string>();
+  private readonly titleRegenInFlight = new Set<string>();
   private readonly branchResolver = new BranchPrResolver();
   private readonly projectIconStore = new ProjectIconStore();
 
@@ -175,6 +178,7 @@ export class WorkspaceMonitor {
     this.workspaces.delete(workspaceId);
     this.probeMemory.delete(workspaceId);
     this.lastCheckRequestHandled.delete(workspaceId);
+    this.lastTitleRegenHandled.delete(workspaceId);
     this.branchResolver.clearForWorkspace(workspaceId);
     if (removed) {
       void this.syncProjectIconForProject(removed.projectId);
@@ -192,6 +196,26 @@ export class WorkspaceMonitor {
 
     void this.syncWorkspacePrMetadata(workspace);
     void this.syncProjectIconForProject(workspace.projectId);
+
+    const state = readSidebarState(workspace.metadata);
+    if (
+      state.regenerateTitleRequestedAt &&
+      this.lastTitleRegenHandled.get(workspace.id) !== state.regenerateTitleRequestedAt &&
+      !this.titleRegenInFlight.has(workspace.id)
+    ) {
+      this.lastTitleRegenHandled.set(workspace.id, state.regenerateTitleRequestedAt);
+      const requestedMs = Date.parse(state.regenerateTitleRequestedAt);
+      if (!Number.isFinite(requestedMs) || Date.now() - requestedMs > 120_000) {
+        void this.safeSetMetadata(workspace.id, {
+          [STATE_META_KEY]: {
+            ...state,
+            regenerateTitleRequestedAt: null,
+          } satisfies WorkspaceSidebarState,
+        });
+      } else {
+        void this.handleRegenerateTitle(workspace.id, state.regenerateTitleRequestedAt);
+      }
+    }
 
     const snooze = readWorkspaceSnooze(workspace.metadata);
     if (!snooze || !snooze.github) {
@@ -799,6 +823,61 @@ export class WorkspaceMonitor {
       [SNOOZE_META_KEY]: null,
       [STATE_META_KEY]: nextState,
     });
+  }
+
+  private async handleRegenerateTitle(workspaceId: string, requestedAt: string): Promise<void> {
+    if (this.disposed || this.titleRegenInFlight.has(workspaceId)) return;
+    const workspace = this.workspaces.get(workspaceId);
+    if (!workspace) return;
+
+    this.titleRegenInFlight.add(workspaceId);
+    try {
+      const result = await generateWorkspaceTitle(this.paseo, workspace);
+      if (this.disposed) return;
+
+      const latestWorkspace = this.workspaces.get(workspaceId) ?? workspace;
+      const latestState = readSidebarState(latestWorkspace.metadata);
+
+      if ("title" in result) {
+        await this.paseo.workspaces.ref(workspaceId).setTitle(result.title);
+        await this.safeSetMetadata(workspaceId, {
+          [STATE_META_KEY]: {
+            ...latestState,
+            regenerateTitleRequestedAt:
+              latestState.regenerateTitleRequestedAt === requestedAt
+                ? null
+                : latestState.regenerateTitleRequestedAt,
+            regenerateTitleError: null,
+          } satisfies WorkspaceSidebarState,
+        });
+      } else {
+        await this.safeSetMetadata(workspaceId, {
+          [STATE_META_KEY]: {
+            ...latestState,
+            regenerateTitleRequestedAt:
+              latestState.regenerateTitleRequestedAt === requestedAt
+                ? null
+                : latestState.regenerateTitleRequestedAt,
+            regenerateTitleError: result.error,
+          } satisfies WorkspaceSidebarState,
+        });
+      }
+    } catch (error) {
+      logError(`Unexpected error regenerating title for ${workspaceId}`, error);
+      const latestWorkspace = this.workspaces.get(workspaceId);
+      if (latestWorkspace) {
+        const latestState = readSidebarState(latestWorkspace.metadata);
+        await this.safeSetMetadata(workspaceId, {
+          [STATE_META_KEY]: {
+            ...latestState,
+            regenerateTitleRequestedAt: null,
+            regenerateTitleError: error instanceof Error ? error.message : String(error),
+          } satisfies WorkspaceSidebarState,
+        });
+      }
+    } finally {
+      this.titleRegenInFlight.delete(workspaceId);
+    }
   }
 
   private async safeSetMetadata(

@@ -9,6 +9,7 @@ import {
 import { InboxSidebarSettingsScreen } from "./client/settings-screen";
 import { InboxSidebarView } from "./client/sidebar-view";
 import {
+  requestRegenerateTitle,
   settleWorkspace,
   snoozeWorkspaceGitHub,
   togglePinWorkspace,
@@ -121,7 +122,19 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeRegenerateTitleCmd = client.addCommandCenterItem({
+    id: "regenerate-title",
+    title: "Regenerate workspace title",
+    icon: "Sparkles",
+    context: "workspace",
+    async onSelect({ paseo, workspace }) {
+      const state = readSidebarState(workspace.metadata);
+      await requestRegenerateTitle(paseo, workspace.ref, state);
+    },
+  });
+
   return () => {
+    removeRegenerateTitleCmd();
     removeTogglePinCmd();
     removeToggleSettleCmd();
     removeWakeCmd();

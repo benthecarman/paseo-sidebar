@@ -53,6 +53,7 @@ export function WorkspaceMenuModal({
   onToggleAutoSettle,
   onOpenLinkModal,
   onRename,
+  onRegenerateTitle,
   onCopyBranch,
   onCopyPath,
   onArchive,
@@ -87,6 +88,7 @@ export function WorkspaceMenuModal({
   readonly onToggleAutoSettle: () => void;
   readonly onOpenLinkModal: () => void;
   readonly onRename: (nextTitle: string | null) => Promise<void>;
+  readonly onRegenerateTitle: () => void;
   readonly onCopyBranch: () => void;
   readonly onCopyPath: () => void;
   readonly onArchive: () => void;
@@ -150,6 +152,11 @@ export function WorkspaceMenuModal({
   const ghSnoozeLabel = detectedTarget
     ? `Until GitHub activity (#${detectedTarget.number})`
     : "Until GitHub activity";
+
+  const regenMs = state.regenerateTitleRequestedAt
+    ? Date.parse(state.regenerateTitleRequestedAt)
+    : Number.NaN;
+  const isRegeneratingTitle = Number.isFinite(regenMs) && Date.now() - regenMs < 90_000;
 
   const menuItems = (
     <View style={{ gap: 1 }}>
@@ -258,6 +265,15 @@ export function WorkspaceMenuModal({
         theme={theme}
         onHoverIn={closeSubmenu}
         onPress={() => setRenaming(true)}
+      />
+
+      <MenuItem
+        icon="Sparkles"
+        label={isRegeneratingTitle ? "Regenerating title…" : "Regenerate title"}
+        disabled={isRegeneratingTitle}
+        theme={theme}
+        onHoverIn={closeSubmenu}
+        onPress={runAndClose(onRegenerateTitle)}
       />
 
       {branch ? (
@@ -513,6 +529,7 @@ function MenuItem({
   label,
   chevron,
   active,
+  disabled,
   color,
   theme,
   onHoverIn,
@@ -522,6 +539,7 @@ function MenuItem({
   readonly label: string;
   readonly chevron?: boolean;
   readonly active?: boolean;
+  readonly disabled?: boolean;
   readonly color?: string;
   readonly theme: PluginTheme;
   readonly onHoverIn?: () => void;
@@ -536,11 +554,12 @@ function MenuItem({
       }),
     [onHoverIn],
   );
-  const ink = color ?? theme.colors.foreground;
+  const ink = disabled ? theme.colors.foregroundMuted : (color ?? theme.colors.foreground);
 
   return (
     <Pressable
       accessibilityRole="button"
+      disabled={disabled}
       onPress={onPress}
       {...hoverProps}
       style={({ pressed }) => ({
@@ -550,7 +569,8 @@ function MenuItem({
         paddingHorizontal: 8,
         paddingVertical: 6,
         borderRadius: 5,
-        backgroundColor: pressed || hovered || active ? theme.colors.surface2 : "transparent",
+        opacity: disabled ? 0.6 : 1,
+        backgroundColor: !disabled && (pressed || hovered || active) ? theme.colors.surface2 : "transparent",
       })}
     >
       <Icon name={icon} size={13} color={ink} />

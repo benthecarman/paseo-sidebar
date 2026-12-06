@@ -250,6 +250,20 @@ export async function togglePinWorkspace(
   };
 }
 
+export async function requestRegenerateTitle(
+  paseo: PluginPaseoApi,
+  ref: WorkspaceRef,
+  state: WorkspaceSidebarState,
+): Promise<void> {
+  await writeMeta(paseo, ref, {
+    [STATE_META_KEY]: {
+      ...state,
+      regenerateTitleRequestedAt: new Date().toISOString(),
+      regenerateTitleError: null,
+    } satisfies WorkspaceSidebarState,
+  });
+}
+
 export async function toggleAutoSettleWorkspace(
   paseo: PluginPaseoApi,
   ref: WorkspaceRef,

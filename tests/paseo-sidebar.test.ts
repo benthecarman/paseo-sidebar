@@ -46,6 +46,11 @@ import {
 } from "../server/github-watcher";
 import { deriveChecksState, normalizeRuntimePrSummary } from "../server/pr-sync";
 import { ProjectIconStore } from "../server/project-icons";
+import {
+  resolveTitleGenerationCandidates,
+  sanitizeGeneratedTitle,
+  type ProviderSnapshotLike,
+} from "../server/title-generator";
 import { reconcileWorkingHolds } from "../shared/working-hold";
 
 function makeWorkspace(
@@ -753,5 +758,78 @@ describe("Working shelf exit-hold hysteresis", () => {
     );
     expect(step2.heldKeys.size).toBe(0);
     expect(step2.nextExpiryMs).toBeNull();
+  });
+});
+
+describe("Title regeneration provider selection & output cleanup", () => {
+  const sampleProviders: ProviderSnapshotLike[] = [
+    {
+      provider: "claude",
+      enabled: true,
+      models: [
+        { id: "claude-sonnet-4-6", isDefault: true },
+        { id: "claude-haiku-4-5" },
+      ],
+    },
+    {
+      provider: "codex",
+      enabled: true,
+      models: [
+        { id: "gpt-5.4", isDefault: true },
+        { id: "gpt-5.4-mini" },
+      ],
+    },
+    {
+      provider: "disabled-prov",
+      enabled: false,
+      models: [{ id: "disabled-haiku" }],
+    },
+  ];
+
+  it("honors manual metadataGeneration.providers order and skips disabled providers", () => {
+    const candidates = resolveTitleGenerationCandidates({
+      metadataGeneration: {
+        providers: [
+          { provider: "disabled-prov", model: "disabled-haiku" },
+          { provider: "codex", model: "gpt-5.4-mini", thinkingOptionId: "low" },
+          { provider: "claude" },
+          { provider: "codex", model: "gpt-5.4-mini", thinkingOptionId: "low" },
+        ],
+      },
+      providers: sampleProviders,
+      fallbackSelection: { provider: "claude", model: "claude-sonnet-4-6" },
+    });
+
+    expect(candidates).toEqual([
+      { provider: "codex", model: "gpt-5.4-mini", thinkingOptionId: "low" },
+      { provider: "claude", model: "claude-sonnet-4-6" },
+    ]);
+  });
+
+  it("uses Paseo automatic defaults order then primary agent fallback when config is empty", () => {
+    const candidates = resolveTitleGenerationCandidates({
+      metadataGeneration: { providers: [] },
+      providers: sampleProviders,
+      fallbackSelection: { provider: "codex", model: "gpt-5.4" },
+    });
+
+    expect(candidates).toEqual([
+      { provider: "claude", model: "claude-haiku-4-5" },
+      { provider: "codex", model: "gpt-5.4-mini", thinkingOptionId: "low" },
+      { provider: "codex", model: "gpt-5.4" },
+    ]);
+  });
+
+  it("sanitizes quotes, code fences, JSON payloads, markdown prefixes, and trailing periods", () => {
+    expect(sanitizeGeneratedTitle('  "Refactor PR #2638 specs."  ')).toBe("Refactor PR #2638 specs");
+    expect(sanitizeGeneratedTitle('```json\n{"title": "Fix sidebar snooze flyout"}\n```')).toBe(
+      "Fix sidebar snooze flyout",
+    );
+    expect(sanitizeGeneratedTitle("Title: **Add regenerate title**\nExtra explanation")).toBe(
+      "Add regenerate title",
+    );
+    expect(sanitizeGeneratedTitle("# - Clean up watcher state...")).toBe("Clean up watcher state");
+    expect(sanitizeGeneratedTitle("   \n  ")).toBeNull();
+    expect(sanitizeGeneratedTitle("a".repeat(100))?.length).toBe(80);
   });
 });

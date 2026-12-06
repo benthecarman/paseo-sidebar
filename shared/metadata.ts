@@ -78,6 +78,8 @@ export const WorkspaceSidebarStateSchema = z.object({
   activeOrderKey: z.string().nullable().default(null),
   woke: WokeInfoSchema.nullable().default(null),
   githubTarget: GitHubTargetSchema.nullable().default(null),
+  regenerateTitleRequestedAt: z.string().nullable().default(null),
+  regenerateTitleError: z.string().nullable().default(null),
 });
 export type WorkspaceSidebarState = z.infer<typeof WorkspaceSidebarStateSchema>;
 
@@ -91,6 +93,8 @@ export const DEFAULT_SIDEBAR_STATE: WorkspaceSidebarState = {
   activeOrderKey: null,
   woke: null,
   githubTarget: null,
+  regenerateTitleRequestedAt: null,
+  regenerateTitleError: null,
 };
 
 export const GitHubSnoozeSchema = z.object({

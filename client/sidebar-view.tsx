@@ -35,6 +35,7 @@ import {
   clearWorkspaceWoke,
   moveWorkspaceInSection,
   requestImmediateGitHubCheck,
+  requestRegenerateTitle,
   setManualGitHubTarget,
   settleWorkspace,
   snoozeWorkspaceGitHub,
@@ -808,6 +809,13 @@ function InboxSidebarBody({
           await runAction(async () => {
             await paseo.workspaces.ref(menuEntry.snapshot.ref).setTitle(nextTitle);
             toast.show(nextTitle ? `Renamed to "${nextTitle}"` : "Reset title to branch name");
+          });
+        }}
+        onRegenerateTitle={() => {
+          if (!menuEntry) return;
+          void runAction(async () => {
+            await requestRegenerateTitle(paseo, menuEntry.snapshot.ref, menuEntry.state);
+            toast.show("Regenerating workspace title…");
           });
         }}
         onCopyBranch={() => {
