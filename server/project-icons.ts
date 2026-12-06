@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile, stat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import type { ProjectIconPayload } from "../shared/metadata";
@@ -97,8 +97,28 @@ async function maybeShrinkRasterFile(filePath: string, originalBuf: Buffer): Pro
       return resized;
     }
   } catch {
-    // magick not installed or unsupported input; fall back to original bytes.
+    // magick not installed or unsupported input; try macOS sips fallback next.
   }
+
+  let tempDir: string | null = null;
+  try {
+    tempDir = await mkdtemp(join(tmpdir(), "paseo-sidebar-icon-"));
+    const outPath = join(tempDir, "icon.png");
+    await execCommand("sips", ["-s", "format", "png", "-Z", "48", filePath, "--out", outPath], {
+      timeout: 5_000,
+    });
+    const resized = await readFile(outPath);
+    if (resized.length > 0 && resized.length < originalBuf.length && detectImageMime(resized) === "image/png") {
+      return resized;
+    }
+  } catch {
+    // sips unavailable (non-macOS) or unsupported input; fall back to original bytes.
+  } finally {
+    if (tempDir) {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   return originalBuf;
 }
 

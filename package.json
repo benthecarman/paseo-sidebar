@@ -2,7 +2,14 @@
   "name": "paseo-sidebar",
   "private": true,
   "version": "0.1.0",
+  "description": "Inbox-style sidebar with Pinned, Active, Snoozed (until GitHub activity), Settled, and Hidden shelves, customizable rows, and title regeneration.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/benthecarman/paseo-sidebar.git"
+  },
   "files": [
+    "LICENSE",
     "paseo-plugin.json",
     "OVERVIEW.md",
     "OVERVIEW.*.md",
