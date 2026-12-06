@@ -3,7 +3,6 @@ import {
   DEFAULT_GITHUB_TRIGGERS,
   readSidebarState,
   readWorkspacePr,
-  readWorkspaceSnooze,
   resolveEffectiveGitHubTarget,
 } from "./shared/metadata";
 import { InboxSidebarSettingsScreen } from "./client/settings-screen";
@@ -42,7 +41,6 @@ export default function contribute(client: PluginClientContext) {
     context: "workspace",
     async onSelect({ paseo, workspace }) {
       const state = readSidebarState(workspace.metadata);
-      const snooze = readWorkspaceSnooze(workspace.metadata);
       const pr = readWorkspacePr(workspace.metadata);
       const target = resolveEffectiveGitHubTarget(state, pr);
       if (!target) {
@@ -50,18 +48,11 @@ export default function contribute(client: PluginClientContext) {
           "No PR or issue linked to this workspace yet. Link a GitHub URL from the sidebar menu first.",
         );
       }
-      await snoozeWorkspaceGitHub(
-        paseo,
-        workspace.ref,
-        snooze,
-        state,
-        {
-          target,
-          triggers: DEFAULT_GITHUB_TRIGGERS,
-          fallbackUntil: null,
-        },
-        workspace.title ?? workspace.name,
-      );
+      await snoozeWorkspaceGitHub(paseo, workspace.ref, state, {
+        target,
+        triggers: DEFAULT_GITHUB_TRIGGERS,
+        fallbackUntil: null,
+      });
     },
   });
 
@@ -72,14 +63,7 @@ export default function contribute(client: PluginClientContext) {
     context: "workspace",
     async onSelect({ paseo, workspace }) {
       const state = readSidebarState(workspace.metadata);
-      const snooze = readWorkspaceSnooze(workspace.metadata);
-      await wakeWorkspace(
-        paseo,
-        workspace.ref,
-        snooze,
-        state,
-        workspace.title ?? workspace.name,
-      );
+      await wakeWorkspace(paseo, workspace.ref, state);
     },
   });
 
@@ -90,19 +74,10 @@ export default function contribute(client: PluginClientContext) {
     context: "workspace",
     async onSelect({ paseo, workspace }) {
       const state = readSidebarState(workspace.metadata);
-      const snooze = readWorkspaceSnooze(workspace.metadata);
-      const title = workspace.title ?? workspace.name;
       if (state.settled) {
-        await unsettleWorkspace(paseo, workspace.ref, state, title);
+        await unsettleWorkspace(paseo, workspace.ref, state);
       } else {
-        await settleWorkspace(
-          paseo,
-          workspace.ref,
-          workspace.pinnedAt !== null,
-          snooze,
-          state,
-          title,
-        );
+        await settleWorkspace(paseo, workspace.ref, workspace.pinnedAt !== null, state);
       }
     },
   });
@@ -114,13 +89,7 @@ export default function contribute(client: PluginClientContext) {
     context: "workspace",
     async onSelect({ paseo, workspace }) {
       const state = readSidebarState(workspace.metadata);
-      await togglePinWorkspace(
-        paseo,
-        workspace.ref,
-        workspace.pinnedAt !== null,
-        state,
-        workspace.title ?? workspace.name,
-      );
+      await togglePinWorkspace(paseo, workspace.ref, workspace.pinnedAt !== null, state);
     },
   });
 
@@ -131,19 +100,10 @@ export default function contribute(client: PluginClientContext) {
     context: "workspace",
     async onSelect({ paseo, workspace }) {
       const state = readSidebarState(workspace.metadata);
-      const snooze = readWorkspaceSnooze(workspace.metadata);
-      const title = workspace.title ?? workspace.name;
       if (state.hidden) {
-        await unhideWorkspace(paseo, workspace.ref, state, title);
+        await unhideWorkspace(paseo, workspace.ref, state);
       } else {
-        await hideWorkspace(
-          paseo,
-          workspace.ref,
-          workspace.pinnedAt !== null,
-          snooze,
-          state,
-          title,
-        );
+        await hideWorkspace(paseo, workspace.ref, workspace.pinnedAt !== null, state);
       }
     },
   });

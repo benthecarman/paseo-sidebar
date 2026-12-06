@@ -46,7 +46,6 @@ import {
   unhideWorkspace,
   unsettleWorkspace,
   wakeWorkspace,
-  type UndoEntry,
 } from "./workspace-actions";
 import { WorkspaceMenuModal } from "./workspace-menu-modal";
 import { WorkspaceRow, type WorkspaceRowCallbacks } from "./workspace-row";
@@ -56,7 +55,6 @@ declare function setTimeout(handler: () => void, timeoutMs: number): unknown;
 declare function clearTimeout(handle: unknown): void;
 
 const SETTLED_PAGE_SIZE = 10;
-const UNDO_BANNER_MS = 5_000;
 
 export function InboxSidebarView(view: PluginSidebarViewProps) {
   const paseo = usePaseo();
@@ -83,7 +81,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [settledLimit, setSettledLimit] = useState(SETTLED_PAGE_SIZE);
-  const [undoEntry, setUndoEntry] = useState<UndoEntry | null>(null);
   const [snoozeTarget, setSnoozeTarget] = useState<{
     readonly ref: WorkspaceRef;
     readonly anchor: MenuAnchorPoint | null;
@@ -94,22 +91,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     readonly anchor: MenuAnchorPoint | null;
   } | null>(null);
   const [linkTargetRef, setLinkTargetRef] = useState<WorkspaceRef | null>(null);
-  const undoTimerRef = useRef<unknown>(null);
-
-  const showUndo = useCallback((entry: UndoEntry) => {
-    if (undoTimerRef.current != null) clearTimeout(undoTimerRef.current);
-    setUndoEntry(entry);
-    undoTimerRef.current = setTimeout(() => {
-      undoTimerRef.current = null;
-      setUndoEntry(null);
-    }, UNDO_BANNER_MS);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (undoTimerRef.current != null) clearTimeout(undoTimerRef.current);
-    };
-  }, []);
 
   const hostLabelsById = useMemo(() => {
     const map = new Map<string, string>();
@@ -152,9 +133,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           hostLabelsById={hostLabelsById}
           settledLimit={settledLimit}
           setSettledLimit={setSettledLimit}
-          undoEntry={undoEntry}
-          setUndoEntry={setUndoEntry}
-          showUndo={showUndo}
           snoozeTarget={snoozeTarget}
           setSnoozeTarget={setSnoozeTarget}
           menuTarget={menuTarget}
@@ -238,9 +216,6 @@ function InboxSidebarBody({
   hostLabelsById,
   settledLimit,
   setSettledLimit,
-  undoEntry,
-  setUndoEntry,
-  showUndo,
   snoozeTarget,
   setSnoozeTarget,
   menuTarget,
@@ -260,9 +235,6 @@ function InboxSidebarBody({
   readonly hostLabelsById: ReadonlyMap<string, string>;
   readonly settledLimit: number;
   readonly setSettledLimit: (fn: (n: number) => number) => void;
-  readonly undoEntry: UndoEntry | null;
-  readonly setUndoEntry: (entry: UndoEntry | null) => void;
-  readonly showUndo: (entry: UndoEntry) => void;
   readonly snoozeTarget: {
     readonly ref: WorkspaceRef;
     readonly anchor: MenuAnchorPoint | null;
@@ -375,15 +347,14 @@ function InboxSidebarBody({
   }, [activeKey, byKey, paseo]);
 
   const runAction = useCallback(
-    async (fn: () => Promise<UndoEntry | void>) => {
+    async (fn: () => Promise<void>) => {
       try {
-        const entry = await fn();
-        if (entry) showUndo(entry);
+        await fn();
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [showUndo, toast],
+    [toast],
   );
 
   const callbacks = useMemo<WorkspaceRowCallbacks>(
@@ -399,53 +370,24 @@ function InboxSidebarBody({
       onWake: (ref) => {
         const entry = byKey.get(ref.key);
         if (!entry) return;
-        void runAction(() =>
-          wakeWorkspace(
-            paseo,
-            ref,
-            entry.snooze,
-            entry.state,
-            entry.snapshot.title ?? entry.snapshot.name,
-          ),
-        );
+        void runAction(() => wakeWorkspace(paseo, ref, entry.state));
       },
       onSettle: (ref) => {
         const entry = byKey.get(ref.key);
         if (!entry) return;
         void runAction(() =>
-          settleWorkspace(
-            paseo,
-            ref,
-            entry.snapshot.pinnedAt !== null,
-            entry.snooze,
-            entry.state,
-            entry.snapshot.title ?? entry.snapshot.name,
-          ),
+          settleWorkspace(paseo, ref, entry.snapshot.pinnedAt !== null, entry.state),
         );
       },
       onUnsettle: (ref) => {
         const entry = byKey.get(ref.key);
         if (!entry) return;
-        void runAction(() =>
-          unsettleWorkspace(
-            paseo,
-            ref,
-            entry.state,
-            entry.snapshot.title ?? entry.snapshot.name,
-          ),
-        );
+        void runAction(() => unsettleWorkspace(paseo, ref, entry.state));
       },
       onUnhide: (ref) => {
         const entry = byKey.get(ref.key);
         if (!entry) return;
-        void runAction(() =>
-          unhideWorkspace(
-            paseo,
-            ref,
-            entry.state,
-            entry.snapshot.title ?? entry.snapshot.name,
-          ),
-        );
+        void runAction(() => unhideWorkspace(paseo, ref, entry.state));
       },
       onOpenMenu: (ref, anchor) => setMenuTarget({ ref, anchor }),
     }),
@@ -493,44 +435,6 @@ function InboxSidebarBody({
 
   return (
     <View style={{ flex: 1 }}>
-      {/* Inline 5-second Undo banner (only visible briefly after an action) */}
-      {undoEntry ? (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: 10,
-            paddingVertical: 6,
-            backgroundColor: colors.surface2,
-            borderBottomWidth: 1,
-            borderBottomColor: colors.border,
-            gap: 8,
-          }}
-        >
-          <Text
-            numberOfLines={1}
-            style={{ color: colors.foreground, fontSize: 11, flex: 1, minWidth: 0 }}
-          >
-            {undoEntry.label}
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Undo last action"
-            onPress={() => {
-              const fn = undoEntry.undo;
-              setUndoEntry(null);
-              void fn().catch((err) =>
-                toast.error(err instanceof Error ? err.message : String(err)),
-              );
-            }}
-            style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: 4 }}
-          >
-            <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>Undo</Text>
-          </Pressable>
-        </View>
-      ) : null}
-
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: 6 }}>
         {/* 1. Pinned (no header, subtle bottom divider when followed by Active) */}
         {buckets.pinned.map((item) => renderRow(item, "pinned"))}
@@ -642,27 +546,13 @@ function InboxSidebarBody({
         onSnoozeTime={async (snoozedUntil) => {
           if (!snoozeEntry) return;
           await runAction(() =>
-            snoozeWorkspaceTime(
-              paseo,
-              snoozeEntry.snapshot.ref,
-              snoozeEntry.snooze,
-              snoozeEntry.state,
-              snoozedUntil,
-              snoozeEntry.snapshot.title ?? snoozeEntry.snapshot.name,
-            ),
+            snoozeWorkspaceTime(paseo, snoozeEntry.snapshot.ref, snoozeEntry.state, snoozedUntil),
           );
         }}
         onSnoozeGitHub={async (input) => {
           if (!snoozeEntry) return;
           await runAction(() =>
-            snoozeWorkspaceGitHub(
-              paseo,
-              snoozeEntry.snapshot.ref,
-              snoozeEntry.snooze,
-              snoozeEntry.state,
-              input,
-              snoozeEntry.snapshot.title ?? snoozeEntry.snapshot.name,
-            ),
+            snoozeWorkspaceGitHub(paseo, snoozeEntry.snapshot.ref, snoozeEntry.state, input),
           );
         }}
       />
@@ -695,7 +585,6 @@ function InboxSidebarBody({
               menuEntry.snapshot.ref,
               menuEntry.snapshot.pinnedAt !== null,
               menuEntry.state,
-              menuEntry.snapshot.title ?? menuEntry.snapshot.name,
             ),
           );
         }}
@@ -728,31 +617,17 @@ function InboxSidebarBody({
             return;
           }
           void runAction(() =>
-            snoozeWorkspaceGitHub(
-              paseo,
-              menuEntry.snapshot.ref,
-              menuEntry.snooze,
-              menuEntry.state,
-              {
-                target: menuDetectedTarget,
-                triggers: hostValues.defaultTriggers,
-                fallbackUntil: null,
-              },
-              menuEntry.snapshot.title ?? menuEntry.snapshot.name,
-            ),
+            snoozeWorkspaceGitHub(paseo, menuEntry.snapshot.ref, menuEntry.state, {
+              target: menuDetectedTarget,
+              triggers: hostValues.defaultTriggers,
+              fallbackUntil: null,
+            }),
           );
         }}
         onSnoozeTimePreset={(snoozedUntil) => {
           if (!menuEntry) return;
           void runAction(() =>
-            snoozeWorkspaceTime(
-              paseo,
-              menuEntry.snapshot.ref,
-              menuEntry.snooze,
-              menuEntry.state,
-              snoozedUntil,
-              menuEntry.snapshot.title ?? menuEntry.snapshot.name,
-            ),
+            snoozeWorkspaceTime(paseo, menuEntry.snapshot.ref, menuEntry.state, snoozedUntil),
           );
         }}
         onOpenCustomSnooze={() => {
@@ -775,15 +650,7 @@ function InboxSidebarBody({
         }}
         onWake={() => {
           if (!menuEntry) return;
-          void runAction(() =>
-            wakeWorkspace(
-              paseo,
-              menuEntry.snapshot.ref,
-              menuEntry.snooze,
-              menuEntry.state,
-              menuEntry.snapshot.title ?? menuEntry.snapshot.name,
-            ),
-          );
+          void runAction(() => wakeWorkspace(paseo, menuEntry.snapshot.ref, menuEntry.state));
         }}
         onCheckGitHubNow={() => {
           if (!menuEntry?.snooze) return;
@@ -799,22 +666,13 @@ function InboxSidebarBody({
               paseo,
               menuEntry.snapshot.ref,
               menuEntry.snapshot.pinnedAt !== null,
-              menuEntry.snooze,
               menuEntry.state,
-              menuEntry.snapshot.title ?? menuEntry.snapshot.name,
             ),
           );
         }}
         onUnsettle={() => {
           if (!menuEntry) return;
-          void runAction(() =>
-            unsettleWorkspace(
-              paseo,
-              menuEntry.snapshot.ref,
-              menuEntry.state,
-              menuEntry.snapshot.title ?? menuEntry.snapshot.name,
-            ),
-          );
+          void runAction(() => unsettleWorkspace(paseo, menuEntry.snapshot.ref, menuEntry.state));
         }}
         onHide={() => {
           if (!menuEntry) return;
@@ -823,22 +681,13 @@ function InboxSidebarBody({
               paseo,
               menuEntry.snapshot.ref,
               menuEntry.snapshot.pinnedAt !== null,
-              menuEntry.snooze,
               menuEntry.state,
-              menuEntry.snapshot.title ?? menuEntry.snapshot.name,
             ),
           );
         }}
         onUnhide={() => {
           if (!menuEntry) return;
-          void runAction(() =>
-            unhideWorkspace(
-              paseo,
-              menuEntry.snapshot.ref,
-              menuEntry.state,
-              menuEntry.snapshot.title ?? menuEntry.snapshot.name,
-            ),
-          );
+          void runAction(() => unhideWorkspace(paseo, menuEntry.snapshot.ref, menuEntry.state));
         }}
         onToggleAutoSettle={() => {
           if (!menuEntry) return;

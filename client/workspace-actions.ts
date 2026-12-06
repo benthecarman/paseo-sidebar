@@ -11,11 +11,6 @@ import {
 import type { ClassifiedWorkspace } from "../shared/sections";
 import { computeReorderAssignments } from "../shared/sections";
 
-export interface UndoEntry {
-  readonly label: string;
-  readonly undo: () => Promise<void>;
-}
-
 type MetadataPatch = Record<string, unknown>;
 
 async function writeMeta(
@@ -42,11 +37,9 @@ export async function clearWorkspaceWoke(
 export async function snoozeWorkspaceTime(
   paseo: PluginPaseoApi,
   ref: WorkspaceRef,
-  previousSnooze: WorkspaceSnooze | null,
   previousState: WorkspaceSidebarState,
   snoozedUntil: string,
-  title: string,
-): Promise<UndoEntry> {
+): Promise<void> {
   const nextSnooze: WorkspaceSnooze = {
     mode: "time",
     snoozedAt: new Date().toISOString(),
@@ -66,21 +59,11 @@ export async function snoozeWorkspaceTime(
         }
       : {}),
   });
-  return {
-    label: `Snoozed "${title}"`,
-    undo: async () => {
-      await writeMeta(paseo, ref, {
-        [SNOOZE_META_KEY]: previousSnooze,
-        [STATE_META_KEY]: previousState,
-      });
-    },
-  };
 }
 
 export async function snoozeWorkspaceGitHub(
   paseo: PluginPaseoApi,
   ref: WorkspaceRef,
-  previousSnooze: WorkspaceSnooze | null,
   previousState: WorkspaceSidebarState,
   options: {
     readonly target: GitHubTarget;
@@ -88,8 +71,7 @@ export async function snoozeWorkspaceGitHub(
     readonly fallbackUntil: string | null;
     readonly saveTargetOverride?: boolean;
   },
-  title: string,
-): Promise<UndoEntry> {
+): Promise<void> {
   const nowIso = new Date().toISOString();
   const nextSnooze: WorkspaceSnooze = {
     mode: options.fallbackUntil ? "github+time" : "github",
@@ -115,39 +97,19 @@ export async function snoozeWorkspaceGitHub(
     [SNOOZE_META_KEY]: nextSnooze,
     [STATE_META_KEY]: nextState,
   });
-  return {
-    label: `Snoozed "${title}" until GitHub activity`,
-    undo: async () => {
-      await writeMeta(paseo, ref, {
-        [SNOOZE_META_KEY]: previousSnooze,
-        [STATE_META_KEY]: previousState,
-      });
-    },
-  };
 }
 
 export async function wakeWorkspace(
   paseo: PluginPaseoApi,
   ref: WorkspaceRef,
-  previousSnooze: WorkspaceSnooze | null,
   previousState: WorkspaceSidebarState,
-  title: string,
-): Promise<UndoEntry> {
+): Promise<void> {
   await writeMeta(paseo, ref, {
     [SNOOZE_META_KEY]: null,
     ...(previousState.woke
       ? { [STATE_META_KEY]: { ...previousState, woke: null } satisfies WorkspaceSidebarState }
       : {}),
   });
-  return {
-    label: `Woke "${title}"`,
-    undo: async () => {
-      await writeMeta(paseo, ref, {
-        [SNOOZE_META_KEY]: previousSnooze,
-        [STATE_META_KEY]: previousState,
-      });
-    },
-  };
 }
 
 export async function requestImmediateGitHubCheck(
@@ -171,10 +133,8 @@ export async function settleWorkspace(
   paseo: PluginPaseoApi,
   ref: WorkspaceRef,
   wasPinned: boolean,
-  previousSnooze: WorkspaceSnooze | null,
   previousState: WorkspaceSidebarState,
-  title: string,
-): Promise<UndoEntry> {
+): Promise<void> {
   if (wasPinned) {
     await paseo.workspaces.ref(ref).setPinned(false);
   }
@@ -193,26 +153,13 @@ export async function settleWorkspace(
     [SNOOZE_META_KEY]: null,
     [STATE_META_KEY]: nextState,
   });
-  return {
-    label: `Settled "${title}"`,
-    undo: async () => {
-      if (wasPinned) {
-        await paseo.workspaces.ref(ref).setPinned(true);
-      }
-      await writeMeta(paseo, ref, {
-        [SNOOZE_META_KEY]: previousSnooze,
-        [STATE_META_KEY]: previousState,
-      });
-    },
-  };
 }
 
 export async function unsettleWorkspace(
   paseo: PluginPaseoApi,
   ref: WorkspaceRef,
   previousState: WorkspaceSidebarState,
-  title: string,
-): Promise<UndoEntry> {
+): Promise<void> {
   const nextState: WorkspaceSidebarState = {
     ...previousState,
     settled: false,
@@ -224,22 +171,14 @@ export async function unsettleWorkspace(
   await writeMeta(paseo, ref, {
     [STATE_META_KEY]: nextState,
   });
-  return {
-    label: `Un-settled "${title}"`,
-    undo: async () => {
-      await writeMeta(paseo, ref, { [STATE_META_KEY]: previousState });
-    },
-  };
 }
 
 export async function hideWorkspace(
   paseo: PluginPaseoApi,
   ref: WorkspaceRef,
   wasPinned: boolean,
-  previousSnooze: WorkspaceSnooze | null,
   previousState: WorkspaceSidebarState,
-  title: string,
-): Promise<UndoEntry> {
+): Promise<void> {
   if (wasPinned) {
     await paseo.workspaces.ref(ref).setPinned(false);
   }
@@ -258,26 +197,13 @@ export async function hideWorkspace(
     [SNOOZE_META_KEY]: null,
     [STATE_META_KEY]: nextState,
   });
-  return {
-    label: `Hidden "${title}"`,
-    undo: async () => {
-      if (wasPinned) {
-        await paseo.workspaces.ref(ref).setPinned(true);
-      }
-      await writeMeta(paseo, ref, {
-        [SNOOZE_META_KEY]: previousSnooze,
-        [STATE_META_KEY]: previousState,
-      });
-    },
-  };
 }
 
 export async function unhideWorkspace(
   paseo: PluginPaseoApi,
   ref: WorkspaceRef,
   previousState: WorkspaceSidebarState,
-  title: string,
-): Promise<UndoEntry> {
+): Promise<void> {
   const nextState: WorkspaceSidebarState = {
     ...previousState,
     hidden: false,
@@ -288,12 +214,6 @@ export async function unhideWorkspace(
   await writeMeta(paseo, ref, {
     [STATE_META_KEY]: nextState,
   });
-  return {
-    label: `Unhid "${title}"`,
-    undo: async () => {
-      await writeMeta(paseo, ref, { [STATE_META_KEY]: previousState });
-    },
-  };
 }
 
 export async function togglePinWorkspace(
@@ -301,8 +221,7 @@ export async function togglePinWorkspace(
   ref: WorkspaceRef,
   currentlyPinned: boolean,
   previousState: WorkspaceSidebarState,
-  title: string,
-): Promise<UndoEntry> {
+): Promise<void> {
   const nextPinned = !currentlyPinned;
   await paseo.workspaces.ref(ref).setPinned(nextPinned);
   if ((previousState.settled || previousState.hidden) && nextPinned) {
@@ -318,13 +237,6 @@ export async function togglePinWorkspace(
       } satisfies WorkspaceSidebarState,
     });
   }
-  return {
-    label: nextPinned ? `Pinned "${title}"` : `Unpinned "${title}"`,
-    undo: async () => {
-      await paseo.workspaces.ref(ref).setPinned(currentlyPinned);
-      await writeMeta(paseo, ref, { [STATE_META_KEY]: previousState });
-    },
-  };
 }
 
 export async function requestRegenerateTitle(
