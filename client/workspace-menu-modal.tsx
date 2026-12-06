@@ -2,7 +2,6 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Platform, Pressable, Modal as RNModal, Text, View } from "react-native";
-import { formatGitHubTargetShort } from "../shared/github-url";
 import type {
   GitHubTarget,
   WorkspacePrSummary,
@@ -10,6 +9,7 @@ import type {
   WorkspaceSnooze,
 } from "../shared/metadata";
 import type { SidebarSection } from "../shared/sections";
+import { resolveSnoozePresets } from "../shared/snooze";
 import {
   clampMenuPosition,
   openExternal,
@@ -19,7 +19,8 @@ import {
   type MenuAnchorPoint,
 } from "./web";
 
-const FLOATING_MENU_WIDTH = 244;
+const FLOATING_MENU_WIDTH = 228;
+const SNOOZE_SUBMENU_WIDTH = 244;
 
 export function WorkspaceMenuModal({
   open,
@@ -41,8 +42,10 @@ export function WorkspaceMenuModal({
   onTogglePin,
   onMoveUp,
   onMoveDown,
-  onQuickGitHubSnooze,
-  onOpenSnoozeModal,
+  onSnoozeGitHubQuick,
+  onSnoozeTimePreset,
+  onOpenCustomSnooze,
+  onOpenSnoozeSheet,
   onWake,
   onCheckGitHubNow,
   onSettle,
@@ -73,8 +76,10 @@ export function WorkspaceMenuModal({
   readonly onTogglePin: () => void;
   readonly onMoveUp: () => void;
   readonly onMoveDown: () => void;
-  readonly onQuickGitHubSnooze: () => void;
-  readonly onOpenSnoozeModal: () => void;
+  readonly onSnoozeGitHubQuick: () => void;
+  readonly onSnoozeTimePreset: (snoozedUntil: string) => void;
+  readonly onOpenCustomSnooze: () => void;
+  readonly onOpenSnoozeSheet: () => void;
   readonly onWake: () => void;
   readonly onCheckGitHubNow: () => void;
   readonly onSettle: () => void;
@@ -89,13 +94,17 @@ export function WorkspaceMenuModal({
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState(workspaceTitle);
-  const [measuredHeight, setMeasuredHeight] = useState(340);
+  const [measuredHeight, setMeasuredHeight] = useState(320);
+  const [submenuHeight, setSubmenuHeight] = useState(210);
+  const [snoozeRowTop, setSnoozeRowTop] = useState(32);
+  const [snoozeSubmenuOpen, setSnoozeSubmenuOpen] = useState(false);
 
   useEffect(() => {
     if (open) {
       setConfirmArchive(false);
       setRenaming(false);
       setTitleDraft(workspaceTitle);
+      setSnoozeSubmenuOpen(false);
     }
   }, [open, workspaceTitle]);
 
@@ -103,10 +112,31 @@ export function WorkspaceMenuModal({
   const useFloatingMenu = open && !renaming && !compact && Platform.OS === "web" && anchor !== null;
   useWebMenuDismiss(useFloatingMenu, close);
 
+  const timePresets = useMemo(() => (open ? resolveSnoozePresets(new Date()) : []), [open]);
+
   const position = useMemo(() => {
     if (!anchor) return { x: 16, y: 16 };
     return clampMenuPosition(anchor, FLOATING_MENU_WIDTH, measuredHeight);
   }, [anchor, measuredHeight]);
+
+  const submenuPosition = useMemo(() => {
+    const preferredX = position.x + FLOATING_MENU_WIDTH - 2;
+    const preferredY = position.y + snoozeRowTop;
+    const rightClamped = clampMenuPosition(
+      { x: preferredX, y: preferredY },
+      SNOOZE_SUBMENU_WIDTH,
+      submenuHeight,
+    );
+    // If right side didn't fit and collided over main menu, flip submenu to the left of main menu.
+    if (rightClamped.x < preferredX - 4 && position.x >= SNOOZE_SUBMENU_WIDTH + 8) {
+      return clampMenuPosition(
+        { x: position.x - SNOOZE_SUBMENU_WIDTH + 2, y: preferredY },
+        SNOOZE_SUBMENU_WIDTH,
+        submenuHeight,
+      );
+    }
+    return rightClamped;
+  }, [position.x, position.y, snoozeRowTop, submenuHeight]);
 
   const backdropContextProps = useMemo(() => webBackdropContextMenuProps(close), [close]);
 
@@ -115,54 +145,20 @@ export function WorkspaceMenuModal({
     onOpenChange(false);
     fn();
   };
+  const closeSubmenu = useCallback(() => setSnoozeSubmenuOpen(false), []);
+
+  const ghSnoozeLabel = detectedTarget
+    ? `Until GitHub activity (#${detectedTarget.number})`
+    : "Until GitHub activity";
 
   const menuItems = (
     <View style={{ gap: 1 }}>
-      {section === "snoozed" ? (
-        <>
-          <MenuItem
-            icon="Bell"
-            label="Wake now"
-            color={colors.accent}
-            theme={theme}
-            onPress={runAndClose(onWake)}
-          />
-          {snooze?.github ? (
-            <MenuItem
-              icon="RefreshCw"
-              label="Check GitHub now"
-              theme={theme}
-              onPress={runAndClose(onCheckGitHubNow)}
-            />
-          ) : null}
-        </>
-      ) : (
-        <>
-          <MenuItem
-            icon="GitPullRequest"
-            label={
-              detectedTarget
-                ? `Snooze until ${formatGitHubTargetShort(detectedTarget)} activity`
-                : "Snooze until GitHub activity…"
-            }
-            color={colors.accent}
-            theme={theme}
-            onPress={runAndClose(onQuickGitHubSnooze)}
-          />
-          <MenuItem
-            icon="BellOff"
-            label="Snooze…"
-            theme={theme}
-            onPress={runAndClose(onOpenSnoozeModal)}
-          />
-        </>
-      )}
-
       {section === "settled" ? (
         <MenuItem
           icon="RotateCcw"
           label="Un-settle"
           theme={theme}
+          onHoverIn={closeSubmenu}
           onPress={runAndClose(onUnsettle)}
         />
       ) : (
@@ -170,38 +166,106 @@ export function WorkspaceMenuModal({
           icon="CheckCheck"
           label="Settle"
           theme={theme}
+          onHoverIn={closeSubmenu}
           onPress={runAndClose(onSettle)}
         />
+      )}
+
+      {section === "snoozed" ? (
+        <>
+          <MenuItem
+            icon="Bell"
+            label="Wake now"
+            color={colors.accent}
+            theme={theme}
+            onHoverIn={closeSubmenu}
+            onPress={runAndClose(onWake)}
+          />
+          {snooze?.github ? (
+            <MenuItem
+              icon="RefreshCw"
+              label="Check GitHub now"
+              theme={theme}
+              onHoverIn={closeSubmenu}
+              onPress={runAndClose(onCheckGitHubNow)}
+            />
+          ) : null}
+        </>
+      ) : (
+        <View
+          onLayout={(e) => setSnoozeRowTop(Math.round(e.nativeEvent.layout.y))}
+        >
+          <MenuItem
+            icon="BellOff"
+            label="Snooze"
+            chevron
+            active={useFloatingMenu && snoozeSubmenuOpen}
+            theme={theme}
+            onHoverIn={() => {
+              if (useFloatingMenu) setSnoozeSubmenuOpen(true);
+            }}
+            onPress={() => {
+              if (useFloatingMenu) {
+                setSnoozeSubmenuOpen((v) => !v);
+              } else {
+                onOpenChange(false);
+                onOpenSnoozeSheet();
+              }
+            }}
+          />
+        </View>
       )}
 
       <MenuItem
         icon="Pin"
         label={isPinned ? "Unpin" : "Pin"}
         theme={theme}
+        onHoverIn={closeSubmenu}
         onPress={runAndClose(onTogglePin)}
       />
 
       {canMoveUp ? (
-        <MenuItem icon="ArrowUp" label="Move up" theme={theme} onPress={runAndClose(onMoveUp)} />
+        <MenuItem
+          icon="ArrowUp"
+          label="Move up"
+          theme={theme}
+          onHoverIn={closeSubmenu}
+          onPress={runAndClose(onMoveUp)}
+        />
       ) : null}
       {canMoveDown ? (
         <MenuItem
           icon="ArrowDown"
           label="Move down"
           theme={theme}
+          onHoverIn={closeSubmenu}
           onPress={runAndClose(onMoveDown)}
         />
       ) : null}
 
-      <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 4, marginHorizontal: 4 }} />
+      <View
+        style={{
+          height: 1,
+          backgroundColor: colors.border,
+          marginVertical: 4,
+          marginHorizontal: 4,
+        }}
+      />
 
-      <MenuItem icon="Pencil" label="Rename…" theme={theme} onPress={() => setRenaming(true)} />
+      <MenuItem
+        icon="Pencil"
+        label="Rename…"
+        theme={theme}
+        onHoverIn={closeSubmenu}
+        onPress={() => setRenaming(true)}
+      />
 
       {branch ? (
         <MenuItem
           icon="GitBranch"
           label="Copy branch name"
           theme={theme}
+          onHoverIn={closeSubmenu}
           onPress={runAndClose(onCopyBranch)}
         />
       ) : null}
@@ -211,6 +275,7 @@ export function WorkspaceMenuModal({
           icon="Copy"
           label="Copy path"
           theme={theme}
+          onHoverIn={closeSubmenu}
           onPress={runAndClose(onCopyPath)}
         />
       ) : null}
@@ -219,6 +284,7 @@ export function WorkspaceMenuModal({
         icon="Link"
         label={state.githubTarget ? "Edit linked PR / Issue URL…" : "Link PR / Issue URL…"}
         theme={theme}
+        onHoverIn={closeSubmenu}
         onPress={runAndClose(onOpenLinkModal)}
       />
 
@@ -227,6 +293,7 @@ export function WorkspaceMenuModal({
           icon="ExternalLink"
           label="Open on GitHub"
           theme={theme}
+          onHoverIn={closeSubmenu}
           onPress={runAndClose(() => {
             const url = state.githubTarget?.url ?? pr?.url;
             if (url) void openExternal(url);
@@ -238,10 +305,18 @@ export function WorkspaceMenuModal({
         icon="SlidersHorizontal"
         label={`Auto-settle: ${state.autoSettleDisabled ? "Disabled" : "Enabled"}`}
         theme={theme}
+        onHoverIn={closeSubmenu}
         onPress={runAndClose(onToggleAutoSettle)}
       />
 
-      <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 4, marginHorizontal: 4 }} />
+      <View
+        style={{
+          height: 1,
+          backgroundColor: colors.border,
+          marginVertical: 4,
+          marginHorizontal: 4,
+        }}
+      />
 
       {confirmArchive ? (
         <MenuItem
@@ -249,6 +324,7 @@ export function WorkspaceMenuModal({
           label="Click again to confirm archive"
           color={colors.statusDanger}
           theme={theme}
+          onHoverIn={closeSubmenu}
           onPress={runAndClose(onArchive)}
         />
       ) : (
@@ -257,13 +333,14 @@ export function WorkspaceMenuModal({
           label="Archive workspace"
           color={colors.statusDanger}
           theme={theme}
+          onHoverIn={closeSubmenu}
           onPress={() => setConfirmArchive(true)}
         />
       )}
     </View>
   );
 
-  // Desktop/web floating context menu anchored right at the cursor
+  // Desktop/web floating context menu + side-by-side Snooze flyout submenu
   if (useFloatingMenu) {
     return (
       <RNModal visible transparent animationType="none" onRequestClose={close}>
@@ -299,6 +376,60 @@ export function WorkspaceMenuModal({
           >
             {menuItems}
           </View>
+
+          {snoozeSubmenuOpen && section !== "snoozed" ? (
+            <View
+              onLayout={(e) => {
+                const h = Math.ceil(e.nativeEvent.layout.height);
+                if (h > 0 && h !== submenuHeight) setSubmenuHeight(h);
+              }}
+              style={{
+                position: "absolute",
+                left: submenuPosition.x,
+                top: submenuPosition.y,
+                width: SNOOZE_SUBMENU_WIDTH,
+                backgroundColor: colors.surface1,
+                borderColor: colors.border,
+                borderWidth: 1,
+                borderRadius: 8,
+                padding: 4,
+                shadowColor: "#000000",
+                shadowOpacity: 0.35,
+                shadowRadius: 16,
+                shadowOffset: { width: 0, height: 6 },
+                elevation: 13,
+              }}
+            >
+              <View style={{ gap: 1 }}>
+                <SubmenuItem
+                  label={ghSnoozeLabel}
+                  theme={theme}
+                  onPress={runAndClose(onSnoozeGitHubQuick)}
+                />
+                {timePresets.map((preset) => (
+                  <SubmenuItem
+                    key={preset.id}
+                    label={`${preset.label} (${preset.whenLabel})`}
+                    theme={theme}
+                    onPress={runAndClose(() => onSnoozeTimePreset(preset.snoozedUntil))}
+                  />
+                ))}
+                <View
+                  style={{
+                    height: 1,
+                    backgroundColor: colors.border,
+                    marginVertical: 4,
+                    marginHorizontal: 4,
+                  }}
+                />
+                <SubmenuItem
+                  label="Custom..."
+                  theme={theme}
+                  onPress={runAndClose(onOpenCustomSnooze)}
+                />
+              </View>
+            </View>
+          ) : null}
         </View>
       </RNModal>
     );
@@ -306,7 +437,11 @@ export function WorkspaceMenuModal({
 
   // Rename dialog or mobile/compact sheet
   return (
-    <Modal title={renaming ? `Rename — ${workspaceTitle}` : workspaceTitle} open={open} onOpenChange={onOpenChange}>
+    <Modal
+      title={renaming ? `Rename — ${workspaceTitle}` : workspaceTitle}
+      open={open}
+      onOpenChange={onOpenChange}
+    >
       <Modal.Content>
         {renaming ? (
           <View style={{ gap: 10 }}>
@@ -376,18 +511,31 @@ export function WorkspaceMenuModal({
 function MenuItem({
   icon,
   label,
+  chevron,
+  active,
   color,
   theme,
+  onHoverIn,
   onPress,
 }: {
   readonly icon: string;
   readonly label: string;
+  readonly chevron?: boolean;
+  readonly active?: boolean;
   readonly color?: string;
   readonly theme: PluginTheme;
+  readonly onHoverIn?: () => void;
   readonly onPress: () => void;
 }) {
   const [hovered, setHovered] = useState(false);
-  const hoverProps = useMemo(() => webHoverProps(setHovered), []);
+  const hoverProps = useMemo(
+    () =>
+      webHoverProps((next) => {
+        setHovered(next);
+        if (next) onHoverIn?.();
+      }),
+    [onHoverIn],
+  );
   const ink = color ?? theme.colors.foreground;
 
   return (
@@ -402,11 +550,48 @@ function MenuItem({
         paddingHorizontal: 8,
         paddingVertical: 6,
         borderRadius: 5,
-        backgroundColor: pressed || hovered ? theme.colors.surface2 : "transparent",
+        backgroundColor: pressed || hovered || active ? theme.colors.surface2 : "transparent",
       })}
     >
       <Icon name={icon} size={13} color={ink} />
       <Text numberOfLines={1} style={{ color: ink, fontSize: 12, lineHeight: 16, flex: 1 }}>
+        {label}
+      </Text>
+      {chevron ? <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} /> : null}
+    </Pressable>
+  );
+}
+
+function SubmenuItem({
+  label,
+  theme,
+  onPress,
+}: {
+  readonly label: string;
+  readonly theme: PluginTheme;
+  readonly onPress: () => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const hoverProps = useMemo(() => webHoverProps(setHovered), []);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={onPress}
+      {...hoverProps}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        paddingHorizontal: 10,
+        paddingVertical: 7,
+        borderRadius: 5,
+        backgroundColor: pressed || hovered ? theme.colors.surface2 : "transparent",
+      })}
+    >
+      <Text
+        numberOfLines={1}
+        style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 16, flex: 1 }}
+      >
         {label}
       </Text>
     </Pressable>

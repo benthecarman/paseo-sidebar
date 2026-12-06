@@ -30,7 +30,7 @@ import {
 import { nextSnoozeWakeMs } from "../shared/snooze";
 import { reconcileWorkingHolds, type WorkingHoldEntry } from "../shared/working-hold";
 import { LinkGitHubModal } from "./link-github-modal";
-import { SnoozeModal } from "./snooze-modal";
+import { SnoozeModal, type SnoozeModalInitialMode } from "./snooze-modal";
 import {
   clearWorkspaceWoke,
   moveWorkspaceInSection,
@@ -84,6 +84,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const [snoozeTarget, setSnoozeTarget] = useState<{
     readonly ref: WorkspaceRef;
     readonly anchor: MenuAnchorPoint | null;
+    readonly initialMode: SnoozeModalInitialMode;
   } | null>(null);
   const [menuTarget, setMenuTarget] = useState<{
     readonly ref: WorkspaceRef;
@@ -259,9 +260,17 @@ function InboxSidebarBody({
   readonly undoEntry: UndoEntry | null;
   readonly setUndoEntry: (entry: UndoEntry | null) => void;
   readonly showUndo: (entry: UndoEntry) => void;
-  readonly snoozeTarget: { readonly ref: WorkspaceRef; readonly anchor: MenuAnchorPoint | null } | null;
+  readonly snoozeTarget: {
+    readonly ref: WorkspaceRef;
+    readonly anchor: MenuAnchorPoint | null;
+    readonly initialMode: SnoozeModalInitialMode;
+  } | null;
   readonly setSnoozeTarget: (
-    target: { readonly ref: WorkspaceRef; readonly anchor: MenuAnchorPoint | null } | null,
+    target: {
+      readonly ref: WorkspaceRef;
+      readonly anchor: MenuAnchorPoint | null;
+      readonly initialMode: SnoozeModalInitialMode;
+    } | null,
   ) => void;
   readonly menuTarget: { readonly ref: WorkspaceRef; readonly anchor: MenuAnchorPoint | null } | null;
   readonly setMenuTarget: (
@@ -382,7 +391,7 @@ function InboxSidebarBody({
         }
         view.navigation.openWorkspace(ref);
       },
-      onSnooze: (ref, anchor) => setSnoozeTarget({ ref, anchor }),
+      onSnooze: (ref, anchor) => setSnoozeTarget({ ref, anchor, initialMode: "menu" }),
       onWake: (ref) => {
         const entry = byKey.get(ref.key);
         if (!entry) return;
@@ -602,6 +611,7 @@ function InboxSidebarBody({
         onOpenChange={(open) => {
           if (!open) setSnoozeTarget(null);
         }}
+        initialMode={snoozeTarget?.initialMode ?? "menu"}
         anchor={snoozeTarget?.anchor ?? null}
         compact={view.layout.compact}
         workspaceTitle={snoozeEntry ? (snoozeEntry.snapshot.title ?? snoozeEntry.snapshot.name) : ""}
@@ -680,10 +690,14 @@ function InboxSidebarBody({
             moveWorkspaceInSection(paseo, menuSectionList, "pinned", menuIndex, 1),
           );
         }}
-        onQuickGitHubSnooze={() => {
+        onSnoozeGitHubQuick={() => {
           if (!menuEntry) return;
           if (!menuDetectedTarget) {
-            setSnoozeTarget({ ref: menuEntry.snapshot.ref, anchor: menuTarget?.anchor ?? null });
+            setSnoozeTarget({
+              ref: menuEntry.snapshot.ref,
+              anchor: null,
+              initialMode: "custom-github",
+            });
             return;
           }
           void runAction(() =>
@@ -701,9 +715,35 @@ function InboxSidebarBody({
             ),
           );
         }}
-        onOpenSnoozeModal={() => {
+        onSnoozeTimePreset={(snoozedUntil) => {
+          if (!menuEntry) return;
+          void runAction(() =>
+            snoozeWorkspaceTime(
+              paseo,
+              menuEntry.snapshot.ref,
+              menuEntry.snooze,
+              menuEntry.state,
+              snoozedUntil,
+              menuEntry.snapshot.title ?? menuEntry.snapshot.name,
+            ),
+          );
+        }}
+        onOpenCustomSnooze={() => {
           if (menuEntry) {
-            setSnoozeTarget({ ref: menuEntry.snapshot.ref, anchor: menuTarget?.anchor ?? null });
+            setSnoozeTarget({
+              ref: menuEntry.snapshot.ref,
+              anchor: null,
+              initialMode: "custom-time",
+            });
+          }
+        }}
+        onOpenSnoozeSheet={() => {
+          if (menuEntry) {
+            setSnoozeTarget({
+              ref: menuEntry.snapshot.ref,
+              anchor: null,
+              initialMode: "menu",
+            });
           }
         }}
         onWake={() => {

@@ -20,13 +20,17 @@ import {
   type MenuAnchorPoint,
 } from "./web";
 
-type ModalMode = "menu" | "github-custom" | "time-custom";
+export type SnoozeModalInitialMode = "menu" | "custom-time" | "custom-github";
 
-const FLOATING_SNOOZE_WIDTH = 248;
+type ModalMode = "menu" | "custom";
+type CustomTab = "time" | "github";
+
+const FLOATING_SNOOZE_WIDTH = 244;
 
 export function SnoozeModal({
   open,
   onOpenChange,
+  initialMode = "menu",
   anchor,
   compact,
   workspaceTitle,
@@ -38,6 +42,7 @@ export function SnoozeModal({
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
+  readonly initialMode?: SnoozeModalInitialMode;
   readonly anchor: MenuAnchorPoint | null;
   readonly compact: boolean;
   readonly workspaceTitle: string;
@@ -53,6 +58,7 @@ export function SnoozeModal({
   }) => Promise<void>;
 }) {
   const [mode, setMode] = useState<ModalMode>("menu");
+  const [customTab, setCustomTab] = useState<CustomTab>("time");
   const [urlInput, setUrlInput] = useState("");
   const [triggers, setTriggers] = useState<GitHubTriggers>(defaultTriggers);
   const [fallbackId, setFallbackId] = useState<FallbackTimerPresetId>("none");
@@ -63,13 +69,22 @@ export function SnoozeModal({
   const [timeStr, setTimeStr] = useState("09:00");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const [measuredHeight, setMeasuredHeight] = useState(260);
+  const [measuredHeight, setMeasuredHeight] = useState(220);
 
   useEffect(() => {
     if (!open) return;
     const now = new Date();
     const tomorrow = new Date(now.getTime() + 24 * 60 * 60_000);
-    setMode("menu");
+    if (initialMode === "custom-github") {
+      setMode("custom");
+      setCustomTab("github");
+    } else if (initialMode === "custom-time") {
+      setMode("custom");
+      setCustomTab("time");
+    } else {
+      setMode("menu");
+      setCustomTab("time");
+    }
     setUrlInput(detectedTarget?.url ?? "");
     setTriggers(defaultTriggers);
     setFallbackId("none");
@@ -79,7 +94,7 @@ export function SnoozeModal({
     setDateStr(localSnoozeDate(tomorrow));
     setTimeStr(localSnoozeTime(new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 0)));
     setError(null);
-  }, [open, detectedTarget?.url, defaultTriggers]);
+  }, [open, initialMode, detectedTarget?.url, defaultTriggers]);
 
   const close = useCallback(() => onOpenChange(false), [onOpenChange]);
   const useFloatingMenu =
@@ -101,7 +116,8 @@ export function SnoozeModal({
 
   const handleOneClickGitHub = useCallback(async () => {
     if (!detectedTarget) {
-      setMode("github-custom");
+      setMode("custom");
+      setCustomTab("github");
       return;
     }
     setPending(true);
@@ -182,15 +198,14 @@ export function SnoozeModal({
   }, [customTimeMode, durationAmount, durationUnit, dateStr, timeStr, onSnoozeTime, onOpenChange]);
 
   const { colors } = theme;
-  const ghTrailing = detectedTarget ? `#${detectedTarget.number}` : "URL…";
+  const ghLabel = detectedTarget
+    ? `Until GitHub activity (#${detectedTarget.number})`
+    : "Until GitHub activity";
 
   const flatMenuItems = (
     <View style={{ gap: 1 }}>
       <SnoozeMenuItem
-        icon="GitPullRequest"
-        label="Until GitHub activity"
-        trailing={ghTrailing}
-        color={colors.accent}
+        label={ghLabel}
         disabled={pending}
         theme={theme}
         onPress={handleOneClickGitHub}
@@ -199,9 +214,7 @@ export function SnoozeModal({
       {timePresets.map((preset) => (
         <SnoozeMenuItem
           key={preset.id}
-          icon="Clock"
-          label={preset.label}
-          trailing={preset.whenLabel}
+          label={`${preset.label} (${preset.whenLabel})`}
           disabled={pending}
           theme={theme}
           onPress={async () => {
@@ -226,26 +239,17 @@ export function SnoozeModal({
       />
 
       <SnoozeMenuItem
-        icon="SlidersHorizontal"
-        label="Custom GitHub…"
-        chevron
+        label="Custom..."
         disabled={pending}
         theme={theme}
-        onPress={() => setMode("github-custom")}
-      />
-
-      <SnoozeMenuItem
-        icon="Calendar"
-        label="Custom time…"
-        chevron
-        disabled={pending}
-        theme={theme}
-        onPress={() => setMode("time-custom")}
+        onPress={() => {
+          setCustomTab("time");
+          setMode("custom");
+        }}
       />
     </View>
   );
 
-  // Desktop/web floating snooze dropdown anchored right at cursor
   if (useFloatingMenu) {
     return (
       <RNModal visible transparent animationType="none" onRequestClose={close}>
@@ -291,157 +295,23 @@ export function SnoozeModal({
       <Modal.Content>
         {mode === "menu" ? flatMenuItems : null}
 
-        {mode === "github-custom" ? (
+        {mode === "custom" ? (
           <View style={{ gap: 12 }}>
-            <View style={{ gap: 4 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-                GITHUB PR OR ISSUE URL
-              </Text>
-              <TextInput
-                value={urlInput}
-                onChangeText={(text) => {
-                  setUrlInput(text);
-                  setError(null);
-                }}
-                placeholder="https://github.com/owner/repo/pull/123"
-                placeholderTextColor={colors.foregroundMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={{
-                  color: colors.foreground,
-                  backgroundColor: colors.surface1,
-                  borderColor: colors.border,
-                  borderWidth: 1,
-                  borderRadius: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 8,
-                  fontSize: 13,
-                }}
-              />
-            </View>
-
-            <View style={{ gap: 6 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-                WAKE ON
-              </Text>
-              <TriggerToggleRow
-                label="New comments & review comments (from others)"
-                checked={triggers.comments}
-                theme={theme}
-                onToggle={() => setTriggers((t) => ({ ...t, comments: !t.comments }))}
-              />
-              <TriggerToggleRow
-                label="New PR reviews (approved / changes requested)"
-                checked={triggers.reviews}
-                theme={theme}
-                onToggle={() => setTriggers((t) => ({ ...t, reviews: !t.reviews }))}
-              />
-              <TriggerToggleRow
-                label="New commits pushed to branch (by others)"
-                checked={triggers.commits}
-                theme={theme}
-                onToggle={() => setTriggers((t) => ({ ...t, commits: !t.commits }))}
-              />
-              <TriggerToggleRow
-                label="CI / check status changes (fail or all pass)"
-                checked={triggers.checks}
-                theme={theme}
-                onToggle={() => setTriggers((t) => ({ ...t, checks: !t.checks }))}
-              />
-              <TriggerToggleRow
-                label="PR merged or closed"
-                checked={triggers.prState}
-                theme={theme}
-                onToggle={() => setTriggers((t) => ({ ...t, prState: !t.prState }))}
-              />
-            </View>
-
-            <View style={{ gap: 6 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-                FALLBACK TIMER (OPTIONAL)
-              </Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                {fallbackPresets.map((preset) => {
-                  const selected = fallbackId === preset.id;
-                  return (
-                    <Pressable
-                      key={preset.id}
-                      accessibilityRole="button"
-                      onPress={() => setFallbackId(preset.id)}
-                      style={{
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                        borderRadius: 6,
-                        backgroundColor: selected ? colors.accent : colors.surface1,
-                        borderWidth: 1,
-                        borderColor: selected ? colors.accent : colors.border,
-                      }}
-                    >
-                      <Text
-                        style={{
-                          color: selected ? colors.accentForeground : colors.foreground,
-                          fontSize: 12,
-                        }}
-                      >
-                        {preset.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-
-            {error ? (
-              <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text>
-            ) : null}
-
-            <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  setError(null);
-                  setMode("menu");
-                }}
-                style={{
-                  paddingHorizontal: 12,
-                  paddingVertical: 8,
-                  borderRadius: 6,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                }}
-              >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Back</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                disabled={pending}
-                onPress={handleConfirmGitHubCustom}
-                style={{
-                  paddingHorizontal: 14,
-                  paddingVertical: 8,
-                  borderRadius: 6,
-                  backgroundColor: colors.accent,
-                }}
-              >
-                <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
-                  {pending ? "Snoozing…" : "Snooze until activity"}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        ) : null}
-
-        {mode === "time-custom" ? (
-          <View style={{ gap: 12 }}>
+            {/* Switch between Custom Time and Custom GitHub */}
             <View style={{ flexDirection: "row", gap: 6 }}>
-              {(["duration", "date"] as const).map((tab) => {
-                const active = customTimeMode === tab;
+              {(
+                [
+                  { id: "time", label: "Time" },
+                  { id: "github", label: "GitHub activity" },
+                ] as const
+              ).map((tab) => {
+                const active = customTab === tab.id;
                 return (
                   <Pressable
-                    key={tab}
+                    key={tab.id}
                     accessibilityRole="button"
                     onPress={() => {
-                      setCustomTimeMode(tab);
+                      setCustomTab(tab.id);
                       setError(null);
                     }}
                     style={{
@@ -455,135 +325,309 @@ export function SnoozeModal({
                     }}
                   >
                     <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
-                      {tab === "duration" ? "In duration" : "Date & time"}
+                      {tab.label}
                     </Text>
                   </Pressable>
                 );
               })}
             </View>
 
-            {customTimeMode === "duration" ? (
-              <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
-                <TextInput
-                  value={durationAmount}
-                  onChangeText={setDurationAmount}
-                  keyboardType="numeric"
-                  style={{
-                    width: 72,
-                    color: colors.foreground,
-                    backgroundColor: colors.surface1,
-                    borderColor: colors.border,
-                    borderWidth: 1,
-                    borderRadius: 6,
-                    paddingHorizontal: 10,
-                    paddingVertical: 8,
-                    fontSize: 13,
-                  }}
-                />
-                {(["minutes", "hours", "days"] as const).map((unit) => {
-                  const selected = durationUnit === unit;
-                  return (
-                    <Pressable
-                      key={unit}
-                      accessibilityRole="button"
-                      onPress={() => setDurationUnit(unit)}
-                      style={{
-                        paddingHorizontal: 10,
-                        paddingVertical: 8,
-                        borderRadius: 6,
-                        backgroundColor: selected ? colors.accent : colors.surface1,
-                        borderWidth: 1,
-                        borderColor: selected ? colors.accent : colors.border,
-                      }}
-                    >
-                      <Text
+            {customTab === "time" ? (
+              <View style={{ gap: 12 }}>
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  {(["duration", "date"] as const).map((tab) => {
+                    const active = customTimeMode === tab;
+                    return (
+                      <Pressable
+                        key={tab}
+                        accessibilityRole="button"
+                        onPress={() => {
+                          setCustomTimeMode(tab);
+                          setError(null);
+                        }}
                         style={{
-                          color: selected ? colors.accentForeground : colors.foreground,
-                          fontSize: 12,
+                          flex: 1,
+                          alignItems: "center",
+                          paddingVertical: 6,
+                          borderRadius: 6,
+                          backgroundColor: active ? colors.surface2 : "transparent",
+                          borderWidth: 1,
+                          borderColor: active ? colors.border : "transparent",
                         }}
                       >
-                        {unit}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
+                        <Text
+                          style={{
+                            color: active ? colors.foreground : colors.foregroundMuted,
+                            fontSize: 12,
+                          }}
+                        >
+                          {tab === "duration" ? "In duration" : "Date & time"}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                {customTimeMode === "duration" ? (
+                  <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+                    <TextInput
+                      value={durationAmount}
+                      onChangeText={setDurationAmount}
+                      keyboardType="numeric"
+                      style={{
+                        width: 72,
+                        color: colors.foreground,
+                        backgroundColor: colors.surface1,
+                        borderColor: colors.border,
+                        borderWidth: 1,
+                        borderRadius: 6,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 13,
+                      }}
+                    />
+                    {(["minutes", "hours", "days"] as const).map((unit) => {
+                      const selected = durationUnit === unit;
+                      return (
+                        <Pressable
+                          key={unit}
+                          accessibilityRole="button"
+                          onPress={() => setDurationUnit(unit)}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                            borderRadius: 6,
+                            backgroundColor: selected ? colors.accent : colors.surface1,
+                            borderWidth: 1,
+                            borderColor: selected ? colors.accent : colors.border,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: selected ? colors.accentForeground : colors.foreground,
+                              fontSize: 12,
+                            }}
+                          >
+                            {unit}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                ) : (
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    <TextInput
+                      value={dateStr}
+                      onChangeText={setDateStr}
+                      placeholder="YYYY-MM-DD"
+                      placeholderTextColor={colors.foregroundMuted}
+                      style={{
+                        flex: 1,
+                        color: colors.foreground,
+                        backgroundColor: colors.surface1,
+                        borderColor: colors.border,
+                        borderWidth: 1,
+                        borderRadius: 6,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 13,
+                      }}
+                    />
+                    <TextInput
+                      value={timeStr}
+                      onChangeText={setTimeStr}
+                      placeholder="HH:MM"
+                      placeholderTextColor={colors.foregroundMuted}
+                      style={{
+                        width: 90,
+                        color: colors.foreground,
+                        backgroundColor: colors.surface1,
+                        borderColor: colors.border,
+                        borderWidth: 1,
+                        borderRadius: 6,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 13,
+                      }}
+                    />
+                  </View>
+                )}
+
+                {error ? (
+                  <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text>
+                ) : null}
+
+                <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={close}
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingVertical: 8,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                    }}
+                  >
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Cancel</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={pending}
+                    onPress={handleConfirmCustomTime}
+                    style={{
+                      paddingHorizontal: 14,
+                      paddingVertical: 8,
+                      borderRadius: 6,
+                      backgroundColor: colors.accent,
+                    }}
+                  >
+                    <Text
+                      style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}
+                    >
+                      {pending ? "Snoozing…" : "Snooze"}
+                    </Text>
+                  </Pressable>
+                </View>
               </View>
             ) : (
-              <View style={{ flexDirection: "row", gap: 8 }}>
-                <TextInput
-                  value={dateStr}
-                  onChangeText={setDateStr}
-                  placeholder="YYYY-MM-DD"
-                  placeholderTextColor={colors.foregroundMuted}
-                  style={{
-                    flex: 1,
-                    color: colors.foreground,
-                    backgroundColor: colors.surface1,
-                    borderColor: colors.border,
-                    borderWidth: 1,
-                    borderRadius: 6,
-                    paddingHorizontal: 10,
-                    paddingVertical: 8,
-                    fontSize: 13,
-                  }}
-                />
-                <TextInput
-                  value={timeStr}
-                  onChangeText={setTimeStr}
-                  placeholder="HH:MM"
-                  placeholderTextColor={colors.foregroundMuted}
-                  style={{
-                    width: 90,
-                    color: colors.foreground,
-                    backgroundColor: colors.surface1,
-                    borderColor: colors.border,
-                    borderWidth: 1,
-                    borderRadius: 6,
-                    paddingHorizontal: 10,
-                    paddingVertical: 8,
-                    fontSize: 13,
-                  }}
-                />
+              <View style={{ gap: 12 }}>
+                <View style={{ gap: 4 }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                    GITHUB PR OR ISSUE URL
+                  </Text>
+                  <TextInput
+                    value={urlInput}
+                    onChangeText={(text) => {
+                      setUrlInput(text);
+                      setError(null);
+                    }}
+                    placeholder="https://github.com/owner/repo/pull/123"
+                    placeholderTextColor={colors.foregroundMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={{
+                      color: colors.foreground,
+                      backgroundColor: colors.surface1,
+                      borderColor: colors.border,
+                      borderWidth: 1,
+                      borderRadius: 6,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      fontSize: 13,
+                    }}
+                  />
+                </View>
+
+                <View style={{ gap: 6 }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                    WAKE ON
+                  </Text>
+                  <TriggerToggleRow
+                    label="New comments & review comments (from others)"
+                    checked={triggers.comments}
+                    theme={theme}
+                    onToggle={() => setTriggers((t) => ({ ...t, comments: !t.comments }))}
+                  />
+                  <TriggerToggleRow
+                    label="New PR reviews (approved / changes requested)"
+                    checked={triggers.reviews}
+                    theme={theme}
+                    onToggle={() => setTriggers((t) => ({ ...t, reviews: !t.reviews }))}
+                  />
+                  <TriggerToggleRow
+                    label="New commits pushed to branch (by others)"
+                    checked={triggers.commits}
+                    theme={theme}
+                    onToggle={() => setTriggers((t) => ({ ...t, commits: !t.commits }))}
+                  />
+                  <TriggerToggleRow
+                    label="CI / check status changes (fail or all pass)"
+                    checked={triggers.checks}
+                    theme={theme}
+                    onToggle={() => setTriggers((t) => ({ ...t, checks: !t.checks }))}
+                  />
+                  <TriggerToggleRow
+                    label="PR merged or closed"
+                    checked={triggers.prState}
+                    theme={theme}
+                    onToggle={() => setTriggers((t) => ({ ...t, prState: !t.prState }))}
+                  />
+                </View>
+
+                <View style={{ gap: 6 }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                    FALLBACK TIMER (OPTIONAL)
+                  </Text>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    {fallbackPresets.map((preset) => {
+                      const selected = fallbackId === preset.id;
+                      return (
+                        <Pressable
+                          key={preset.id}
+                          accessibilityRole="button"
+                          onPress={() => setFallbackId(preset.id)}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: 6,
+                            backgroundColor: selected ? colors.accent : colors.surface1,
+                            borderWidth: 1,
+                            borderColor: selected ? colors.accent : colors.border,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: selected ? colors.accentForeground : colors.foreground,
+                              fontSize: 12,
+                            }}
+                          >
+                            {preset.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                {error ? (
+                  <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text>
+                ) : null}
+
+                <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={close}
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingVertical: 8,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                    }}
+                  >
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Cancel</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={pending}
+                    onPress={handleConfirmGitHubCustom}
+                    style={{
+                      paddingHorizontal: 14,
+                      paddingVertical: 8,
+                      borderRadius: 6,
+                      backgroundColor: colors.accent,
+                    }}
+                  >
+                    <Text
+                      style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}
+                    >
+                      {pending ? "Snoozing…" : "Snooze until activity"}
+                    </Text>
+                  </Pressable>
+                </View>
               </View>
             )}
-
-            {error ? (
-              <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text>
-            ) : null}
-
-            <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  setError(null);
-                  setMode("menu");
-                }}
-                style={{
-                  paddingHorizontal: 12,
-                  paddingVertical: 8,
-                  borderRadius: 6,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                }}
-              >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Back</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                disabled={pending}
-                onPress={handleConfirmCustomTime}
-                style={{
-                  paddingHorizontal: 14,
-                  paddingVertical: 8,
-                  borderRadius: 6,
-                  backgroundColor: colors.accent,
-                }}
-              >
-                <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
-                  {pending ? "Snoozing…" : "Snooze"}
-                </Text>
-              </Pressable>
-            </View>
           </View>
         ) : null}
       </Modal.Content>
@@ -592,27 +636,18 @@ export function SnoozeModal({
 }
 
 function SnoozeMenuItem({
-  icon,
   label,
-  trailing,
-  chevron,
-  color,
   disabled,
   theme,
   onPress,
 }: {
-  readonly icon: string;
   readonly label: string;
-  readonly trailing?: string;
-  readonly chevron?: boolean;
-  readonly color?: string;
   readonly disabled?: boolean;
   readonly theme: PluginTheme;
   readonly onPress: () => void;
 }) {
   const [hovered, setHovered] = useState(false);
   const hoverProps = useMemo(() => webHoverProps(setHovered), []);
-  const ink = color ?? theme.colors.foreground;
 
   return (
     <Pressable
@@ -623,26 +658,18 @@ function SnoozeMenuItem({
       style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
-        gap: 8,
-        paddingHorizontal: 8,
-        paddingVertical: 6,
+        paddingHorizontal: 10,
+        paddingVertical: 7,
         borderRadius: 5,
         backgroundColor: pressed || hovered ? theme.colors.surface2 : "transparent",
       })}
     >
-      <Icon name={icon} size={13} color={ink} />
-      <Text numberOfLines={1} style={{ color: ink, fontSize: 12, lineHeight: 16, flex: 1 }}>
+      <Text
+        numberOfLines={1}
+        style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 16, flex: 1 }}
+      >
         {label}
       </Text>
-      {trailing ? (
-        <Text
-          numberOfLines={1}
-          style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
-        >
-          {trailing}
-        </Text>
-      ) : null}
-      {chevron ? <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} /> : null}
     </Pressable>
   );
 }
