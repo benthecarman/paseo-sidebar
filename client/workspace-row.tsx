@@ -258,6 +258,7 @@ export function WorkspaceRow({
       <View
         {...webProps}
         style={{
+          position: "relative",
           paddingHorizontal: 10,
           paddingVertical: 5,
           marginHorizontal: 4,
@@ -266,14 +267,16 @@ export function WorkspaceRow({
           opacity: rowOpacity,
         }}
       >
-        <View style={slimRowLineStyle}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={row.title}
-            onPress={handleOpen}
-            onLongPress={() => handleOpenMenu(null)}
-            style={slimPressAreaStyle}
-          >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={row.title}
+          onPress={handleOpen}
+          onLongPress={() => handleOpenMenu(null)}
+          style={fullRowHitTargetStyle}
+        />
+
+        <View pointerEvents="box-none" style={slimRowLineStyle}>
+          <View pointerEvents="none" style={slimPressAreaStyle}>
             {cardDisplay.showProjectIcon ? (
               <View style={fixedIconWrapStyle}>{renderProjectIcon(16, true)}</View>
             ) : null}
@@ -291,7 +294,7 @@ export function WorkspaceRow({
             >
               {row.title}
             </Text>
-          </Pressable>
+          </View>
 
           {cardDisplay.showPullRequest && pr && !showQuickActions ? (
             <Pressable
@@ -347,40 +350,42 @@ export function WorkspaceRow({
               />
             </View>
           ) : (
-            <View style={trailingMetaStyle}>
-              {section === "snoozed" && snooze ? (
-                <View style={metaItemStyle}>
-                  <Icon
-                    name={snoozeHasError ? "AlertTriangle" : snooze.mode === "time" ? "Clock" : "BellOff"}
-                    size={11}
-                    color={snoozeHasError ? colors.statusWarning : colors.accent}
-                  />
-                  <SnoozeBadgeText
-                    snooze={snooze}
-                    style={{
-                      color: snoozeHasError ? colors.statusWarning : colors.accent,
-                      fontSize: 11,
-                      lineHeight: 15,
-                    }}
-                  />
-                </View>
-              ) : section === "hidden" ? (
-                cardDisplay.showStatusBadge && effectiveIndicator === "running" ? (
-                  <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 15 }}>Working</Text>
-                ) : cardDisplay.showStatusBadge && effectiveIndicator === "needs_input" ? (
-                  <Text style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15 }}>Input</Text>
-                ) : cardDisplay.showRelativeAge && (row.lastPromptAt ?? state.hiddenAt) ? (
+            <View pointerEvents={compact ? "box-none" : "none"} style={trailingMetaStyle}>
+              <View pointerEvents="none" style={metaItemStyle}>
+                {section === "snoozed" && snooze ? (
+                  <View style={metaItemStyle}>
+                    <Icon
+                      name={snoozeHasError ? "AlertTriangle" : snooze.mode === "time" ? "Clock" : "BellOff"}
+                      size={11}
+                      color={snoozeHasError ? colors.statusWarning : colors.accent}
+                    />
+                    <SnoozeBadgeText
+                      snooze={snooze}
+                      style={{
+                        color: snoozeHasError ? colors.statusWarning : colors.accent,
+                        fontSize: 11,
+                        lineHeight: 15,
+                      }}
+                    />
+                  </View>
+                ) : section === "hidden" ? (
+                  cardDisplay.showStatusBadge && effectiveIndicator === "running" ? (
+                    <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 15 }}>Working</Text>
+                  ) : cardDisplay.showStatusBadge && effectiveIndicator === "needs_input" ? (
+                    <Text style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 15 }}>Input</Text>
+                  ) : cardDisplay.showRelativeAge && (row.lastPromptAt ?? state.hiddenAt) ? (
+                    <RelativeAgeText
+                      isoTimestamp={(row.lastPromptAt ?? state.hiddenAt)!}
+                      style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
+                    />
+                  ) : null
+                ) : section === "settled" && cardDisplay.showRelativeAge && state.settledAt ? (
                   <RelativeAgeText
-                    isoTimestamp={(row.lastPromptAt ?? state.hiddenAt)!}
+                    isoTimestamp={state.settledAt}
                     style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
                   />
-                ) : null
-              ) : section === "settled" && cardDisplay.showRelativeAge && state.settledAt ? (
-                <RelativeAgeText
-                  isoTimestamp={state.settledAt}
-                  style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
-                />
-              ) : null}
+                ) : null}
+              </View>
               {compact ? (
                 <ActionIconButton
                   icon="MoreHorizontal"
@@ -440,11 +445,11 @@ export function WorkspaceRow({
     metaNodes.push({
       key: "project",
       node: (
-        <Pressable accessibilityRole="button" onPress={handleOpen} style={metaShrinkStyle}>
+        <View pointerEvents="none" style={metaShrinkStyle}>
           <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
             {row.projectDisplayName}
           </Text>
-        </Pressable>
+        </View>
       ),
     });
   }
@@ -453,7 +458,7 @@ export function WorkspaceRow({
     metaNodes.push({
       key: "status",
       node: (
-        <Pressable accessibilityRole="button" onPress={handleOpen} style={metaItemStyle}>
+        <View pointerEvents="none" style={metaItemStyle}>
           <Text
             numberOfLines={1}
             style={{ color: statusBadge.color, fontSize: 11.5, lineHeight: 16, fontWeight: "500" }}
@@ -466,7 +471,7 @@ export function WorkspaceRow({
               style={{ color: statusBadge.color, fontSize: 11.5, lineHeight: 16, fontWeight: "500" }}
             />
           ) : null}
-        </Pressable>
+        </View>
       ),
     });
   }
@@ -475,7 +480,7 @@ export function WorkspaceRow({
     metaNodes.push({
       key: "branch",
       node: (
-        <Pressable accessibilityRole="button" onPress={handleOpen} style={branchInlineStyle}>
+        <View pointerEvents="none" style={branchInlineStyle}>
           <View style={fixedIconWrapStyle}>
             <Icon name="GitBranch" size={11} color={colors.foregroundMuted} />
           </View>
@@ -486,7 +491,7 @@ export function WorkspaceRow({
           >
             {row.branch}
           </Text>
-        </Pressable>
+        </View>
       ),
     });
   }
@@ -541,11 +546,11 @@ export function WorkspaceRow({
     metaNodes.push({
       key: "host",
       node: (
-        <Pressable accessibilityRole="button" onPress={handleOpen} style={metaShrinkStyle}>
+        <View pointerEvents="none" style={metaShrinkStyle}>
           <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
             {hostLabel}
           </Text>
-        </Pressable>
+        </View>
       ),
     });
   }
@@ -554,10 +559,12 @@ export function WorkspaceRow({
     metaNodes.push({
       key: "age",
       node: (
-        <RelativeAgeText
-          isoTimestamp={restingAgeIso}
-          style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}
-        />
+        <View pointerEvents="none">
+          <RelativeAgeText
+            isoTimestamp={restingAgeIso}
+            style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}
+          />
+        </View>
       ),
     });
   }
@@ -571,6 +578,7 @@ export function WorkspaceRow({
     <View
       {...webProps}
       style={{
+        position: "relative",
         paddingHorizontal: 10,
         paddingVertical: isSingleLine ? 5 : 6,
         marginHorizontal: 4,
@@ -579,15 +587,18 @@ export function WorkspaceRow({
         opacity: rowOpacity,
       }}
     >
+      {/* Full-box hit target so clicking any pixel of the card switches to this workspace */}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${row.title}${statusBadge ? `, ${statusBadge.label}` : ""}${row.projectDisplayName ? `, ${row.projectDisplayName}` : ""}`}
+        onPress={handleOpen}
+        onLongPress={() => handleOpenMenu(null)}
+        style={fullRowHitTargetStyle}
+      />
+
       {/* Line 1: Leading visual (icon + corner status dot) + Title + SIBLING trailing diffstat / age / hover actions */}
-      <View style={titleLineStyle}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`${row.title}${statusBadge ? `, ${statusBadge.label}` : ""}${row.projectDisplayName ? `, ${row.projectDisplayName}` : ""}`}
-          onPress={handleOpen}
-          onLongPress={() => handleOpenMenu(null)}
-          style={titlePressAreaStyle}
-        >
+      <View pointerEvents="box-none" style={titleLineStyle}>
+        <View pointerEvents="none" style={titlePressAreaStyle}>
           {hasLeadingVisual ? (
             cardDisplay.showProjectIcon ? (
               <View style={projectIconSlotStyle}>
@@ -636,7 +647,7 @@ export function WorkspaceRow({
           >
             {row.title}
           </Text>
-        </Pressable>
+        </View>
 
         {showQuickActions ? (
           <View style={quickActionsStyle}>
@@ -663,25 +674,27 @@ export function WorkspaceRow({
             />
           </View>
         ) : (
-          <View style={trailingMetaStyle}>
-            {section === "pinned" ? (
-              <Icon name="Pin" size={11} color={colors.foregroundMuted} />
-            ) : null}
-            {hasDiffStat && row.diffStat ? (
-              <Pressable accessibilityRole="button" onPress={handleOpen} style={diffStatStyle}>
-                <Text style={{ color: colors.statusSuccess, fontSize: 11.5, lineHeight: 16 }}>
-                  +{row.diffStat.additions}
-                </Text>
-                <Text style={{ color: colors.statusDanger, fontSize: 11.5, lineHeight: 16 }}>
-                  -{row.diffStat.deletions}
-                </Text>
-              </Pressable>
-            ) : showAgeOnTitleLine && restingAgeIso ? (
-              <RelativeAgeText
-                isoTimestamp={restingAgeIso}
-                style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}
-              />
-            ) : null}
+          <View pointerEvents={compact ? "box-none" : "none"} style={trailingMetaStyle}>
+            <View pointerEvents="none" style={metaItemStyle}>
+              {section === "pinned" ? (
+                <Icon name="Pin" size={11} color={colors.foregroundMuted} />
+              ) : null}
+              {hasDiffStat && row.diffStat ? (
+                <View style={diffStatStyle}>
+                  <Text style={{ color: colors.statusSuccess, fontSize: 11.5, lineHeight: 16 }}>
+                    +{row.diffStat.additions}
+                  </Text>
+                  <Text style={{ color: colors.statusDanger, fontSize: 11.5, lineHeight: 16 }}>
+                    -{row.diffStat.deletions}
+                  </Text>
+                </View>
+              ) : showAgeOnTitleLine && restingAgeIso ? (
+                <RelativeAgeText
+                  isoTimestamp={restingAgeIso}
+                  style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}
+                />
+              ) : null}
+            </View>
             {compact ? (
               <ActionIconButton
                 icon="MoreHorizontal"
@@ -697,13 +710,15 @@ export function WorkspaceRow({
 
       {/* Line 2: Flat `·`-separated native Paseo subtitle aligned beneath the title */}
       {hasMetaRow ? (
-        <View style={[metaLineStyle, { paddingLeft: leadingWidthOffset }]}>
+        <View pointerEvents="box-none" style={[metaLineStyle, { paddingLeft: leadingWidthOffset }]}>
           {metaNodes.map((item, idx) => (
             <Fragment key={item.key}>
               {idx > 0 ? (
-                <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16, opacity: 0.6 }}>
-                  ·
-                </Text>
+                <View pointerEvents="none">
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16, opacity: 0.6 }}>
+                    ·
+                  </Text>
+                </View>
               ) : null}
               {item.node}
             </Fragment>
@@ -713,11 +728,7 @@ export function WorkspaceRow({
 
       {/* Woke reason line (only while freshly woken & unvisited) */}
       {woke ? (
-        <Pressable
-          accessibilityRole="button"
-          onPress={handleOpen}
-          style={[wokeLineStyle, { paddingLeft: leadingWidthOffset }]}
-        >
+        <View pointerEvents="none" style={[wokeLineStyle, { paddingLeft: leadingWidthOffset }]}>
           <Icon name="Bell" size={11} color={colors.statusWarning} />
           <Text
             numberOfLines={1}
@@ -725,7 +736,7 @@ export function WorkspaceRow({
           >
             {woke.summary}
           </Text>
-        </Pressable>
+        </View>
       ) : null}
     </View>
   );
@@ -759,6 +770,15 @@ function ActionIconButton({
     </Pressable>
   );
 }
+
+const fullRowHitTargetStyle = {
+  position: "absolute",
+  top: 0,
+  right: 0,
+  bottom: 0,
+  left: 0,
+  borderRadius: 6,
+} as const;
 
 const titleLineStyle = {
   flexDirection: "row",
