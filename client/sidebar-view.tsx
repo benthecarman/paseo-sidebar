@@ -81,7 +81,10 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [settledLimit, setSettledLimit] = useState(SETTLED_PAGE_SIZE);
   const [undoEntry, setUndoEntry] = useState<UndoEntry | null>(null);
-  const [snoozeTargetRef, setSnoozeTargetRef] = useState<WorkspaceRef | null>(null);
+  const [snoozeTarget, setSnoozeTarget] = useState<{
+    readonly ref: WorkspaceRef;
+    readonly anchor: MenuAnchorPoint | null;
+  } | null>(null);
   const [menuTarget, setMenuTarget] = useState<{
     readonly ref: WorkspaceRef;
     readonly anchor: MenuAnchorPoint | null;
@@ -148,8 +151,8 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           undoEntry={undoEntry}
           setUndoEntry={setUndoEntry}
           showUndo={showUndo}
-          snoozeTargetRef={snoozeTargetRef}
-          setSnoozeTargetRef={setSnoozeTargetRef}
+          snoozeTarget={snoozeTarget}
+          setSnoozeTarget={setSnoozeTarget}
           menuTarget={menuTarget}
           setMenuTarget={setMenuTarget}
           linkTargetRef={linkTargetRef}
@@ -234,8 +237,8 @@ function InboxSidebarBody({
   undoEntry,
   setUndoEntry,
   showUndo,
-  snoozeTargetRef,
-  setSnoozeTargetRef,
+  snoozeTarget,
+  setSnoozeTarget,
   menuTarget,
   setMenuTarget,
   linkTargetRef,
@@ -256,8 +259,10 @@ function InboxSidebarBody({
   readonly undoEntry: UndoEntry | null;
   readonly setUndoEntry: (entry: UndoEntry | null) => void;
   readonly showUndo: (entry: UndoEntry) => void;
-  readonly snoozeTargetRef: WorkspaceRef | null;
-  readonly setSnoozeTargetRef: (ref: WorkspaceRef | null) => void;
+  readonly snoozeTarget: { readonly ref: WorkspaceRef; readonly anchor: MenuAnchorPoint | null } | null;
+  readonly setSnoozeTarget: (
+    target: { readonly ref: WorkspaceRef; readonly anchor: MenuAnchorPoint | null } | null,
+  ) => void;
   readonly menuTarget: { readonly ref: WorkspaceRef; readonly anchor: MenuAnchorPoint | null } | null;
   readonly setMenuTarget: (
     target: { readonly ref: WorkspaceRef; readonly anchor: MenuAnchorPoint | null } | null,
@@ -377,7 +382,7 @@ function InboxSidebarBody({
         }
         view.navigation.openWorkspace(ref);
       },
-      onSnooze: (ref) => setSnoozeTargetRef(ref),
+      onSnooze: (ref, anchor) => setSnoozeTarget({ ref, anchor }),
       onWake: (ref) => {
         const entry = byKey.get(ref.key);
         if (!entry) return;
@@ -419,12 +424,12 @@ function InboxSidebarBody({
       },
       onOpenMenu: (ref, anchor) => setMenuTarget({ ref, anchor }),
     }),
-    [byKey, paseo, view.navigation, runAction, setSnoozeTargetRef, setMenuTarget],
+    [byKey, paseo, view.navigation, runAction, setSnoozeTarget, setMenuTarget],
   );
 
   const { colors } = view.theme;
 
-  const snoozeEntry = snoozeTargetRef ? (byKey.get(snoozeTargetRef.key) ?? null) : null;
+  const snoozeEntry = snoozeTarget ? (byKey.get(snoozeTarget.ref.key) ?? null) : null;
   const menuEntry = menuTarget ? (byKey.get(menuTarget.ref.key) ?? null) : null;
   const linkEntry = linkTargetRef ? (byKey.get(linkTargetRef.key) ?? null) : null;
 
@@ -591,12 +596,14 @@ function InboxSidebarBody({
         ) : null}
       </ScrollView>
 
-      {/* Snooze modal */}
+      {/* Snooze floating dropdown / modal */}
       <SnoozeModal
         open={snoozeEntry !== null}
         onOpenChange={(open) => {
-          if (!open) setSnoozeTargetRef(null);
+          if (!open) setSnoozeTarget(null);
         }}
+        anchor={snoozeTarget?.anchor ?? null}
+        compact={view.layout.compact}
         workspaceTitle={snoozeEntry ? (snoozeEntry.snapshot.title ?? snoozeEntry.snapshot.name) : ""}
         detectedTarget={snoozeDetectedTarget}
         defaultTriggers={hostValues.defaultTriggers}
@@ -676,7 +683,7 @@ function InboxSidebarBody({
         onQuickGitHubSnooze={() => {
           if (!menuEntry) return;
           if (!menuDetectedTarget) {
-            setSnoozeTargetRef(menuEntry.snapshot.ref);
+            setSnoozeTarget({ ref: menuEntry.snapshot.ref, anchor: menuTarget?.anchor ?? null });
             return;
           }
           void runAction(() =>
@@ -695,7 +702,9 @@ function InboxSidebarBody({
           );
         }}
         onOpenSnoozeModal={() => {
-          if (menuEntry) setSnoozeTargetRef(menuEntry.snapshot.ref);
+          if (menuEntry) {
+            setSnoozeTarget({ ref: menuEntry.snapshot.ref, anchor: menuTarget?.anchor ?? null });
+          }
         }}
         onWake={() => {
           if (!menuEntry) return;

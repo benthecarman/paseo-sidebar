@@ -1,13 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
-import { formatGitHubTargetShort, parseGitHubUrl } from "../shared/github-url";
-import {
-  formatTriggersSummary,
-  type GitHubTarget,
-  type GitHubTriggers,
-} from "../shared/metadata";
+import { Platform, Pressable, Modal as RNModal, Text, View } from "react-native";
+import { parseGitHubUrl } from "../shared/github-url";
+import type { GitHubTarget, GitHubTriggers } from "../shared/metadata";
 import {
   localSnoozeDate,
   localSnoozeTime,
@@ -16,12 +12,23 @@ import {
   resolveSnoozePresets,
   type FallbackTimerPresetId,
 } from "../shared/snooze";
+import {
+  clampMenuPosition,
+  useWebMenuDismiss,
+  webBackdropContextMenuProps,
+  webHoverProps,
+  type MenuAnchorPoint,
+} from "./web";
 
 type ModalMode = "menu" | "github-custom" | "time-custom";
+
+const FLOATING_SNOOZE_WIDTH = 248;
 
 export function SnoozeModal({
   open,
   onOpenChange,
+  anchor,
+  compact,
   workspaceTitle,
   detectedTarget,
   defaultTriggers,
@@ -31,6 +38,8 @@ export function SnoozeModal({
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
+  readonly anchor: MenuAnchorPoint | null;
+  readonly compact: boolean;
   readonly workspaceTitle: string;
   readonly detectedTarget: GitHubTarget | null;
   readonly defaultTriggers: GitHubTriggers;
@@ -54,6 +63,7 @@ export function SnoozeModal({
   const [timeStr, setTimeStr] = useState("09:00");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [measuredHeight, setMeasuredHeight] = useState(260);
 
   useEffect(() => {
     if (!open) return;
@@ -70,6 +80,18 @@ export function SnoozeModal({
     setTimeStr(localSnoozeTime(new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 0)));
     setError(null);
   }, [open, detectedTarget?.url, defaultTriggers]);
+
+  const close = useCallback(() => onOpenChange(false), [onOpenChange]);
+  const useFloatingMenu =
+    open && mode === "menu" && !compact && Platform.OS === "web" && anchor !== null;
+  useWebMenuDismiss(useFloatingMenu, close);
+
+  const position = useMemo(() => {
+    if (!anchor) return { x: 16, y: 16 };
+    return clampMenuPosition(anchor, FLOATING_SNOOZE_WIDTH, measuredHeight);
+  }, [anchor, measuredHeight]);
+
+  const backdropContextProps = useMemo(() => webBackdropContextMenuProps(close), [close]);
 
   const timePresets = useMemo(() => (open ? resolveSnoozePresets(new Date()) : []), [open]);
   const fallbackPresets = useMemo(
@@ -160,119 +182,114 @@ export function SnoozeModal({
   }, [customTimeMode, durationAmount, durationUnit, dateStr, timeStr, onSnoozeTime, onOpenChange]);
 
   const { colors } = theme;
-  const triggerSubtitle = detectedTarget
-    ? `${formatGitHubTargetShort(detectedTarget)} · ${formatTriggersSummary(defaultTriggers)}`
-    : "Paste a PR or issue URL to watch";
+  const ghTrailing = detectedTarget ? `#${detectedTarget.number}` : "URL…";
+
+  const flatMenuItems = (
+    <View style={{ gap: 1 }}>
+      <SnoozeMenuItem
+        icon="GitPullRequest"
+        label="Until GitHub activity"
+        trailing={ghTrailing}
+        color={colors.accent}
+        disabled={pending}
+        theme={theme}
+        onPress={handleOneClickGitHub}
+      />
+
+      {timePresets.map((preset) => (
+        <SnoozeMenuItem
+          key={preset.id}
+          icon="Clock"
+          label={preset.label}
+          trailing={preset.whenLabel}
+          disabled={pending}
+          theme={theme}
+          onPress={async () => {
+            setPending(true);
+            try {
+              await onSnoozeTime(preset.snoozedUntil);
+              onOpenChange(false);
+            } finally {
+              setPending(false);
+            }
+          }}
+        />
+      ))}
+
+      <View
+        style={{
+          height: 1,
+          backgroundColor: colors.border,
+          marginVertical: 4,
+          marginHorizontal: 4,
+        }}
+      />
+
+      <SnoozeMenuItem
+        icon="SlidersHorizontal"
+        label="Custom GitHub…"
+        chevron
+        disabled={pending}
+        theme={theme}
+        onPress={() => setMode("github-custom")}
+      />
+
+      <SnoozeMenuItem
+        icon="Calendar"
+        label="Custom time…"
+        chevron
+        disabled={pending}
+        theme={theme}
+        onPress={() => setMode("time-custom")}
+      />
+    </View>
+  );
+
+  // Desktop/web floating snooze dropdown anchored right at cursor
+  if (useFloatingMenu) {
+    return (
+      <RNModal visible transparent animationType="none" onRequestClose={close}>
+        <View style={{ flex: 1 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close snooze menu"
+            onPress={close}
+            style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+            {...backdropContextProps}
+          />
+          <View
+            onLayout={(e) => {
+              const h = Math.ceil(e.nativeEvent.layout.height);
+              if (h > 0 && h !== measuredHeight) setMeasuredHeight(h);
+            }}
+            style={{
+              position: "absolute",
+              left: position.x,
+              top: position.y,
+              width: FLOATING_SNOOZE_WIDTH,
+              backgroundColor: colors.surface1,
+              borderColor: colors.border,
+              borderWidth: 1,
+              borderRadius: 8,
+              padding: 4,
+              shadowColor: "#000000",
+              shadowOpacity: 0.35,
+              shadowRadius: 16,
+              shadowOffset: { width: 0, height: 6 },
+              elevation: 12,
+            }}
+          >
+            {flatMenuItems}
+          </View>
+        </View>
+      </RNModal>
+    );
+  }
 
   return (
     <Modal title={`Snooze — ${workspaceTitle}`} open={open} onOpenChange={onOpenChange}>
       <Modal.Content>
-        {mode === "menu" ? (
-          <View style={{ gap: 6 }}>
-            {/* Primary one-click GitHub snooze */}
-            <Pressable
-              accessibilityRole="button"
-              disabled={pending}
-              onPress={handleOneClickGitHub}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 10,
-                paddingHorizontal: 12,
-                paddingVertical: 10,
-                borderRadius: 8,
-                backgroundColor: colors.surface2,
-                borderWidth: 1,
-                borderColor: colors.accent,
-              }}
-            >
-              <Icon name="GitPullRequest" size={16} color={colors.accent} />
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
-                  Until GitHub activity
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  style={{ color: colors.foregroundMuted, fontSize: 11, marginTop: 1 }}
-                >
-                  {triggerSubtitle}
-                </Text>
-              </View>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              disabled={pending}
-              onPress={() => setMode("github-custom")}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                paddingHorizontal: 12,
-                paddingVertical: 8,
-                borderRadius: 6,
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <Icon name="SlidersHorizontal" size={14} color={colors.foregroundMuted} />
-                <Text style={{ color: colors.foreground, fontSize: 13 }}>
-                  Until GitHub activity (custom)…
-                </Text>
-              </View>
-              <Icon name="ChevronRight" size={14} color={colors.foregroundMuted} />
-            </Pressable>
-
-            <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 4 }} />
-
-            {/* Time presets */}
-            {timePresets.map((preset) => (
-              <Pressable
-                key={preset.id}
-                accessibilityRole="button"
-                disabled={pending}
-                onPress={async () => {
-                  setPending(true);
-                  try {
-                    await onSnoozeTime(preset.snoozedUntil);
-                    onOpenChange(false);
-                  } finally {
-                    setPending(false);
-                  }
-                }}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  paddingHorizontal: 12,
-                  paddingVertical: 8,
-                  borderRadius: 6,
-                }}
-              >
-                <Text style={{ color: colors.foreground, fontSize: 13 }}>{preset.label}</Text>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                  {preset.whenLabel}
-                </Text>
-              </Pressable>
-            ))}
-
-            <Pressable
-              accessibilityRole="button"
-              disabled={pending}
-              onPress={() => setMode("time-custom")}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                paddingHorizontal: 12,
-                paddingVertical: 8,
-                borderRadius: 6,
-              }}
-            >
-              <Text style={{ color: colors.foreground, fontSize: 13 }}>Custom time…</Text>
-              <Icon name="ChevronRight" size={14} color={colors.foregroundMuted} />
-            </Pressable>
-          </View>
-        ) : null}
+        {mode === "menu" ? flatMenuItems : null}
 
         {mode === "github-custom" ? (
           <View style={{ gap: 12 }}>
@@ -571,6 +588,62 @@ export function SnoozeModal({
         ) : null}
       </Modal.Content>
     </Modal>
+  );
+}
+
+function SnoozeMenuItem({
+  icon,
+  label,
+  trailing,
+  chevron,
+  color,
+  disabled,
+  theme,
+  onPress,
+}: {
+  readonly icon: string;
+  readonly label: string;
+  readonly trailing?: string;
+  readonly chevron?: boolean;
+  readonly color?: string;
+  readonly disabled?: boolean;
+  readonly theme: PluginTheme;
+  readonly onPress: () => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const hoverProps = useMemo(() => webHoverProps(setHovered), []);
+  const ink = color ?? theme.colors.foreground;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      disabled={disabled}
+      onPress={onPress}
+      {...hoverProps}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        paddingHorizontal: 8,
+        paddingVertical: 6,
+        borderRadius: 5,
+        backgroundColor: pressed || hovered ? theme.colors.surface2 : "transparent",
+      })}
+    >
+      <Icon name={icon} size={13} color={ink} />
+      <Text numberOfLines={1} style={{ color: ink, fontSize: 12, lineHeight: 16, flex: 1 }}>
+        {label}
+      </Text>
+      {trailing ? (
+        <Text
+          numberOfLines={1}
+          style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}
+        >
+          {trailing}
+        </Text>
+      ) : null}
+      {chevron ? <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} /> : null}
+    </Pressable>
   );
 }
 

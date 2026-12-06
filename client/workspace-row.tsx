@@ -96,7 +96,7 @@ const selectRowData = (workspace: PluginWorkspaceSnapshot) => ({
 
 export interface WorkspaceRowCallbacks {
   readonly onOpen: (ref: WorkspaceRef) => void;
-  readonly onSnooze: (ref: WorkspaceRef) => void;
+  readonly onSnooze: (ref: WorkspaceRef, anchor: MenuAnchorPoint | null) => void;
   readonly onWake: (ref: WorkspaceRef) => void;
   readonly onSettle: (ref: WorkspaceRef) => void;
   readonly onUnsettle: (ref: WorkspaceRef) => void;
@@ -132,7 +132,10 @@ export function WorkspaceRow({
   const pr = useMemo(() => (row ? readWorkspacePr(row.metadata) : null), [row]);
 
   const handleOpen = useCallback(() => callbacks.onOpen(reference), [callbacks, reference]);
-  const handleSnooze = useCallback(() => callbacks.onSnooze(reference), [callbacks, reference]);
+  const handleSnooze = useCallback(
+    (event?: unknown) => callbacks.onSnooze(reference, extractPressAnchor(event)),
+    [callbacks, reference],
+  );
   const handleWake = useCallback(() => callbacks.onWake(reference), [callbacks, reference]);
   const handleSettle = useCallback(() => callbacks.onSettle(reference), [callbacks, reference]);
   const handleUnsettle = useCallback(() => callbacks.onUnsettle(reference), [callbacks, reference]);
