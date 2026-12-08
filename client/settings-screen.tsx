@@ -46,6 +46,15 @@ const INACTIVITY_DAYS_OPTIONS = [
   { label: "14 days", value: "14" },
 ] as const;
 
+const ARCHIVE_AFTER_DAYS_OPTIONS = [
+  { label: "Disabled", value: "0" },
+  { label: "1 day", value: "1" },
+  { label: "3 days", value: "3" },
+  { label: "7 days", value: "7" },
+  { label: "14 days", value: "14" },
+  { label: "30 days", value: "30" },
+] as const;
+
 export function InboxSidebarSettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(sidebarHostSettings);
   const layoutSettings = useSettings(sidebarLayoutSettings);
@@ -422,6 +431,33 @@ function ReadySettingsForm({
             value={values.wakeOnAgentAttention}
             disabled={settings.saving}
             onValueChange={(wakeOnAgentAttention) => savePatch({ wakeOnAgentAttention })}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="Auto-archive settled worktrees">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Archive settled worktrees when PR merges"
+            hint="Archives clean, idle Paseo worktrees whose merged PR commits are included in the default branch (or match the exact squash/rebase PR commit)."
+            value={values.archiveSettledOnPrMerged}
+            disabled={settings.saving}
+            onValueChange={(archiveSettledOnPrMerged) => savePatch({ archiveSettledOnPrMerged })}
+          />
+          <SettingsSelect
+            label="Archive settled worktrees after inactivity"
+            hint="Archives clean, idle Paseo worktrees that have been settled and inactive for this many days."
+            value={String(values.archiveSettledAfterDays)}
+            options={ARCHIVE_AFTER_DAYS_OPTIONS}
+            disabled={settings.saving}
+            onValueChange={(next) => savePatch({ archiveSettledAfterDays: Number(next) })}
+          />
+          <SettingsSwitch
+            label="Archive unchanged settled worktrees"
+            hint="Archives clean, idle Paseo worktrees with no commits beyond the remote default branch."
+            value={values.archiveSettledUnchanged}
+            disabled={settings.saving}
+            onValueChange={(archiveSettledUnchanged) => savePatch({ archiveSettledUnchanged })}
           />
         </SettingsCard>
       </SettingsSection>

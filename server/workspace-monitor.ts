@@ -1,9 +1,10 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import path from "node:path";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 type PaseoWorkspace = Awaited<ReturnType<PaseoApi["workspaces"]["list"]>>["entries"][number];
 type PaseoProject = Awaited<ReturnType<PaseoApi["projects"]["list"]>>["projects"][number];
-import { parseGitHubUrl } from "../shared/github-url";
+import { parseGitHubRemoteUrl, parseGitHubUrl } from "../shared/github-url";
 import {
   ICON_META_KEY,
   PR_META_KEY,
@@ -27,10 +28,30 @@ import {
 import { isSettledWorkspaceResumed } from "../shared/sections";
 import { DEFAULT_HOST_SETTINGS, type SidebarHostValues } from "../shared/settings";
 import { isSnoozedWorkspaceResumed, isTimerElapsed, nextSnoozeWakeMs } from "../shared/snooze";
+import {
+  computeAutoArchiveActivityAtMs,
+  fetchRemoteTrackingBranch,
+  hasAnyAutoArchiveRule,
+  inspectLocalWorktreeGitState,
+  isAutoArchiveEligiblePrecheck,
+  isAutoArchiveInactivityEligible,
+  isCommitAncestor,
+  isPullRequestVerifiedMerged,
+  isTerminalBlockingWorktree,
+  resolveCommitSha,
+  resolvePrimaryRemoteName,
+  resolveRemoteDefaultBranchName,
+  verifyWorktreeDirectorySafety,
+  type AutoArchiveReason,
+  type AutoArchiveWorkspaceInput,
+  type TerminalEntry,
+  type VerifiedPrMergeState,
+} from "./auto-archive";
 import { evaluateAutoSettleCandidate } from "./auto-settle";
 import { GitHubAuthStore } from "./github-auth";
 import {
   BranchPrResolver,
+  fetchPrMergeInfo,
   fetchTargetDetail,
   probeTargetsBatch,
   type BranchPrCandidate,
@@ -49,6 +70,7 @@ import { cancelTimer, logError, scheduleTimer, type TimerHandle } from "./runtim
 
 const MAX_TIMER_SLEEP_MS = 60 * 60_000;
 const AUTO_SETTLE_SWEEP_MS = 5 * 60_000;
+const AUTO_ARCHIVE_SWEEP_MS = 60 * 60_000;
 const MAX_BACKOFF_MS = 15 * 60_000;
 const STARTUP_CONCURRENCY = 4;
 
@@ -77,6 +99,8 @@ export class WorkspaceMonitor {
   private readonly titleRegenInFlight = new Set<string>();
   private readonly unsettleInFlight = new Set<string>();
   private readonly unsnoozeInFlight = new Set<string>();
+  private readonly autoSettleInFlight = new Set<string>();
+  private readonly archiveInFlight = new Set<string>();
   private readonly iconSyncInFlight = new Map<string, Promise<void>>();
   private readonly iconSyncPending = new Set<string>();
   private readonly iconSyncForced = new Set<string>();
@@ -93,6 +117,9 @@ export class WorkspaceMonitor {
   private timeWakeTimer: TimerHandle | null = null;
   private scheduledTimeWakeTargetMs: number | null = null;
   private autoSettleTimer: TimerHandle | null = null;
+  private autoArchiveTimer: TimerHandle | null = null;
+  private autoArchiveSweepPromise: Promise<void> | null = null;
+  private autoArchiveSweepPending = false;
   private pollInFlight = false;
   private consecutivePollErrors = 0;
 
@@ -120,6 +147,16 @@ export class WorkspaceMonitor {
     this.scheduleTimeWake();
     if (previous.inactivitySettleDays !== next.inactivitySettleDays) {
       this.scheduleAutoSettleSweep();
+    }
+    const autoArchiveSettingsChanged =
+      previous.archiveSettledOnPrMerged !== next.archiveSettledOnPrMerged ||
+      previous.archiveSettledAfterDays !== next.archiveSettledAfterDays ||
+      previous.archiveSettledUnchanged !== next.archiveSettledUnchanged;
+    if (autoArchiveSettingsChanged) {
+      this.scheduleAutoArchiveSweep();
+      if (hasAnyAutoArchiveRule(next)) {
+        void this.triggerAutoArchiveSweep();
+      }
     }
   }
 
@@ -262,6 +299,7 @@ export class WorkspaceMonitor {
     }
 
     this.scheduleAutoSettleSweep();
+    this.scheduleAutoArchiveSweep();
   }
 
   async stop(): Promise<void> {
@@ -269,11 +307,14 @@ export class WorkspaceMonitor {
     cancelTimer(this.githubPollTimer);
     cancelTimer(this.timeWakeTimer);
     cancelTimer(this.autoSettleTimer);
+    cancelTimer(this.autoArchiveTimer);
     this.githubPollTimer = null;
     this.nextPollDelayOverrideMs = null;
     this.timeWakeTimer = null;
     this.scheduledTimeWakeTargetMs = null;
     this.autoSettleTimer = null;
+    this.autoArchiveTimer = null;
+    this.autoArchiveSweepPending = false;
     this.unsubscribeProjects?.();
     this.unsubscribeProjects = null;
     this.unsubscribeUpdates?.();
@@ -303,7 +344,7 @@ export class WorkspaceMonitor {
     this.lastCheckRequestHandled.delete(workspaceId);
     this.lastTitleRegenHandled.delete(workspaceId);
     this.branchResolver.clearForWorkspace(workspaceId);
-    if (removed) {
+    if (removed && readWorkspaceProjectIcon(removed.metadata) !== null) {
       void this.syncProjectIconForProject(removed.projectId);
     }
     this.scheduleGitHubPoll();
@@ -417,6 +458,14 @@ export class WorkspaceMonitor {
 
     if (!state.settled && !state.hidden && !state.autoSettleDisabled) {
       void this.evaluateAutoSettleForWorkspace(workspace);
+    } else if (state.settled && !state.hidden && !state.autoSettleDisabled && hasAnyAutoArchiveRule(this.settings)) {
+      const newlySettled = !previousState?.settled;
+      const prNewlyMerged =
+        Boolean(workspace.githubRuntime?.pullRequest?.isMerged) &&
+        !previous?.githubRuntime?.pullRequest?.isMerged;
+      if (newlySettled || prNewlyMerged) {
+        void this.triggerAutoArchiveSweep();
+      }
     }
 
     const githubSnoozeChanged =
@@ -495,6 +544,9 @@ export class WorkspaceMonitor {
     this.scheduleGitHubPoll();
     this.scheduleTimeWake();
     await this.runAutoSettleSweep();
+    if (hasAnyAutoArchiveRule(this.settings)) {
+      await this.triggerAutoArchiveSweep();
+    }
   }
 
   private async syncWorkspacePrMetadata(workspace: PaseoWorkspace): Promise<void> {
@@ -1051,6 +1103,7 @@ export class WorkspaceMonitor {
     >,
   ): Promise<void> {
     if (this.disposed || workspace.background || workspace.archivingAt != null) return;
+    if (this.autoSettleInFlight.has(workspace.id)) return;
     const state = readSidebarState(workspace.metadata);
     const snooze = readWorkspaceSnooze(workspace.metadata);
     const pr = readWorkspacePr(workspace.metadata) ?? normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest);
@@ -1076,35 +1129,40 @@ export class WorkspaceMonitor {
 
     if (!decision.shouldSettle || !decision.reason) return;
 
-    // Safeguard against #11644 before settling on a closed PR.
-    if (decision.verifyClosedPrNotMasked && pr && !state.githubTarget) {
-      const openReplacement = await this.findOpenPrGuard(workspace, pr);
-      if (openReplacement) {
-        await this.safeSetMetadata(workspace.id, { [PR_META_KEY]: openReplacement });
-        return;
+    this.autoSettleInFlight.add(workspace.id);
+    try {
+      // Safeguard against #11644 before settling on a closed PR.
+      if (decision.verifyClosedPrNotMasked && pr && !state.githubTarget) {
+        const openReplacement = await this.findOpenPrGuard(workspace, pr);
+        if (openReplacement) {
+          await this.safeSetMetadata(workspace.id, { [PR_META_KEY]: openReplacement });
+          return;
+        }
       }
+
+      // Lazy backgroundWork check: only query agents when a workspace passes all other auto-settle rules,
+      // and reuse one agents.list() snapshot across an entire sweep.
+      const activeAgents = getActiveAgents
+        ? await getActiveAgents()
+        : await this.fetchActiveAgentsForAutoSettle();
+      if (activeAgents === null) return;
+
+      const wsDir = workspace.workspaceDirectory ?? workspace.projectRootPath;
+      const hasLiveBackgroundWork = activeAgents.some(({ agent }) => {
+        if (agent.background || agent.archivedAt != null) return false;
+        const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
+        const belongsToWorkspace = agentWsId ? agentWsId === workspace.id : agent.cwd === wsDir;
+        if (!belongsToWorkspace) return false;
+        const count =
+          (agent as { backgroundWork?: { count?: number } }).backgroundWork?.count ?? 0;
+        return count > 0 || agent.status === "running" || agent.status === "initializing";
+      });
+      if (hasLiveBackgroundWork) return;
+
+      await this.settleWorkspace(workspace.id, state, decision.reason, Boolean(workspace.pinnedAt));
+    } finally {
+      this.autoSettleInFlight.delete(workspace.id);
     }
-
-    // Lazy backgroundWork check: only query agents when a workspace passes all other auto-settle rules,
-    // and reuse one agents.list() snapshot across an entire sweep.
-    const activeAgents = getActiveAgents
-      ? await getActiveAgents()
-      : await this.fetchActiveAgentsForAutoSettle();
-    if (activeAgents === null) return;
-
-    const wsDir = workspace.workspaceDirectory ?? workspace.projectRootPath;
-    const hasLiveBackgroundWork = activeAgents.some(({ agent }) => {
-      if (agent.background || agent.archivedAt != null) return false;
-      const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
-      const belongsToWorkspace = agentWsId ? agentWsId === workspace.id : agent.cwd === wsDir;
-      if (!belongsToWorkspace) return false;
-      const count =
-        (agent as { backgroundWork?: { count?: number } }).backgroundWork?.count ?? 0;
-      return count > 0 || agent.status === "running" || agent.status === "initializing";
-    });
-    if (hasLiveBackgroundWork) return;
-
-    await this.settleWorkspace(workspace.id, state, decision.reason, Boolean(workspace.pinnedAt));
   }
 
   private async clearSnoozeOnResume(workspaceId: string): Promise<void> {
@@ -1185,6 +1243,445 @@ export class WorkspaceMonitor {
       [SNOOZE_META_KEY]: null,
       [STATE_META_KEY]: nextState,
     });
+    if (hasAnyAutoArchiveRule(this.settings)) {
+      void this.triggerAutoArchiveSweep();
+    }
+  }
+
+  private scheduleAutoArchiveSweep(): void {
+    cancelTimer(this.autoArchiveTimer);
+    this.autoArchiveTimer = null;
+    if (this.disposed || !hasAnyAutoArchiveRule(this.settings)) return;
+    this.autoArchiveTimer = scheduleTimer(() => {
+      this.autoArchiveTimer = null;
+      void this.triggerAutoArchiveSweep().finally(() => this.scheduleAutoArchiveSweep());
+    }, AUTO_ARCHIVE_SWEEP_MS);
+  }
+
+  private async fetchLiveTerminalsForAutoArchive(): Promise<ReadonlyArray<TerminalEntry> | null> {
+    if (typeof this.paseo.terminals?.list !== "function") return null;
+    try {
+      const result = await this.paseo.terminals.list();
+      return result.entries.map((entry) => ({
+        workspaceId: entry.workspaceId,
+        cwd: entry.cwd,
+      }));
+    } catch (error) {
+      logError("Skipped auto-archive terminal check", error);
+      return null;
+    }
+  }
+
+  private toAutoArchiveWorkspaceInput(workspace: PaseoWorkspace): AutoArchiveWorkspaceInput {
+    const scripts = workspace.scripts ?? [];
+    return {
+      id: workspace.id,
+      status: workspace.status,
+      projectKind: workspace.projectKind,
+      workspaceKind: workspace.workspaceKind,
+      workspaceDirectory: workspace.workspaceDirectory ?? null,
+      projectRootPath: workspace.projectRootPath ?? null,
+      branch: workspace.gitRuntime?.currentBranch ?? null,
+      isPaseoOwnedWorktree: workspace.gitRuntime?.isPaseoOwnedWorktree === true,
+      hasRunningScripts: scripts.some((s) => s.lifecycle === "running"),
+      pinnedAt: workspace.pinnedAt ?? null,
+      background: workspace.background,
+      archivingAt: workspace.archivingAt,
+      createdAt: workspace.createdAt ?? null,
+      lastPromptAt: workspace.lastUserMessageAt ?? null,
+      statusEnteredAt: workspace.statusEnteredAt ?? null,
+    };
+  }
+
+  private collectKnownProjectRoots(): string[] {
+    const roots = new Set<string>();
+    for (const project of this.projects.values()) {
+      if (project.projectRootPath) roots.add(project.projectRootPath);
+    }
+    for (const ws of this.workspaces.values()) {
+      if (ws.projectRootPath) roots.add(ws.projectRootPath);
+    }
+    return Array.from(roots);
+  }
+
+  private isWorkspaceDirectoryUnique(workspaceId: string, resolvedWorktreePath: string): boolean {
+    let count = 0;
+    for (const ws of this.workspaces.values()) {
+      if (ws.background || ws.archivingAt != null || !ws.workspaceDirectory) continue;
+      if (path.resolve(ws.workspaceDirectory) === resolvedWorktreePath) {
+        if (ws.id !== workspaceId) return false;
+        count += 1;
+      }
+    }
+    return count === 1;
+  }
+
+  private hasActiveAgentInWorkspace(
+    activeAgents: NonNullable<Awaited<ReturnType<WorkspaceMonitor["fetchActiveAgentsForAutoSettle"]>>>,
+    workspace: PaseoWorkspace,
+  ): boolean {
+    const wsDir = workspace.workspaceDirectory ?? workspace.projectRootPath;
+    return activeAgents.some(({ agent }) => {
+      if (agent.background || agent.archivedAt != null) return false;
+      const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
+      const belongsToWorkspace = agentWsId ? agentWsId === workspace.id : agent.cwd === wsDir;
+      if (!belongsToWorkspace) return false;
+      const count =
+        (agent as { backgroundWork?: { count?: number } }).backgroundWork?.count ?? 0;
+      return count > 0 || agent.status === "running" || agent.status === "initializing";
+    });
+  }
+
+  private async resolvePrMergeStateForArchive(
+    workspace: PaseoWorkspace,
+    state: WorkspaceSidebarState,
+    worktreePath: string,
+    branch: string,
+    integrated: boolean,
+  ): Promise<VerifiedPrMergeState | null> {
+    if (state.githubTarget) {
+      if (state.githubTarget.kind !== "pr") return null;
+      return fetchPrMergeInfo(state.githubTarget, this.authStore, this.settings);
+    }
+
+    const runtimePr = workspace.githubRuntime?.pullRequest ?? null;
+    // Fast path: when git ancestry already proved HEAD is in the default branch
+    // and Paseo's runtime PR reports merged on this branch, no extra GraphQL round-trip is needed.
+    if (runtimePr && runtimePr.isMerged && integrated && runtimePr.headRefName === branch) {
+      return {
+        state: "MERGED",
+        headRefName: runtimePr.headRefName,
+        baseRefName: runtimePr.baseRefName,
+        headRefOid: null,
+      };
+    }
+
+    if (runtimePr?.url) {
+      const parsed = parseGitHubUrl(runtimePr.url);
+      if (parsed && parsed.kind === "pr") {
+        const fresh = await fetchPrMergeInfo(parsed, this.authStore, this.settings);
+        if (fresh) return fresh;
+      }
+    }
+
+    const mirroredPr = readWorkspacePr(workspace.metadata);
+    const parsedFromPr = mirroredPr?.url ? parseGitHubUrl(mirroredPr.url) : null;
+    const parsedFromRemote = workspace.gitRuntime?.remoteUrl
+      ? parseGitHubRemoteUrl(workspace.gitRuntime.remoteUrl)
+      : null;
+
+    const host = parsedFromPr?.host ?? parsedFromRemote?.host ?? null;
+    const baseOwner = parsedFromPr?.owner ?? mirroredPr?.repoOwner ?? parsedFromRemote?.owner ?? null;
+    const baseRepo = parsedFromPr?.repo ?? mirroredPr?.repoName ?? parsedFromRemote?.repo ?? null;
+    if (!host || !baseOwner || !baseRepo) return null;
+
+    const preferred = await this.branchResolver.resolvePreferredPr({
+      workspaceId: workspace.id,
+      cwd: worktreePath,
+      branch,
+      host,
+      baseOwner,
+      baseRepo,
+      forceRefresh: true,
+      authStore: this.authStore,
+      settings: this.settings,
+    });
+    if (!preferred) return null;
+    return {
+      state: preferred.state,
+      headRefName: preferred.headRefName ?? null,
+      baseRefName: preferred.baseRefName ?? null,
+      headRefOid: preferred.headRefOid,
+    };
+  }
+
+  private isRuleEnabledForReason(reason: AutoArchiveReason, settings: SidebarHostValues): boolean {
+    switch (reason) {
+      case "inactivity":
+        return settings.archiveSettledAfterDays > 0;
+      case "unchanged":
+        return settings.archiveSettledUnchanged;
+      case "pr_merged":
+        return settings.archiveSettledOnPrMerged;
+    }
+  }
+
+  async triggerAutoArchiveSweep(nowMs?: number): Promise<void> {
+    if (this.disposed || !hasAnyAutoArchiveRule(this.settings)) return;
+    if (this.autoArchiveSweepPromise) {
+      this.autoArchiveSweepPending = true;
+      return this.autoArchiveSweepPromise;
+    }
+    let promise: Promise<void> | null = null;
+    promise = (async () => {
+      try {
+        do {
+          this.autoArchiveSweepPending = false;
+          await this.runAutoArchiveSweep(nowMs ?? Date.now());
+        } while (
+          !this.disposed &&
+          this.autoArchiveSweepPending &&
+          hasAnyAutoArchiveRule(this.settings)
+        );
+      } finally {
+        if (this.autoArchiveSweepPromise === promise) {
+          this.autoArchiveSweepPromise = null;
+        }
+      }
+    })();
+    this.autoArchiveSweepPromise = promise;
+    return promise;
+  }
+
+  private async runAutoArchiveSweep(nowMs: number): Promise<void> {
+    if (this.disposed || !hasAnyAutoArchiveRule(this.settings)) return;
+
+    const snapshotWorkspaces = Array.from(this.workspaces.values());
+    const allProjectRoots = this.collectKnownProjectRoots();
+    const repoDefaultBranchCache = new Map<
+      string,
+      { readonly remoteName: string; readonly defaultBranch: string } | null
+    >();
+    const refreshedDefaultRefs = new Map<string, Set<string>>();
+
+    let activeAgentsPromise: Promise<
+      Awaited<ReturnType<WorkspaceMonitor["fetchActiveAgentsForAutoSettle"]>>
+    > | null = null;
+    const getActiveAgents = () => {
+      if (!activeAgentsPromise) {
+        activeAgentsPromise = this.fetchActiveAgentsForAutoSettle();
+      }
+      return activeAgentsPromise;
+    };
+
+    let liveTerminalsPromise: Promise<ReadonlyArray<TerminalEntry> | null> | null = null;
+    const getLiveTerminals = () => {
+      if (!liveTerminalsPromise) {
+        liveTerminalsPromise = this.fetchLiveTerminalsForAutoArchive();
+      }
+      return liveTerminalsPromise;
+    };
+
+    for (const workspace of snapshotWorkspaces) {
+      if (this.disposed || !hasAnyAutoArchiveRule(this.settings)) return;
+      if (this.archiveInFlight.has(workspace.id)) continue;
+
+      const settings = this.settings;
+      const state = readSidebarState(workspace.metadata);
+      const snooze = readWorkspaceSnooze(workspace.metadata);
+      const archiveInput = this.toAutoArchiveWorkspaceInput(workspace);
+
+      if (
+        !isAutoArchiveEligiblePrecheck({
+          workspace: archiveInput,
+          state,
+          snooze,
+          settings,
+        })
+      ) {
+        continue;
+      }
+
+      const activityAtMs = computeAutoArchiveActivityAtMs({
+        createdAt: workspace.createdAt,
+        lastPromptAt: workspace.lastUserMessageAt,
+        statusEnteredAt: workspace.statusEnteredAt,
+        settledAt: state.settledAt,
+      });
+      const inactivityEligible = isAutoArchiveInactivityEligible({
+        activityAtMs,
+        archiveSettledAfterDays: settings.archiveSettledAfterDays,
+        nowMs,
+      });
+
+      // Short-circuit in O(1) with zero RPC/fs/git work when no enabled rule can match.
+      if (!inactivityEligible) {
+        if (!settings.archiveSettledUnchanged && !settings.archiveSettledOnPrMerged) {
+          continue;
+        }
+        if (!settings.archiveSettledUnchanged && settings.archiveSettledOnPrMerged) {
+          const hasPrLookupSource =
+            state.githubTarget?.kind === "pr" ||
+            Boolean(workspace.githubRuntime?.pullRequest) ||
+            Boolean(readWorkspacePr(workspace.metadata)) ||
+            Boolean(workspace.gitRuntime?.remoteUrl);
+          if (!hasPrLookupSource) continue;
+        }
+      }
+
+      const worktreePath = archiveInput.workspaceDirectory!;
+      const expectedBranch = archiveInput.branch!;
+      const resolvedWorktreePath = path.resolve(worktreePath);
+      if (!this.isWorkspaceDirectoryUnique(workspace.id, resolvedWorktreePath)) continue;
+
+      const [activeAgents, liveTerminals] = await Promise.all([
+        getActiveAgents(),
+        getLiveTerminals(),
+      ]);
+      if (this.disposed || activeAgents === null || liveTerminals === null) return;
+      if (this.hasActiveAgentInWorkspace(activeAgents, workspace)) continue;
+      if (isTerminalBlockingWorktree(liveTerminals, workspace.id, resolvedWorktreePath)) continue;
+
+      const safety = await verifyWorktreeDirectorySafety(resolvedWorktreePath, allProjectRoots);
+      if (!safety.ok) continue;
+
+      const initialGit = await inspectLocalWorktreeGitState(safety.realPath);
+      if (
+        !initialGit ||
+        !initialGit.isRepo ||
+        initialGit.branch !== expectedBranch ||
+        initialGit.hasWorkingTreeChanges ||
+        !initialGit.headSha ||
+        initialGit.hasDisallowedIgnoredFiles
+      ) {
+        continue;
+      }
+
+      let reason: AutoArchiveReason | null = null;
+      if (inactivityEligible) {
+        reason = "inactivity";
+      } else if (settings.archiveSettledUnchanged || settings.archiveSettledOnPrMerged) {
+        const repositoryCwd = path.resolve(workspace.projectRootPath ?? safety.realPath);
+        let repoInfo = repoDefaultBranchCache.get(repositoryCwd);
+        if (repoInfo === undefined) {
+          const remoteName = await resolvePrimaryRemoteName(repositoryCwd);
+          const defaultBranch = remoteName
+            ? await resolveRemoteDefaultBranchName(repositoryCwd, remoteName)
+            : null;
+          repoInfo = remoteName && defaultBranch ? { remoteName, defaultBranch } : null;
+          repoDefaultBranchCache.set(repositoryCwd, repoInfo);
+        }
+        if (!repoInfo) continue;
+        const { remoteName, defaultBranch } = repoInfo;
+
+        const defaultRef = `refs/remotes/${remoteName}/${defaultBranch}`;
+        let refreshedForRepo = refreshedDefaultRefs.get(repositoryCwd);
+        if (!refreshedForRepo) {
+          refreshedForRepo = new Set<string>();
+          refreshedDefaultRefs.set(repositoryCwd, refreshedForRepo);
+        }
+        if (!refreshedForRepo.has(defaultRef)) {
+          const fetched = await fetchRemoteTrackingBranch(repositoryCwd, remoteName, defaultBranch);
+          if (!fetched) continue;
+          refreshedForRepo.add(defaultRef);
+        }
+
+        const baseSha = await resolveCommitSha(safety.realPath, defaultRef);
+        if (!baseSha) continue;
+        const integrated = await isCommitAncestor(safety.realPath, initialGit.headSha, baseSha);
+        if (integrated === null) continue;
+
+        if (integrated && settings.archiveSettledUnchanged) {
+          reason = "unchanged";
+        } else if (settings.archiveSettledOnPrMerged) {
+          const prMergeState = await this.resolvePrMergeStateForArchive(
+            workspace,
+            state,
+            safety.realPath,
+            expectedBranch,
+            integrated,
+          );
+          if (
+            isPullRequestVerifiedMerged(prMergeState, {
+              branch: expectedBranch,
+              defaultBranch,
+              headSha: initialGit.headSha,
+              integrated,
+            })
+          ) {
+            reason = "pr_merged";
+          }
+        }
+      }
+
+      if (!reason) continue;
+
+      // Re-verify all invariants after network/git I/O before archiving.
+      if (this.disposed || this.archiveInFlight.has(workspace.id)) continue;
+      const latestWorkspace = this.workspaces.get(workspace.id);
+      if (!latestWorkspace) continue;
+      const latestSettings = this.settings;
+      if (!this.isRuleEnabledForReason(reason, latestSettings)) continue;
+      if (
+        reason === "inactivity" &&
+        !isAutoArchiveInactivityEligible({
+          activityAtMs,
+          archiveSettledAfterDays: latestSettings.archiveSettledAfterDays,
+          nowMs,
+        })
+      ) {
+        continue;
+      }
+
+      const latestState = readSidebarState(latestWorkspace.metadata);
+      const latestSnooze = readWorkspaceSnooze(latestWorkspace.metadata);
+      const latestInput = this.toAutoArchiveWorkspaceInput(latestWorkspace);
+      if (
+        !isAutoArchiveEligiblePrecheck({
+          workspace: latestInput,
+          state: latestState,
+          snooze: latestSnooze,
+          settings: latestSettings,
+        })
+      ) {
+        continue;
+      }
+      if (
+        !latestInput.workspaceDirectory ||
+        path.resolve(latestInput.workspaceDirectory) !== resolvedWorktreePath ||
+        latestInput.branch !== expectedBranch
+      ) {
+        continue;
+      }
+      if (
+        computeAutoArchiveActivityAtMs({
+          createdAt: latestWorkspace.createdAt,
+          lastPromptAt: latestWorkspace.lastUserMessageAt,
+          statusEnteredAt: latestWorkspace.statusEnteredAt,
+          settledAt: latestState.settledAt,
+        }) !== activityAtMs
+      ) {
+        continue;
+      }
+      if (!this.isWorkspaceDirectoryUnique(workspace.id, resolvedWorktreePath)) continue;
+
+      const latestProjectRoots = this.collectKnownProjectRoots();
+      const [latestSafety, latestAgents, latestTerminals, finalGit] = await Promise.all([
+        verifyWorktreeDirectorySafety(resolvedWorktreePath, latestProjectRoots),
+        this.fetchActiveAgentsForAutoSettle(),
+        this.fetchLiveTerminalsForAutoArchive(),
+        inspectLocalWorktreeGitState(safety.realPath),
+      ]);
+      if (
+        this.disposed ||
+        !latestSafety.ok ||
+        latestSafety.realPath !== safety.realPath ||
+        latestAgents === null ||
+        latestTerminals === null ||
+        this.hasActiveAgentInWorkspace(latestAgents, latestWorkspace) ||
+        isTerminalBlockingWorktree(latestTerminals, workspace.id, resolvedWorktreePath) ||
+        !finalGit ||
+        !finalGit.isRepo ||
+        finalGit.branch !== expectedBranch ||
+        finalGit.hasWorkingTreeChanges ||
+        finalGit.headSha !== initialGit.headSha ||
+        finalGit.hasDisallowedIgnoredFiles
+      ) {
+        continue;
+      }
+
+      this.archiveInFlight.add(workspace.id);
+      try {
+        const res = await this.paseo.workspaces.ref(workspace.id).archive();
+        if (res?.error) {
+          logError(`Auto-archive failed for workspace ${workspace.id} (${reason})`, res.error);
+        }
+      } catch (error) {
+        logError(`Auto-archive threw for workspace ${workspace.id} (${reason})`, error);
+      } finally {
+        this.archiveInFlight.delete(workspace.id);
+      }
+    }
   }
 
   private async handleRegenerateTitle(workspaceId: string, requestedAt: string): Promise<void> {

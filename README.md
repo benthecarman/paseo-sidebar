@@ -10,6 +10,7 @@ An inbox-style sidebar plugin for [Paseo](https://paseo.sh) with **Pinned**, **A
 - **Customizable Card display + live preview**: Toggle every row element independently per device under **Settings > Plugins > Better Sidebar**.
 - **Snooze until GitHub activity**: Right-click any workspace → **Snooze** → **Until GitHub activity**, or pick a time preset / custom time. Polls GitHub via batched two-stage GraphQL using `gh auth token` (or an optional PAT), with configurable bot filtering and wake triggers (comments, reviews, commits, checks, PR state).
 - **Auto-settle**: Automatically settles merged/closed PRs and inactive workspaces without archiving worktrees, while protecting running/hidden/snoozed workspaces and closed fork PRs masking open upstream PRs.
+- **Auto-archive settled worktrees (opt-in)**: Optional host rules (all off by default) to archive clean, idle Paseo-owned worktrees once settled — on verified PR merge (including exact SHA verification for squash/rebase merges), after N days of inactivity, or when unchanged beyond the remote default branch — while protecting uncommitted changes, non-`node_modules` ignored files (e.g. `.env`), active terminals, running scripts, and shared/non-Paseo checkouts.
 - **Regenerate title**: Re-generate a workspace title from its recent conversation, branch, and PR context using Paseo's configured `metadataGeneration` providers and instructions.
 
 ## Install

@@ -61,6 +61,8 @@ export interface TargetDetailSnapshot {
   readonly isDraft: boolean;
   readonly updatedAt: string | null;
   readonly headSha: string | null;
+  readonly headRefName?: string | null;
+  readonly baseRefName?: string | null;
   readonly checksState: ChecksState | null;
   readonly reviewDecision: "approved" | "changes_requested" | "pending" | null;
   readonly comments: ReadonlyArray<GitHubCommentEvent>;
@@ -75,6 +77,8 @@ export interface BranchPrCandidate {
   readonly isDraft: boolean;
   readonly updatedAt: string;
   readonly headRefOid: string | null;
+  readonly headRefName?: string | null;
+  readonly baseRefName?: string | null;
   readonly headRepositoryOwner: string | null;
   readonly checksState: ChecksState | null;
   readonly reviewDecision: "approved" | "changes_requested" | "pending" | null;
@@ -399,6 +403,8 @@ export async function fetchTargetDetail(
       isDraft
       updatedAt
       headRefOid
+      headRefName
+      baseRefName
       reviewDecision
       commits(last: 5) {
         nodes {
@@ -577,6 +583,8 @@ export async function fetchTargetDetail(
       isDraft: Boolean(pr.isDraft),
       updatedAt: typeof pr.updatedAt === "string" ? pr.updatedAt : null,
       headSha: typeof pr.headRefOid === "string" ? pr.headRefOid : null,
+      headRefName: typeof pr.headRefName === "string" ? pr.headRefName : null,
+      baseRefName: typeof pr.baseRefName === "string" ? pr.baseRefName : null,
       checksState,
       reviewDecision: normalizeReviewDecision(
         typeof pr.reviewDecision === "string" ? pr.reviewDecision : null,
@@ -747,6 +755,7 @@ export class BranchPrResolver {
     readonly baseOwner: string;
     readonly baseRepo: string;
     readonly closedPrNumber?: number | null;
+    readonly forceRefresh?: boolean;
     readonly authStore: GitHubAuthStore;
     readonly settings: SidebarHostValues;
     readonly nowMs?: number;
@@ -754,7 +763,7 @@ export class BranchPrResolver {
     const nowMs = input.nowMs ?? Date.now();
     const cacheKey = `${input.workspaceId}:${input.branch}:${input.closedPrNumber ?? "none"}`;
     const cached = this.cache.get(cacheKey);
-    if (cached && nowMs - cached.resolvedAtMs < BRANCH_LOOKUP_CACHE_TTL_MS) {
+    if (!input.forceRefresh && cached && nowMs - cached.resolvedAtMs < BRANCH_LOOKUP_CACHE_TTL_MS) {
       return cached.pr;
     }
 
@@ -771,7 +780,7 @@ export class BranchPrResolver {
         nowMs,
       );
 
-      const prFields = `number url state isDraft updatedAt headRefOid reviewDecision headRepositoryOwner { login } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`;
+      const prFields = `number url state isDraft updatedAt headRefOid headRefName baseRefName reviewDecision headRepositoryOwner { login } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`;
       const query = `query {
   rateLimit { remaining resetAt }
   repository(owner: ${gqlStr(input.baseOwner)}, name: ${gqlStr(input.baseRepo)}) {
@@ -830,6 +839,8 @@ export class BranchPrResolver {
           isDraft: Boolean(node.isDraft),
           updatedAt: typeof node.updatedAt === "string" ? node.updatedAt : "",
           headRefOid: typeof node.headRefOid === "string" ? node.headRefOid : null,
+          headRefName: typeof node.headRefName === "string" ? node.headRefName : null,
+          baseRefName: typeof node.baseRefName === "string" ? node.baseRefName : null,
           headRepositoryOwner: headOwner,
           checksState: normalizeRollupState(rollup),
           reviewDecision: normalizeReviewDecision(
@@ -850,4 +861,50 @@ export class BranchPrResolver {
     this.inFlight.set(cacheKey, promise);
     return promise;
   }
+}
+
+export interface PrMergeInfo {
+  readonly state: "OPEN" | "CLOSED" | "MERGED";
+  readonly headRefName: string | null;
+  readonly baseRefName: string | null;
+  readonly headRefOid: string | null;
+}
+
+/**
+ * Lightweight fresh lookup of a pull request's merge state and head/base refs,
+ * used by worktree auto-archive to verify squash/rebase merges by exact HEAD SHA.
+ */
+export async function fetchPrMergeInfo(
+  target: Pick<GitHubTarget, "host" | "owner" | "repo" | "number">,
+  authStore: GitHubAuthStore,
+  settings: SidebarHostValues,
+): Promise<PrMergeInfo | null> {
+  const number = gqlPositiveInt(target.number);
+  const query = `query {
+  rateLimit { remaining resetAt }
+  repository(owner: ${gqlStr(target.owner)}, name: ${gqlStr(target.repo)}) {
+    pullRequest(number: ${number}) {
+      state
+      headRefName
+      baseRefName
+      headRefOid
+    }
+  }
+}`;
+  const result = await runGraphQL(target.host, query, authStore, settings);
+  if (result.error || !result.data) return null;
+  const repoNode = result.data.repository as
+    | { pullRequest?: Record<string, unknown> | null }
+    | null
+    | undefined;
+  const pr = repoNode?.pullRequest;
+  if (!pr) return null;
+  const state = String(pr.state ?? "").toUpperCase();
+  if (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") return null;
+  return {
+    state,
+    headRefName: typeof pr.headRefName === "string" ? pr.headRefName : null,
+    baseRefName: typeof pr.baseRefName === "string" ? pr.baseRefName : null,
+    headRefOid: typeof pr.headRefOid === "string" ? pr.headRefOid : null,
+  };
 }

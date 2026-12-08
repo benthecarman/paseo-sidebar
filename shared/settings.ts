@@ -76,6 +76,9 @@ export const sidebarHostSettings = defineSettings({
     settleOnPrClosed: z.boolean().default(true),
     inactivitySettleDays: z.number().int().min(0).max(365).default(3),
     wakeOnAgentAttention: z.boolean().default(false),
+    archiveSettledOnPrMerged: z.boolean().default(false),
+    archiveSettledAfterDays: z.number().int().min(0).max(365).default(0),
+    archiveSettledUnchanged: z.boolean().default(false),
   }),
 });
 export type SidebarHostValues = z.infer<typeof sidebarHostSettings.schema>;
@@ -98,6 +101,9 @@ export const DEFAULT_HOST_SETTINGS: SidebarHostValues = {
   settleOnPrClosed: true,
   inactivitySettleDays: 3,
   wakeOnAgentAttention: false,
+  archiveSettledOnPrMerged: false,
+  archiveSettledAfterDays: 0,
+  archiveSettledUnchanged: false,
 };
 
 export const DEFAULT_LAYOUT_SETTINGS: SidebarLayoutValues = {

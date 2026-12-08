@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
@@ -55,6 +57,18 @@ import {
   resolveSnoozePresets,
   snoozeBadgeTickIntervalMs,
 } from "../shared/snooze";
+import {
+  computeAutoArchiveActivityAtMs,
+  hasDisallowedIgnoredEntries,
+  isAutoArchiveEligiblePrecheck,
+  isAutoArchiveInactivityEligible,
+  isPullRequestVerifiedMerged,
+  isTerminalBlockingWorktree,
+  parseDefaultBranchFromRemoteHeadRef,
+  parsePorcelainV2WorktreeStatus,
+  verifyWorktreeDirectorySafety,
+  type AutoArchiveWorkspaceInput,
+} from "../server/auto-archive";
 import { evaluateAutoSettleCandidate } from "../server/auto-settle";
 import {
   assertAuthMatchesEndpoint,
@@ -1971,6 +1985,670 @@ describe("Performance & scheduling optimizations", () => {
       expect(viewerCalls).toBe(1);
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+const execFileAsync = promisify(execFile);
+
+async function runGit(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync("git", args, {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test User",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test User",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      GIT_TERMINAL_PROMPT: "0",
+    },
+  });
+  return stdout.trim();
+}
+
+async function createGitWorktreeFixture(root: string): Promise<{
+  bareRepo: string;
+  mainRepo: string;
+  addWorktree: (name: string, branch: string) => Promise<string>;
+}> {
+  const bareRepo = join(root, "remote.git");
+  const mainRepo = join(root, "main-repo");
+  const worktreesDir = join(root, "worktrees");
+  await mkdir(worktreesDir, { recursive: true });
+  await runGit(root, ["init", "--bare", "--initial-branch=main", bareRepo]);
+  await runGit(root, ["clone", bareRepo, mainRepo]);
+  await writeFile(join(mainRepo, ".gitignore"), "node_modules/\n.env\n", "utf8");
+  await writeFile(join(mainRepo, "README.md"), "# demo\n", "utf8");
+  await runGit(mainRepo, ["add", "."]);
+  await runGit(mainRepo, ["commit", "-m", "Initial commit"]);
+  await runGit(mainRepo, ["push", "-u", "origin", "main"]);
+  await runGit(mainRepo, ["remote", "set-head", "origin", "main"]);
+
+  return {
+    bareRepo,
+    mainRepo,
+    addWorktree: async (name: string, branch: string) => {
+      const wtPath = join(worktreesDir, name);
+      await runGit(mainRepo, ["worktree", "add", "-b", branch, wtPath, "origin/main"]);
+      return wtPath;
+    },
+  };
+}
+
+describe("Auto-archive settled worktrees (guards & rules)", () => {
+  it("enforces precheck, inactivity clock, ignored-file allowlist, terminal checks, and merged PR verification", () => {
+    const baseWs: AutoArchiveWorkspaceInput = {
+      id: "ws_1",
+      status: "done",
+      projectKind: "git",
+      workspaceKind: "worktree",
+      workspaceDirectory: "/home/ben/.paseo/worktrees/wt-1",
+      projectRootPath: "/home/ben/projects/demo",
+      branch: "feat/demo",
+      isPaseoOwnedWorktree: true,
+      hasRunningScripts: false,
+      pinnedAt: null,
+      background: false,
+      archivingAt: null,
+      createdAt: "2026-12-01T10:00:00.000Z",
+      lastPromptAt: "2026-12-02T10:00:00.000Z",
+      statusEnteredAt: "2026-12-02T10:05:00.000Z",
+    };
+    const settledState: WorkspaceSidebarState = {
+      ...DEFAULT_SIDEBAR_STATE,
+      settled: true,
+      settledAt: "2026-12-03T10:00:00.000Z",
+      settledReason: "pr_merged",
+    };
+    const enabled = {
+      archiveSettledOnPrMerged: true,
+      archiveSettledAfterDays: 0,
+      archiveSettledUnchanged: false,
+    };
+
+    // Off by default
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: baseWs,
+        state: settledState,
+        snooze: null,
+        settings: DEFAULT_HOST_SETTINGS,
+      }),
+    ).toBe(false);
+
+    // Eligible when enabled & settled Paseo-owned worktree
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: baseWs,
+        state: settledState,
+        snooze: null,
+        settings: enabled,
+      }),
+    ).toBe(true);
+
+    // Rejects unsettled, hidden, pinned, disabled, running/input/failed, running scripts, non-Paseo, non-worktree
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: baseWs,
+        state: { ...settledState, settled: false },
+        snooze: null,
+        settings: enabled,
+      }),
+    ).toBe(false);
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: baseWs,
+        state: { ...settledState, hidden: true },
+        snooze: null,
+        settings: enabled,
+      }),
+    ).toBe(false);
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: baseWs,
+        state: { ...settledState, autoSettleDisabled: true },
+        snooze: null,
+        settings: enabled,
+      }),
+    ).toBe(false);
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: { ...baseWs, pinnedAt: "2026-12-03T10:00:00.000Z" },
+        state: settledState,
+        snooze: null,
+        settings: enabled,
+      }),
+    ).toBe(false);
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: { ...baseWs, status: "running" },
+        state: settledState,
+        snooze: null,
+        settings: enabled,
+      }),
+    ).toBe(false);
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: { ...baseWs, hasRunningScripts: true },
+        state: settledState,
+        snooze: null,
+        settings: enabled,
+      }),
+    ).toBe(false);
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: { ...baseWs, isPaseoOwnedWorktree: false },
+        state: settledState,
+        snooze: null,
+        settings: enabled,
+      }),
+    ).toBe(false);
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: { ...baseWs, workspaceKind: "local_checkout" },
+        state: settledState,
+        snooze: null,
+        settings: enabled,
+      }),
+    ).toBe(false);
+    // Rejects a settled thread that just got a new prompt after settledAt
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: { ...baseWs, lastPromptAt: "2026-12-03T11:00:00.000Z" },
+        state: settledState,
+        snooze: null,
+        settings: enabled,
+      }),
+    ).toBe(false);
+
+    // Inactivity clock includes settledAt so settling starts the N-day grace period
+    const activityAtMs = computeAutoArchiveActivityAtMs({
+      createdAt: "2026-12-01T10:00:00.000Z",
+      lastPromptAt: "2026-12-02T10:00:00.000Z",
+      statusEnteredAt: "2026-12-02T10:05:00.000Z",
+      settledAt: "2026-12-05T10:00:00.000Z",
+    });
+    expect(activityAtMs).toBe(Date.parse("2026-12-05T10:00:00.000Z"));
+    expect(
+      isAutoArchiveInactivityEligible({
+        activityAtMs,
+        archiveSettledAfterDays: 7,
+        nowMs: Date.parse("2026-12-11T10:00:00.000Z"),
+      }),
+    ).toBe(false);
+    expect(
+      isAutoArchiveInactivityEligible({
+        activityAtMs,
+        archiveSettledAfterDays: 7,
+        nowMs: Date.parse("2026-12-12T10:00:00.000Z"),
+      }),
+    ).toBe(true);
+
+    // Merged PR verification: integrated ancestry OR exact squash/rebase match
+    expect(
+      isPullRequestVerifiedMerged(
+        { state: "MERGED", headRefName: "feat/demo", baseRefName: "main", headRefOid: "old-sha" },
+        { branch: "feat/demo", defaultBranch: "main", headSha: "new-sha", integrated: true },
+      ),
+    ).toBe(true);
+    expect(
+      isPullRequestVerifiedMerged(
+        { state: "MERGED", headRefName: "feat/demo", baseRefName: "main", headRefOid: "abc123" },
+        { branch: "feat/demo", defaultBranch: "main", headSha: "abc123", integrated: false },
+      ),
+    ).toBe(true);
+    // Rejects squash merge if worktree has an extra unpushed local commit (SHA mismatch)
+    expect(
+      isPullRequestVerifiedMerged(
+        { state: "MERGED", headRefName: "feat/demo", baseRefName: "main", headRefOid: "abc123" },
+        { branch: "feat/demo", defaultBranch: "main", headSha: "def456", integrated: false },
+      ),
+    ).toBe(false);
+    // Rejects squash merge into a non-default base branch
+    expect(
+      isPullRequestVerifiedMerged(
+        { state: "MERGED", headRefName: "feat/demo", baseRefName: "develop", headRefOid: "abc123" },
+        { branch: "feat/demo", defaultBranch: "main", headSha: "abc123", integrated: false },
+      ),
+    ).toBe(false);
+
+    // Ignored files: only node_modules/ is allowed
+    expect(hasDisallowedIgnoredEntries("", false)).toBe(false);
+    expect(hasDisallowedIgnoredEntries("node_modules/\0packages/web/node_modules/\0", false)).toBe(
+      false,
+    );
+    expect(hasDisallowedIgnoredEntries("node_modules/\0.env\0", false)).toBe(true);
+    expect(hasDisallowedIgnoredEntries("", true)).toBe(true);
+
+    // Terminal checks: matching workspaceId, exact cwd, or nested cwd block archive
+    expect(
+      isTerminalBlockingWorktree(
+        [{ workspaceId: "ws_other", cwd: "/tmp/other" }],
+        "ws_1",
+        "/tmp/wt-1",
+      ),
+    ).toBe(false);
+    expect(
+      isTerminalBlockingWorktree([{ workspaceId: "ws_1", cwd: "/tmp/elsewhere" }], "ws_1", "/tmp/wt-1"),
+    ).toBe(true);
+    expect(
+      isTerminalBlockingWorktree(
+        [{ workspaceId: "ws_other", cwd: "/tmp/wt-1/packages/app" }],
+        "ws_1",
+        "/tmp/wt-1",
+      ),
+    ).toBe(true);
+
+    expect(parseDefaultBranchFromRemoteHeadRef("refs/remotes/origin/main\n", "origin")).toBe("main");
+    expect(parseDefaultBranchFromRemoteHeadRef("refs/remotes/upstream/main\n", "origin")).toBeNull();
+
+    // Single-call porcelain v2 status parsing (branch, HEAD SHA, cleanliness, ignored files)
+    expect(
+      parsePorcelainV2WorktreeStatus(
+        "# branch.oid 0123456789abcdef\0# branch.head feat/demo\0! node_modules/\0! packages/web/node_modules/\0",
+      ),
+    ).toEqual({
+      isRepo: true,
+      branch: "feat/demo",
+      headSha: "0123456789abcdef",
+      hasWorkingTreeChanges: false,
+      hasDisallowedIgnoredFiles: false,
+    });
+    expect(
+      parsePorcelainV2WorktreeStatus(
+        "# branch.oid 0123456789abcdef\0# branch.head (detached)\0! .env\0",
+      ),
+    ).toEqual({
+      isRepo: true,
+      branch: null,
+      headSha: "0123456789abcdef",
+      hasWorkingTreeChanges: false,
+      hasDisallowedIgnoredFiles: true,
+    });
+    expect(
+      parsePorcelainV2WorktreeStatus(
+        "# branch.oid 0123456789abcdef\0# branch.head feat/demo\0? untracked.txt\0",
+      ),
+    ).toEqual({
+      isRepo: true,
+      branch: "feat/demo",
+      headSha: "0123456789abcdef",
+      hasWorkingTreeChanges: true,
+      hasDisallowedIgnoredFiles: false,
+    });
+  });
+
+  it("verifies worktree directory safety (rejects main checkout, symlinks, and project root containment)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-wt-safety-"));
+    try {
+      const fixture = await createGitWorktreeFixture(root);
+      const wtPath = await fixture.addWorktree("wt-clean", "feat/clean");
+      const wtSymlink = join(root, "worktrees", "wt-link");
+      await symlink(wtPath, wtSymlink);
+
+      const safe = await verifyWorktreeDirectorySafety(wtPath, [fixture.mainRepo]);
+      expect(safe.ok).toBe(true);
+
+      // Main checkout has a .git directory, not a file
+      expect((await verifyWorktreeDirectorySafety(fixture.mainRepo, [fixture.mainRepo])).ok).toBe(
+        false,
+      );
+      // Symlinked worktree directory is rejected
+      expect((await verifyWorktreeDirectorySafety(wtSymlink, [fixture.mainRepo])).ok).toBe(false);
+      // Worktree containing a project root is rejected
+      expect((await verifyWorktreeDirectorySafety(wtPath, [join(wtPath, "nested")])).ok).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("archives settled worktrees end-to-end on merged PR (ancestry & squash SHA), inactivity, and unchanged rules while enforcing all safety guards", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-auto-archive-"));
+    const originalFetch = globalThis.fetch;
+    try {
+      const fixture = await createGitWorktreeFixture(root);
+
+      // 1. Regular merged PR (HEAD is ancestor of origin/main)
+      const wtMerged = await fixture.addWorktree("wt-merged", "feat/merged");
+      await writeFile(join(wtMerged, "merged.txt"), "ok\n", "utf8");
+      await runGit(wtMerged, ["add", "."]);
+      await runGit(wtMerged, ["commit", "-m", "Merged feature"]);
+      await runGit(fixture.mainRepo, ["merge", "--no-ff", "feat/merged", "-m", "Merge feat/merged"]);
+      await runGit(fixture.mainRepo, ["push", "origin", "main"]);
+      // Reproducible node_modules/ ignored dir is allowed
+      await mkdir(join(wtMerged, "node_modules", "pkg"), { recursive: true });
+      await writeFile(join(wtMerged, "node_modules", "pkg", "index.js"), "module.exports = 1;\n", "utf8");
+
+      // 2. Squash-merged PR (HEAD NOT ancestor of origin/main, exact SHA matches GitHub GraphQL)
+      const wtSquashed = await fixture.addWorktree("wt-squashed", "feat/squashed");
+      await writeFile(join(wtSquashed, "squashed.txt"), "squash\n", "utf8");
+      await runGit(wtSquashed, ["add", "."]);
+      await runGit(wtSquashed, ["commit", "-m", "Squashed feature"]);
+      const squashedHeadSha = await runGit(wtSquashed, ["rev-parse", "HEAD"]);
+
+      // 3. Squash-merged PR with an extra unpushed commit (SHA mismatch -> must NOT archive)
+      const wtUnpushed = await fixture.addWorktree("wt-unpushed", "feat/unpushed");
+      await writeFile(join(wtUnpushed, "unpushed.txt"), "v1\n", "utf8");
+      await runGit(wtUnpushed, ["add", "."]);
+      await runGit(wtUnpushed, ["commit", "-m", "Pushed commit"]);
+      const pushedSha = await runGit(wtUnpushed, ["rev-parse", "HEAD"]);
+      await writeFile(join(wtUnpushed, "unpushed.txt"), "v2\n", "utf8");
+      await runGit(wtUnpushed, ["add", "."]);
+      await runGit(wtUnpushed, ["commit", "-m", "Local unpushed commit"]);
+
+      // 4. Dirty worktree (uncommitted change -> must NOT archive even on inactivity)
+      const wtDirty = await fixture.addWorktree("wt-dirty", "feat/dirty");
+      await writeFile(join(wtDirty, "README.md"), "# dirty\n", "utf8");
+
+      // 5. Worktree with gitignored .env (must NOT archive even on inactivity)
+      const wtEnv = await fixture.addWorktree("wt-env", "feat/env");
+      await writeFile(join(wtEnv, ".env"), "SECRET=123\n", "utf8");
+
+      // 6. Clean inactive worktree (settled 10 days ago -> archives on inactivity)
+      const wtInactive = await fixture.addWorktree("wt-inactive", "feat/inactive");
+      await writeFile(join(wtInactive, "wip.txt"), "wip\n", "utf8");
+      await runGit(wtInactive, ["add", "."]);
+      await runGit(wtInactive, ["commit", "-m", "Old commit"]);
+
+      // 7. Clean unchanged worktree (settled recently, no commits beyond origin/main -> archives on unchanged)
+      const wtUnchanged = await fixture.addWorktree("wt-unchanged", "feat/unchanged");
+
+      // 8. Clean worktree with an open terminal (must NOT archive)
+      const wtTerminal = await fixture.addWorktree("wt-terminal", "feat/terminal");
+
+      // 9. Shared worktree path (2 workspaces pointing at same directory -> must NOT archive)
+      const wtShared = await fixture.addWorktree("wt-shared", "feat/shared");
+
+      // Mock GitHub GraphQL for squash-merged PR checks
+      globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+        const q = body.query ?? "";
+        if (q.includes("pullRequest(number: 102)")) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => ({
+              data: {
+                rateLimit: { remaining: 5000, resetAt: "2026-12-08T00:00:00Z" },
+                repository: {
+                  pullRequest: {
+                    state: "MERGED",
+                    headRefName: "feat/squashed",
+                    baseRefName: "main",
+                    headRefOid: squashedHeadSha,
+                  },
+                },
+              },
+            }),
+          } as unknown as Response;
+        }
+        if (q.includes("pullRequest(number: 103)")) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => ({
+              data: {
+                rateLimit: { remaining: 5000, resetAt: "2026-12-08T00:00:00Z" },
+                repository: {
+                  pullRequest: {
+                    state: "MERGED",
+                    headRefName: "feat/unpushed",
+                    baseRefName: "main",
+                    headRefOid: pushedSha,
+                  },
+                },
+              },
+            }),
+          } as unknown as Response;
+        }
+        throw new Error(`Unexpected GraphQL query: ${q}`);
+      }) as unknown as typeof fetch;
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const recentIso = new Date(nowMs - 60 * 60_000).toISOString();
+      const oldIso = new Date(nowMs - 10 * 24 * 60 * 60_000).toISOString();
+
+      const makeSettledWs = (
+        id: string,
+        wtDir: string,
+        branch: string,
+        opts?: {
+          settledAt?: string;
+          prNumber?: number;
+          prMerged?: boolean;
+        },
+      ) => ({
+        id,
+        projectId: "prj_1",
+        projectDisplayName: "demo",
+        projectRootPath: fixture.mainRepo,
+        projectKind: "git" as const,
+        workspaceKind: "worktree" as const,
+        workspaceDirectory: wtDir,
+        name: id,
+        title: id,
+        status: "done" as const,
+        background: false,
+        archivingAt: null,
+        pinnedAt: null,
+        createdAt: opts?.settledAt ?? recentIso,
+        lastUserMessageAt: opts?.settledAt ?? recentIso,
+        statusEnteredAt: opts?.settledAt ?? recentIso,
+        activityAt: opts?.settledAt ?? recentIso,
+        projectCustomIconRevision: null,
+        scripts: [],
+        gitRuntime: {
+          currentBranch: branch,
+          remoteUrl: "https://github.com/org/repo.git",
+          isPaseoOwnedWorktree: true,
+        },
+        githubRuntime: opts?.prNumber
+          ? {
+              featuresEnabled: true,
+              pullRequest: {
+                number: opts.prNumber,
+                url: `https://github.com/org/repo/pull/${opts.prNumber}`,
+                title: `PR #${opts.prNumber}`,
+                state: opts.prMerged ? "MERGED" : "OPEN",
+                baseRefName: "main",
+                headRefName: branch,
+                isMerged: Boolean(opts.prMerged),
+              },
+              refreshedAt: recentIso,
+            }
+          : null,
+        metadata: {
+          [STATE_META_KEY]: {
+            ...DEFAULT_SIDEBAR_STATE,
+            settled: true,
+            settledAt: opts?.settledAt ?? recentIso,
+            settledReason: "manual",
+          },
+        },
+      });
+
+      const entries = [
+        makeSettledWs("ws_merged", wtMerged, "feat/merged", { prNumber: 101, prMerged: true }),
+        makeSettledWs("ws_squashed", wtSquashed, "feat/squashed", {
+          prNumber: 102,
+          prMerged: true,
+        }),
+        makeSettledWs("ws_unpushed", wtUnpushed, "feat/unpushed", {
+          prNumber: 103,
+          prMerged: true,
+        }),
+        makeSettledWs("ws_dirty", wtDirty, "feat/dirty", { settledAt: oldIso }),
+        makeSettledWs("ws_env", wtEnv, "feat/env", { settledAt: oldIso }),
+        makeSettledWs("ws_inactive", wtInactive, "feat/inactive", { settledAt: oldIso }),
+        makeSettledWs("ws_unchanged", wtUnchanged, "feat/unchanged", { settledAt: recentIso }),
+        makeSettledWs("ws_terminal", wtTerminal, "feat/terminal", { settledAt: oldIso }),
+        makeSettledWs("ws_shared_a", wtShared, "feat/shared", { settledAt: oldIso }),
+        makeSettledWs("ws_shared_b", wtShared, "feat/shared", { settledAt: oldIso }),
+      ];
+
+      const archivedIds: string[] = [];
+      let monitorRef: WorkspaceMonitor | null = null;
+      const fakePaseo = {
+        workspaces: {
+          subscribe: () => () => {},
+          list: async () => ({
+            entries,
+            subscription: { release: async () => {} },
+          }),
+          ref: (id: string) => ({
+            setMetadata: async () => {},
+            setPinned: async () => ({ pinnedAt: null }),
+            archive: async () => {
+              archivedIds.push(id);
+              monitorRef?.onWorkspaceArchived(id);
+              return { requestId: "req", workspaceId: id, archivedAt: nowIso, error: null };
+            },
+          }),
+        },
+        agents: { list: async () => ({ entries: [] }) },
+        terminals: {
+          list: async () => ({
+            requestId: "req",
+            entries: [
+              {
+                id: "term_1",
+                workspaceId: "ws_terminal",
+                cwd: wtTerminal,
+                name: "zsh",
+              },
+            ],
+          }),
+        },
+        projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+      };
+
+      const monitor = new WorkspaceMonitor(
+        fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+        new GitHubAuthStore(),
+        { paseoHome: join(root, "paseo-home") },
+      );
+      monitorRef = monitor;
+
+      // Start with defaults (all auto-archive rules off) -> nothing archived
+      await monitor.start();
+      await monitor.triggerAutoArchiveSweep(nowMs);
+      expect(archivedIds).toEqual([]);
+
+      // Enable all three opt-in rules and wait for sweep to finish
+      monitor.updateSettings({
+        ...DEFAULT_HOST_SETTINGS,
+        githubToken: "ghp_test_token",
+        inactivitySettleDays: 0,
+        archiveSettledOnPrMerged: true,
+        archiveSettledAfterDays: 7,
+        archiveSettledUnchanged: true,
+      });
+      await monitor.triggerAutoArchiveSweep(nowMs);
+
+      expect(archivedIds.sort()).toEqual([
+        "ws_inactive",
+        "ws_merged",
+        "ws_squashed",
+        "ws_unchanged",
+      ]);
+
+      await monitor.stop();
+    } finally {
+      globalThis.fetch = originalFetch;
+      await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
+  it("short-circuits non-expired settled worktrees with zero RPCs when only inactivity auto-archive is enabled", async () => {
+    const nowMs = Date.now();
+    const recentIso = new Date(nowMs - 60 * 60_000).toISOString();
+    let agentListCalls = 0;
+    let terminalListCalls = 0;
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: () => () => {},
+        list: async () => ({
+          entries: [
+            {
+              id: "ws_recent",
+              projectId: "prj_1",
+              projectDisplayName: "demo",
+              projectRootPath: "/nonexistent/repo",
+              projectKind: "git" as const,
+              workspaceKind: "worktree" as const,
+              workspaceDirectory: "/nonexistent/wt",
+              name: "ws_recent",
+              title: "Recent",
+              status: "done" as const,
+              background: false,
+              archivingAt: null,
+              pinnedAt: null,
+              createdAt: recentIso,
+              lastUserMessageAt: recentIso,
+              statusEnteredAt: recentIso,
+              activityAt: recentIso,
+              projectCustomIconRevision: null,
+              scripts: [],
+              gitRuntime: {
+                currentBranch: "feat/recent",
+                isPaseoOwnedWorktree: true,
+              },
+              metadata: {
+                [STATE_META_KEY]: {
+                  ...DEFAULT_SIDEBAR_STATE,
+                  settled: true,
+                  settledAt: recentIso,
+                  settledReason: "manual",
+                },
+              },
+            },
+          ],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({
+          setMetadata: async () => {},
+          archive: async () => ({ requestId: "r", workspaceId: "ws_recent", archivedAt: recentIso, error: null }),
+        }),
+      },
+      agents: {
+        list: async () => {
+          agentListCalls += 1;
+          return { entries: [] };
+        },
+      },
+      terminals: {
+        list: async () => {
+          terminalListCalls += 1;
+          return { requestId: "r", entries: [] };
+        },
+      },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      new GitHubAuthStore(),
+      { paseoHome: "/nonexistent-paseo-home" },
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      inactivitySettleDays: 0,
+      archiveSettledAfterDays: 7,
+      archiveSettledOnPrMerged: false,
+      archiveSettledUnchanged: false,
+    });
+
+    try {
+      await monitor.start();
+      await monitor.triggerAutoArchiveSweep(nowMs);
+      expect(agentListCalls).toBe(0);
+      expect(terminalListCalls).toBe(0);
+    } finally {
+      await monitor.stop();
     }
   });
 });

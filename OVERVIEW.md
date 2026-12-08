@@ -12,6 +12,7 @@ Select **Better Sidebar** under **Settings > Sidebar > Sidebar view**.
 - **Snooze until GitHub activity**: Watches the workspace's detected branch PR (or a manually linked PR or issue URL) from the daemon subprocess using two-stage batched GraphQL polling. Wakes back to Active (or Pinned) with a **Woke** reason when someone else posts a comment, submits a review, or pushes a commit.
 - **Hidden shelf**: Park long-running threads you message occasionally out of Active without archiving them or triggering auto-settle.
 - **Auto-settle**: Moves idle workspaces or merged/closed PRs to **Settled** without archiving or deleting the worktree, while guarding against running agents, pending input, live background work, hidden threads, and closed fork PRs masking an open upstream PR.
+- **Auto-archive settled worktrees (opt-in)**: Optional per-host rules (all disabled by default) to archive clean, idle Paseo-owned git worktrees once settled — when their PR is verified merged (ancestry or exact squash/rebase head SHA match), after N days of settled inactivity, or when unchanged beyond the remote default branch — with strict checks against dirty working trees, non-`node_modules` ignored files, live terminals, running scripts, active agents, and non-Paseo or shared checkouts.
 - **Regenerate title**: Re-generates a workspace title from its recent conversation, branch, and PR context using Paseo's configured `metadataGeneration` instructions via a tool-free `claude` or `opencode` run.
 
 ## Setup
