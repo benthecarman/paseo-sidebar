@@ -765,7 +765,7 @@ describe("ProjectIconStore", () => {
       const hash = createHash("sha256").update(projectId).digest("hex");
       const iconPath = join(iconsDir, `${hash}.bin`);
 
-      const store = new ProjectIconStore(paseoHome, 60_000);
+      const store = new ProjectIconStore(paseoHome);
 
       // Starts with auto-discovered repo SVG.
       const initial = await store.resolve({ projectId, rootPath: repoDir, customIconRevision: null });
@@ -806,7 +806,7 @@ describe("ProjectIconStore", () => {
     }
   });
 
-  it("WorkspaceMonitor syncs project icon updates automatically on project.update and refreshProjectIcon", async () => {
+  it("WorkspaceMonitor syncs project icon updates automatically via project.update", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sidebar-monitor-icons-"));
     const paseoHome = join(tempRoot, "paseo-home");
     const iconsDir = join(paseoHome, "projects", "icons");
@@ -917,12 +917,22 @@ describe("ProjectIconStore", () => {
       expect(iconAfterV1?.kind).toBe("svg");
       expect(iconAfterV1?.kind === "svg" && iconAfterV1.svg).toBe(svgV1);
 
-      // Simulate replacing the icon and triggering refreshProjectIcon.
+      // Simulate replacing the icon and emitting another project.update with a new revision.
       const svgV2 = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12"/></svg>';
       const tmpPath = join(iconsDir, `${hash}.tmp`);
       await writeFile(tmpPath, svgV2, "utf8");
       await rename(tmpPath, iconPath);
-      await monitor.refreshProjectIcon(projectId);
+      projectListener?.({
+        kind: "upsert",
+        project: {
+          projectId,
+          projectDisplayName: "demo",
+          projectRootPath: repoDir,
+          projectKind: "git",
+          projectCustomIconRevision: "rev-2",
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
       const iconAfterV2 = readWorkspaceProjectIcon(metadataByWorkspace.get("ws_1"));
       expect(iconAfterV2?.kind).toBe("svg");
       expect(iconAfterV2?.kind === "svg" && iconAfterV2.svg).toBe(svgV2);

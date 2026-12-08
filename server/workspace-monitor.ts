@@ -1,5 +1,3 @@
-import { watch, type FSWatcher } from "node:fs";
-import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -45,7 +43,7 @@ import {
   type ProbeMemoryState,
 } from "./github-watcher";
 import { normalizeRuntimePrSummary } from "./pr-sync";
-import { customIconHash, getPaseoHome, ProjectIconStore } from "./project-icons";
+import { getPaseoHome, ProjectIconStore } from "./project-icons";
 import { generateWorkspaceTitle } from "./title-generator";
 import { cancelTimer, logError, scheduleTimer, type TimerHandle } from "./runtime-globals";
 
@@ -53,7 +51,6 @@ const MAX_TIMER_SLEEP_MS = 60 * 60_000;
 const AUTO_SETTLE_SWEEP_MS = 5 * 60_000;
 const MAX_BACKOFF_MS = 15 * 60_000;
 const STARTUP_CONCURRENCY = 4;
-const ICON_WATCH_DEBOUNCE_MS = 150;
 
 async function runBounded<T>(
   items: ReadonlyArray<T>,
@@ -84,7 +81,6 @@ export class WorkspaceMonitor {
   private readonly iconSyncPending = new Set<string>();
   private readonly iconSyncForced = new Set<string>();
   private readonly branchResolver = new BranchPrResolver();
-  private readonly paseoHome: string;
   private readonly projectIconStore: ProjectIconStore;
 
   private settings: SidebarHostValues = DEFAULT_HOST_SETTINGS;
@@ -92,11 +88,6 @@ export class WorkspaceMonitor {
   private unsubscribeDirectory: (() => void) | null = null;
   private unsubscribeUpdates: (() => void) | null = null;
   private unsubscribeProjects: (() => void) | null = null;
-  private projectsDirWatcher: FSWatcher | null = null;
-  private iconsDirWatcher: FSWatcher | null = null;
-  private iconWatchTimer: TimerHandle | null = null;
-  private pendingWatchedProjectIds = new Set<string>();
-  private pendingWatchAllProjects = false;
   private githubPollTimer: TimerHandle | null = null;
   private timeWakeTimer: TimerHandle | null = null;
   private autoSettleTimer: TimerHandle | null = null;
@@ -111,8 +102,8 @@ export class WorkspaceMonitor {
       readonly projectIconStore?: ProjectIconStore;
     },
   ) {
-    this.paseoHome = options?.paseoHome ?? getPaseoHome();
-    this.projectIconStore = options?.projectIconStore ?? new ProjectIconStore(this.paseoHome);
+    this.projectIconStore =
+      options?.projectIconStore ?? new ProjectIconStore(options?.paseoHome ?? getPaseoHome());
   }
 
   updateSettings(next: SidebarHostValues): void {
@@ -133,29 +124,6 @@ export class WorkspaceMonitor {
       if (bestId === null || ws.id < bestId) bestId = ws.id;
     }
     return bestId;
-  }
-
-  private activeProjectIds(): string[] {
-    const projectIds = new Set<string>();
-    for (const ws of this.workspaces.values()) {
-      if (ws.background || ws.archivingAt != null) continue;
-      projectIds.add(ws.projectId);
-    }
-    return Array.from(projectIds);
-  }
-
-  async refreshProjectIcon(projectId?: string): Promise<void> {
-    if (this.disposed) return;
-    if (projectId) {
-      this.projectIconStore.invalidate(projectId);
-      await this.syncProjectIconForProject(projectId, true);
-      return;
-    }
-    this.projectIconStore.invalidate();
-    await runBounded(this.activeProjectIds(), STARTUP_CONCURRENCY, async (id) => {
-      if (this.disposed) return;
-      await this.syncProjectIconForProject(id, true);
-    });
   }
 
   private async syncProjectIconForProject(projectId: string, force = false): Promise<void> {
@@ -217,104 +185,6 @@ export class WorkspaceMonitor {
     return promise;
   }
 
-  private scheduleWatchedIconRefresh(projectId: string | null): void {
-    if (this.disposed) return;
-    if (projectId) {
-      this.pendingWatchedProjectIds.add(projectId);
-    } else {
-      this.pendingWatchAllProjects = true;
-    }
-    cancelTimer(this.iconWatchTimer);
-    this.iconWatchTimer = scheduleTimer(() => {
-      this.iconWatchTimer = null;
-      if (this.disposed) return;
-      const refreshAll = this.pendingWatchAllProjects;
-      const projectIds = Array.from(this.pendingWatchedProjectIds);
-      this.pendingWatchAllProjects = false;
-      this.pendingWatchedProjectIds.clear();
-      if (refreshAll) {
-        void this.refreshProjectIcon();
-      } else {
-        for (const id of projectIds) {
-          void this.refreshProjectIcon(id);
-        }
-      }
-    }, ICON_WATCH_DEBOUNCE_MS);
-  }
-
-  private attachIconsDirWatcher(): void {
-    if (this.disposed || this.iconsDirWatcher) return;
-    const iconsDir = join(this.paseoHome, "projects", "icons");
-    try {
-      const watcher = watch(iconsDir, { persistent: false }, (_eventType, filename) => {
-        if (this.disposed) return;
-        const name = typeof filename === "string" ? filename : null;
-        if (name && name.endsWith(".bin")) {
-          const hash = name.slice(0, -4);
-          let matchedProjectId: string | null = null;
-          for (const projectId of this.activeProjectIds()) {
-            if (customIconHash(projectId) === hash) {
-              matchedProjectId = projectId;
-              break;
-            }
-          }
-          if (matchedProjectId) {
-            this.scheduleWatchedIconRefresh(matchedProjectId);
-            return;
-          }
-        }
-        this.scheduleWatchedIconRefresh(null);
-      });
-      watcher.on("error", () => {
-        watcher.close();
-        if (this.iconsDirWatcher === watcher) {
-          this.iconsDirWatcher = null;
-        }
-      });
-      this.iconsDirWatcher = watcher;
-    } catch {
-      this.iconsDirWatcher = null;
-    }
-  }
-
-  private startProjectIconWatchers(): void {
-    if (this.disposed) return;
-    this.attachIconsDirWatcher();
-    const projectsDir = join(this.paseoHome, "projects");
-    try {
-      const watcher = watch(projectsDir, { persistent: false }, (_eventType, filename) => {
-        if (this.disposed) return;
-        const name = typeof filename === "string" ? filename : null;
-        if (name === "icons") {
-          this.attachIconsDirWatcher();
-          this.scheduleWatchedIconRefresh(null);
-        } else if (name === "projects.json" || name === null) {
-          this.scheduleWatchedIconRefresh(null);
-        }
-      });
-      watcher.on("error", () => {
-        watcher.close();
-        if (this.projectsDirWatcher === watcher) {
-          this.projectsDirWatcher = null;
-        }
-      });
-      this.projectsDirWatcher = watcher;
-    } catch {
-      this.projectsDirWatcher = null;
-    }
-  }
-
-  private stopProjectIconWatchers(): void {
-    cancelTimer(this.iconWatchTimer);
-    this.iconWatchTimer = null;
-    this.pendingWatchedProjectIds.clear();
-    this.pendingWatchAllProjects = false;
-    this.iconsDirWatcher?.close();
-    this.iconsDirWatcher = null;
-    this.projectsDirWatcher?.close();
-    this.projectsDirWatcher = null;
-  }
-
   private onProjectUpdate(
     update: Parameters<Parameters<PaseoApi["projects"]["subscribe"]>[0]>[0],
   ): void {
@@ -355,8 +225,6 @@ export class WorkspaceMonitor {
       });
     }
 
-    this.startProjectIconWatchers();
-
     try {
       const [result, projectResult] = await Promise.all([
         this.paseo.workspaces.list({ subscribe: {} }),
@@ -394,7 +262,6 @@ export class WorkspaceMonitor {
     this.githubPollTimer = null;
     this.timeWakeTimer = null;
     this.autoSettleTimer = null;
-    this.stopProjectIconWatchers();
     this.unsubscribeProjects?.();
     this.unsubscribeProjects = null;
     this.unsubscribeUpdates?.();
@@ -1030,10 +897,6 @@ export class WorkspaceMonitor {
       if (this.disposed) return;
       await this.evaluateAutoSettleForWorkspace(workspace);
     }
-    await runBounded(this.activeProjectIds(), STARTUP_CONCURRENCY, async (projectId) => {
-      if (this.disposed) return;
-      await this.syncProjectIconForProject(projectId);
-    });
   }
 
   private async evaluateAutoSettleForWorkspace(workspace: PaseoWorkspace): Promise<void> {

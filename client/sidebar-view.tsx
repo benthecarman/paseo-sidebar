@@ -1,15 +1,12 @@
-import type { PluginProjectSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   useHosts,
   usePaseo,
-  useProject,
-  useProjects,
   useRpc,
   useSettings,
   useWorkspace,
   useWorkspaces,
   type PluginSidebarViewProps,
-  type ProjectRef,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
@@ -29,7 +26,7 @@ import {
   resolveEffectiveGitHubTarget,
   type WorkspaceSidebarState,
 } from "../shared/metadata";
-import { ensureMonitorRpc, refreshProjectIconRpc } from "../shared/rpc";
+import { ensureMonitorRpc } from "../shared/rpc";
 import {
   createSidebarWorkspaceQuery,
   type SidebarSection,
@@ -79,7 +76,6 @@ const selectProjectIconRaw = (ws: PluginWorkspaceSnapshot) => ({
   projectId: ws.projectId,
   raw: ws.metadata?.[ICON_META_KEY] ?? null,
 });
-const selectProjectIconRevision = (project: PluginProjectSnapshot) => project.iconRevision;
 
 function sameThemeColors(a: PluginTheme["colors"], b: PluginTheme["colors"]): boolean {
   return (
@@ -114,7 +110,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const paseo = usePaseo();
   const toast = useToast();
   const ensureMonitor = useRpc(ensureMonitorRpc);
-  const refreshProjectIcon = useRpc(refreshProjectIconRpc);
   const hosts = useHosts();
   const layoutSettings = useSettings(sidebarLayoutSettings);
   const hostSettings = useSettings(sidebarHostSettings);
@@ -124,13 +119,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     layoutSettings.status === "ready" ? layoutSettings.values : DEFAULT_LAYOUT_SETTINGS;
   const hostValues =
     hostSettings.status === "ready" ? hostSettings.values : DEFAULT_HOST_SETTINGS;
-
-  const handleProjectIconRevisionChange = useCallback(
-    (projectId: string) => {
-      void refreshProjectIcon({ projectId }).catch(() => {});
-    },
-    [refreshProjectIcon],
-  );
 
   // Boot the daemon's WorkspaceMonitor once when the sidebar view mounts.
   useEffect(() => {
@@ -350,9 +338,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       {layoutValues.cardDisplay.showProjectIcon && buckets.iconCarriers.length > 0 ? (
         <ProjectIconBridge refs={buckets.iconCarriers} />
       ) : null}
-      {layoutValues.cardDisplay.showProjectIcon ? (
-        <ProjectIconRevisionBridge onRevisionChange={handleProjectIconRevisionChange} />
-      ) : null}
       {soonestTimeSnoozeRef ? (
         <SnoozeWakeScheduler reference={soonestTimeSnoozeRef} nowMs={nowMs} onWake={setNowMs} />
       ) : null}
@@ -549,53 +534,6 @@ const ProjectIconObserver = memo(function ProjectIconObserver({
   useEffect(() => {
     return () => reportWorkspaceProjectIcon(reference.key, null, null);
   }, [reference.key]);
-
-  return null;
-});
-
-/**
- * Watches each project's live `iconRevision` from Paseo's client state and notifies
- * the server monitor immediately whenever a project icon is set, changed, or reset.
- */
-const ProjectIconRevisionBridge = memo(function ProjectIconRevisionBridge({
-  onRevisionChange,
-}: {
-  readonly onRevisionChange: (projectId: string) => void;
-}) {
-  const projectRefs = useProjects();
-  return (
-    <>
-      {projectRefs.map((ref) => (
-        <ProjectIconRevisionObserver
-          key={ref.key}
-          reference={ref}
-          onRevisionChange={onRevisionChange}
-        />
-      ))}
-    </>
-  );
-});
-
-const ProjectIconRevisionObserver = memo(function ProjectIconRevisionObserver({
-  reference,
-  onRevisionChange,
-}: {
-  readonly reference: ProjectRef;
-  readonly onRevisionChange: (projectId: string) => void;
-}) {
-  const iconRevision = useProject(reference, selectProjectIconRevision);
-  const previousRevisionRef = useRef<string | null | undefined>(undefined);
-
-  useEffect(() => {
-    if (previousRevisionRef.current === undefined) {
-      previousRevisionRef.current = iconRevision;
-      return;
-    }
-    if (previousRevisionRef.current !== iconRevision) {
-      previousRevisionRef.current = iconRevision;
-      onRevisionChange(reference.id);
-    }
-  }, [iconRevision, onRevisionChange, reference.id]);
 
   return null;
 });

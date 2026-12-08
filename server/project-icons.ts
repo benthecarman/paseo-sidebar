@@ -10,7 +10,6 @@ const MAX_AUTO_ICON_BYTES = 64 * 1024;
 const MAX_CUSTOM_ICON_BYTES = 512 * 1024;
 const RESIZE_THRESHOLD_BYTES = 6 * 1024;
 const MAX_METADATA_ICON_BYTES = MAX_SVG_ICON_BYTES;
-const DEFAULT_AUTO_ICON_CACHE_TTL_MS = 60_000;
 
 const ICON_PATTERNS = [
   "favicon.svg",
@@ -46,12 +45,9 @@ export function getPaseoHome(): string {
   return envHome || join(homedir(), ".paseo");
 }
 
-export function customIconHash(projectId: string): string {
-  return createHash("sha256").update(projectId).digest("hex");
-}
-
-export function customIconCachePath(paseoHome: string, projectId: string): string {
-  return join(paseoHome, "projects", "icons", `${customIconHash(projectId)}.bin`);
+function customIconCachePath(paseoHome: string, projectId: string): string {
+  const key = createHash("sha256").update(projectId).digest("hex");
+  return join(paseoHome, "projects", "icons", `${key}.bin`);
 }
 
 function shortRev(buf: Buffer): string {
@@ -334,21 +330,13 @@ async function discoverAutomaticProjectIcon(rootPath: string): Promise<ProjectIc
   return null;
 }
 
-interface CachedProjectIcon {
-  readonly payload: ProjectIconPayload | null;
-  readonly resolvedAtMs: number;
-}
-
 export class ProjectIconStore {
-  private readonly cache = new Map<string, CachedProjectIcon>();
+  private readonly cache = new Map<string, ProjectIconPayload | null>();
   private readonly inFlight = new Map<string, Promise<ProjectIconPayload | null>>();
   private readonly generations = new Map<string, number>();
   private globalGeneration = 0;
 
-  constructor(
-    private readonly paseoHome: string = getPaseoHome(),
-    private readonly autoCacheTtlMs: number = DEFAULT_AUTO_ICON_CACHE_TTL_MS,
-  ) {}
+  constructor(private readonly paseoHome: string = getPaseoHome()) {}
 
   private getGeneration(projectId: string): number {
     return this.globalGeneration + (this.generations.get(projectId) ?? 0);
@@ -408,11 +396,8 @@ export class ProjectIconStore {
         : `auto:${target.projectId}:${target.rootPath}`;
 
     if (!options?.force) {
-      const cached = this.cache.get(cacheKey);
-      if (cached) {
-        if (customStatKey !== null || Date.now() - cached.resolvedAtMs < this.autoCacheTtlMs) {
-          return cached.payload;
-        }
+      if (this.cache.has(cacheKey)) {
+        return this.cache.get(cacheKey) ?? null;
       }
       const existing = this.inFlight.get(cacheKey);
       if (existing) {
@@ -446,7 +431,7 @@ export class ProjectIconStore {
 
       if (this.getGeneration(target.projectId) === generation) {
         this.pruneProjectCache(target.projectId);
-        this.cache.set(cacheKey, { payload: resolved, resolvedAtMs: Date.now() });
+        this.cache.set(cacheKey, resolved);
       }
       return resolved;
     })().finally(() => {

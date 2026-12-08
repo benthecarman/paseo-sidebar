@@ -7,14 +7,6 @@ export const ensureMonitorRpc = defineRpc({
   output: z.object({ started: z.boolean() }),
 });
 
-export const refreshProjectIconRpc = defineRpc({
-  name: "project.refresh_icon",
-  input: z.object({
-    projectId: z.string().min(1).optional(),
-  }),
-  output: z.object({ ok: z.boolean() }),
-});
-
 export const checkGitHubAuthRpc = defineRpc({
   name: "github.check_auth",
   input: z.object({
