@@ -216,6 +216,19 @@ export function formatRelativeAge(isoTimestamp: string, nowMs: number): string {
   return `${Math.floor(elapsed / DAY_MS)}d`;
 }
 
+export function relativeAgeTickIntervalMs(elapsedMs: number): number {
+  if (!Number.isFinite(elapsedMs) || elapsedMs < HOUR_MS) return MINUTE_MS;
+  if (elapsedMs < DAY_MS) return 5 * MINUTE_MS;
+  return 30 * MINUTE_MS;
+}
+
+export function snoozeBadgeTickIntervalMs(remainingMs: number): number | null {
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return null;
+  if (remainingMs < HOUR_MS) return 30_000;
+  if (remainingMs < DAY_MS) return 5 * MINUTE_MS;
+  return 30 * MINUTE_MS;
+}
+
 export function formatSnoozeBadge(snooze: WorkspaceSnooze, nowMs: number): string {
   const hasTime = snooze.snoozedUntil != null && !isTimerElapsed(snooze, nowMs);
   const timePart = hasTime && snooze.snoozedUntil ? formatSnoozeCountdown(snooze.snoozedUntil, nowMs) : null;

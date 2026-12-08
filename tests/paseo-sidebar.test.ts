@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   isDarkSurface,
@@ -53,8 +53,10 @@ import {
   formatSnoozeCountdown,
   formatTimeAmPm,
   nextSnoozeWakeMs,
+  relativeAgeTickIntervalMs,
   resolveCustomSnooze,
   resolveSnoozePresets,
+  snoozeBadgeTickIntervalMs,
 } from "../shared/snooze";
 import { evaluateAutoSettleCandidate } from "../server/auto-settle";
 import {
@@ -1713,11 +1715,266 @@ describe("SVG, symlink, and URL content hardening", () => {
       expect(
         await store.resolve({ projectId: "proj-b", rootPath: repoB, customIconRevision: null }),
       ).toBeNull();
-      expect(
-        await store.resolve({ projectId: "proj-c", rootPath: repoC, customIconRevision: null }),
-      ).toBeNull();
+    expect(
+      await store.resolve({ projectId: "proj-c", rootPath: repoC, customIconRevision: null }),
+    ).toBeNull();
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Performance & scheduling optimizations", () => {
+  it("adapts relative age and snooze badge tick intervals to elapsed/remaining duration", () => {
+    expect(relativeAgeTickIntervalMs(5 * 60_000)).toBe(60_000);
+    expect(relativeAgeTickIntervalMs(3 * 60 * 60_000)).toBe(5 * 60_000);
+    expect(relativeAgeTickIntervalMs(2 * 24 * 60 * 60_000)).toBe(30 * 60_000);
+
+    expect(snoozeBadgeTickIntervalMs(0)).toBeNull();
+    expect(snoozeBadgeTickIntervalMs(-5_000)).toBeNull();
+    expect(snoozeBadgeTickIntervalMs(20 * 60_000)).toBe(30_000);
+    expect(snoozeBadgeTickIntervalMs(4 * 60 * 60_000)).toBe(5 * 60_000);
+    expect(snoozeBadgeTickIntervalMs(3 * 24 * 60 * 60_000)).toBe(30 * 60_000);
+  });
+
+  it("batches agents.list() to a single RPC per auto-settle sweep across multiple idle workspaces", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sidebar-sweep-"));
+    const oldIso = new Date(Date.now() - 10 * 24 * 60 * 60_000).toISOString();
+    const settledIds: string[] = [];
+    let agentsListCalls = 0;
+
+    const makeIdleWorkspace = (id: string) => ({
+      id,
+      projectId: "prj_1",
+      projectDisplayName: "demo",
+      projectRootPath: tempRoot,
+      projectKind: "git" as const,
+      workspaceKind: "worktree" as const,
+      workspaceDirectory: tempRoot,
+      name: id,
+      title: id,
+      status: "done" as const,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: oldIso,
+      lastUserMessageAt: oldIso,
+      statusEnteredAt: oldIso,
+      activityAt: oldIso,
+      projectCustomIconRevision: null,
+      metadata: {},
+    });
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: () => () => {},
+        list: async () => ({
+          entries: [makeIdleWorkspace("ws_a"), makeIdleWorkspace("ws_b"), makeIdleWorkspace("ws_c")],
+          subscription: { release: async () => {} },
+        }),
+        ref: (id: string) => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            const state = patch[STATE_META_KEY] as { settled?: boolean } | undefined;
+            if (state?.settled) settledIds.push(id);
+          },
+        }),
+      },
+      agents: {
+        list: async () => {
+          agentsListCalls += 1;
+          return { entries: [] };
+        },
+      },
+      projects: {
+        list: async () => ({ projects: [] }),
+        subscribe: () => () => {},
+      },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      new GitHubAuthStore(),
+      { paseoHome: tempRoot },
+    );
+
+    try {
+      await monitor.start();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(settledIds.sort()).toEqual(["ws_a", "ws_b", "ws_c"]);
+      expect(agentsListCalls).toBe(1);
+    } finally {
+      await monitor.stop();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("does not starve GitHub snooze polling when unrelated workspaces emit frequent updates", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          data: {
+            rateLimit: { remaining: 4999, resetAt: "2026-12-08T00:00:00Z" },
+            t0: {
+              pullRequest: {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-07T00:00:00Z",
+                headRefOid: "sha-1",
+                comments: { totalCount: 0 },
+                reviews: { totalCount: 0 },
+                reviewThreads: { totalCount: 0 },
+              },
+            },
+          },
+        }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const nowIso = new Date().toISOString();
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    const snoozedWs = {
+      id: "ws_snoozed",
+      projectId: "prj_1",
+      projectDisplayName: "demo",
+      projectRootPath: "/nonexistent",
+      projectKind: "git" as const,
+      workspaceKind: "worktree" as const,
+      workspaceDirectory: "/nonexistent",
+      name: "snoozed",
+      title: "Snoozed",
+      status: "done" as const,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: nowIso,
+      lastUserMessageAt: null,
+      statusEnteredAt: nowIso,
+      activityAt: nowIso,
+      projectCustomIconRevision: null,
+      metadata: {
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: nowIso,
+          snoozedUntil: null,
+          github: {
+            target: {
+              kind: "pr",
+              host: "github.com",
+              owner: "org",
+              repo: "repo",
+              number: 42,
+              url: "https://github.com/org/repo/pull/42",
+            },
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline: {
+              capturedAt: nowIso,
+              prState: "OPEN",
+              updatedAt: "2026-12-07T00:00:00Z",
+              headSha: "sha-1",
+              lastCommentAt: nowIso,
+              lastReviewAt: nowIso,
+              checksState: null,
+            },
+            status: "watching",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        },
+      },
+    };
+    const activeWs = {
+      ...snoozedWs,
+      id: "ws_active",
+      name: "active",
+      title: "Active",
+      status: "running" as const,
+      metadata: {},
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [snoozedWs, activeWs],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({ setMetadata: async () => {} }),
+      },
+      agents: { list: async () => ({ entries: [] }) },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      new GitHubAuthStore(),
+      { paseoHome: "/nonexistent-paseo-home" },
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      githubToken: "ghp_test_token",
+      pollIntervalSeconds: 60,
+      inactivitySettleDays: 0,
+    });
+
+    try {
+      await monitor.start();
+      // Emit unrelated updates on ws_active every 20s across 70s.
+      await vi.advanceTimersByTimeAsync(20_000);
+      workspaceListener?.({ kind: "upsert", workspace: { ...activeWs, title: "Active 1" } });
+      await vi.advanceTimersByTimeAsync(20_000);
+      workspaceListener?.({ kind: "upsert", workspace: { ...activeWs, title: "Active 2" } });
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(fetchCalls).toBe(1);
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("coalesces concurrent GitHubAuthStore.resolveSelfLogin calls into a single GraphQL request", async () => {
+    const originalFetch = globalThis.fetch;
+    let viewerCalls = 0;
+    globalThis.fetch = (async () => {
+      viewerCalls += 1;
+      await new Promise((r) => setTimeout(r, 10));
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          data: {
+            viewer: { login: "BenTheCarman" },
+            rateLimit: { remaining: 5000, resetAt: "2026-12-08T00:00:00Z" },
+          },
+        }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    try {
+      const store = new GitHubAuthStore();
+      const settings = { ...DEFAULT_HOST_SETTINGS, githubToken: "ghp_test_token" };
+      const results = await Promise.all([
+        store.resolveSelfLogin("github.com", settings),
+        store.resolveSelfLogin("github.com", settings),
+        store.resolveSelfLogin("github.com", settings),
+      ]);
+      expect(results).toEqual(["benthecarman", "benthecarman", "benthecarman"]);
+      expect(viewerCalls).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });

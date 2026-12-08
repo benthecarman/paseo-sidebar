@@ -675,16 +675,63 @@ interface BranchLookupCacheEntry {
   readonly pr: BranchPrCandidate | null;
 }
 
+interface CheckoutRemotesCacheEntry {
+  readonly resolvedAtMs: number;
+  readonly primaryOwner: string;
+  readonly allowedOwners: ReadonlySet<string>;
+}
+
 const BRANCH_LOOKUP_CACHE_TTL_MS = 10 * 60_000;
 
 export class BranchPrResolver {
   private readonly cache = new Map<string, BranchLookupCacheEntry>();
+  private readonly inFlight = new Map<string, Promise<BranchPrCandidate | null>>();
+  private readonly remotesCache = new Map<string, CheckoutRemotesCacheEntry>();
 
   clearForWorkspace(workspaceId: string): void {
     const prefix = `${workspaceId}:`;
     for (const key of this.cache.keys()) {
       if (key.startsWith(prefix)) this.cache.delete(key);
     }
+    for (const key of this.inFlight.keys()) {
+      if (key.startsWith(prefix)) this.inFlight.delete(key);
+    }
+  }
+
+  private async resolveCheckoutOwners(
+    cwd: string,
+    host: string,
+    baseOwner: string,
+    nowMs: number,
+  ): Promise<{ readonly primaryOwner: string; readonly allowedOwners: ReadonlySet<string> }> {
+    const normalizedBase = baseOwner.toLowerCase();
+    const remotesKey = `${cwd}:${host.toLowerCase()}:${normalizedBase}`;
+    const cached = this.remotesCache.get(remotesKey);
+    if (cached && nowMs - cached.resolvedAtMs < BRANCH_LOOKUP_CACHE_TTL_MS) {
+      return cached;
+    }
+
+    const allowedOwners = new Set<string>([normalizedBase]);
+    let primaryOwner = normalizedBase;
+    try {
+      const { stdout } = await execCommand("git", ["remote", "-v"], {
+        cwd,
+        timeout: 5_000,
+      });
+      const { remotes, allowedOwners: remoteOwners } = extractCheckoutGitHubRemotes(stdout, host);
+      for (const owner of remoteOwners) allowedOwners.add(owner);
+      primaryOwner = remotes.get("origin")?.owner ?? normalizedBase;
+    } catch {
+      primaryOwner = normalizedBase;
+    }
+
+    const entry: CheckoutRemotesCacheEntry = {
+      resolvedAtMs: nowMs,
+      primaryOwner,
+      allowedOwners,
+    };
+    this.remotesCache.set(remotesKey, entry);
+    return entry;
   }
 
   /**
@@ -711,25 +758,21 @@ export class BranchPrResolver {
       return cached.pr;
     }
 
-    const allowedOwners = new Set<string>([input.baseOwner.toLowerCase()]);
-    let primaryOwner: string | null = null;
-    try {
-      const { stdout } = await execCommand("git", ["remote", "-v"], {
-        cwd: input.cwd,
-        timeout: 5_000,
-      });
-      const { remotes, allowedOwners: remoteOwners } = extractCheckoutGitHubRemotes(
-        stdout,
-        input.host,
-      );
-      for (const owner of remoteOwners) allowedOwners.add(owner);
-      primaryOwner = remotes.get("origin")?.owner ?? input.baseOwner.toLowerCase();
-    } catch {
-      primaryOwner = input.baseOwner.toLowerCase();
+    const existing = this.inFlight.get(cacheKey);
+    if (existing) {
+      return existing;
     }
 
-    const prFields = `number url state isDraft updatedAt headRefOid reviewDecision headRepositoryOwner { login } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`;
-    const query = `query {
+    const promise = (async () => {
+      const { primaryOwner, allowedOwners } = await this.resolveCheckoutOwners(
+        input.cwd,
+        input.host,
+        input.baseOwner,
+        nowMs,
+      );
+
+      const prFields = `number url state isDraft updatedAt headRefOid reviewDecision headRepositoryOwner { login } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`;
+      const query = `query {
   rateLimit { remaining resetAt }
   repository(owner: ${gqlStr(input.baseOwner)}, name: ${gqlStr(input.baseRepo)}) {
     openPrs: pullRequests(headRefName: ${gqlStr(input.branch)}, states: [OPEN], last: 20) {
@@ -741,62 +784,70 @@ export class BranchPrResolver {
   }
 }`;
 
-    const result = await runGraphQL(input.host, query, input.authStore, input.settings);
-    if (result.error || !result.data) {
-      return null;
-    }
-
-    const repoNode = result.data.repository as
-      | {
-          openPrs?: { nodes?: Array<Record<string, unknown>> };
-          closedPrs?: { nodes?: Array<Record<string, unknown>> };
-        }
-      | null
-      | undefined;
-
-    const rawNodes = [
-      ...(repoNode?.openPrs?.nodes ?? []),
-      ...(repoNode?.closedPrs?.nodes ?? []),
-    ];
-
-    const candidates: BranchPrCandidate[] = [];
-    for (const node of rawNodes) {
-      const number = Number(node.number);
-      const url = safeOptionalUrl(node.url);
-      const state = String(node.state ?? "").toUpperCase();
-      if (
-        !Number.isInteger(number) ||
-        number <= 0 ||
-        !url ||
-        (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED")
-      ) {
-        continue;
+      const result = await runGraphQL(input.host, query, input.authStore, input.settings);
+      if (result.error || !result.data) {
+        return null;
       }
-      const commitNodes = (
-        node.commits as
-          | { nodes?: Array<{ commit?: { statusCheckRollup?: { state?: string } | null } }> }
-          | undefined
-      )?.nodes;
-      const rollup = commitNodes?.[0]?.commit?.statusCheckRollup?.state ?? null;
-      const headOwner =
-        (node.headRepositoryOwner as { login?: string } | null | undefined)?.login ?? null;
-      candidates.push({
-        number,
-        url,
-        state,
-        isDraft: Boolean(node.isDraft),
-        updatedAt: typeof node.updatedAt === "string" ? node.updatedAt : "",
-        headRefOid: typeof node.headRefOid === "string" ? node.headRefOid : null,
-        headRepositoryOwner: headOwner,
-        checksState: normalizeRollupState(rollup),
-        reviewDecision: normalizeReviewDecision(
-          typeof node.reviewDecision === "string" ? node.reviewDecision : null,
-        ),
-      });
-    }
 
-    const selected = selectPreferredBranchPr(candidates, { primaryOwner, allowedOwners });
-    this.cache.set(cacheKey, { resolvedAtMs: nowMs, pr: selected });
-    return selected;
+      const repoNode = result.data.repository as
+        | {
+            openPrs?: { nodes?: Array<Record<string, unknown>> };
+            closedPrs?: { nodes?: Array<Record<string, unknown>> };
+          }
+        | null
+        | undefined;
+
+      const rawNodes = [
+        ...(repoNode?.openPrs?.nodes ?? []),
+        ...(repoNode?.closedPrs?.nodes ?? []),
+      ];
+
+      const candidates: BranchPrCandidate[] = [];
+      for (const node of rawNodes) {
+        const number = Number(node.number);
+        const url = safeOptionalUrl(node.url);
+        const state = String(node.state ?? "").toUpperCase();
+        if (
+          !Number.isInteger(number) ||
+          number <= 0 ||
+          !url ||
+          (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED")
+        ) {
+          continue;
+        }
+        const commitNodes = (
+          node.commits as
+            | { nodes?: Array<{ commit?: { statusCheckRollup?: { state?: string } | null } }> }
+            | undefined
+        )?.nodes;
+        const rollup = commitNodes?.[0]?.commit?.statusCheckRollup?.state ?? null;
+        const headOwner =
+          (node.headRepositoryOwner as { login?: string } | null | undefined)?.login ?? null;
+        candidates.push({
+          number,
+          url,
+          state,
+          isDraft: Boolean(node.isDraft),
+          updatedAt: typeof node.updatedAt === "string" ? node.updatedAt : "",
+          headRefOid: typeof node.headRefOid === "string" ? node.headRefOid : null,
+          headRepositoryOwner: headOwner,
+          checksState: normalizeRollupState(rollup),
+          reviewDecision: normalizeReviewDecision(
+            typeof node.reviewDecision === "string" ? node.reviewDecision : null,
+          ),
+        });
+      }
+
+      const selected = selectPreferredBranchPr(candidates, { primaryOwner, allowedOwners });
+      this.cache.set(cacheKey, { resolvedAtMs: nowMs, pr: selected });
+      return selected;
+    })().finally(() => {
+      if (this.inFlight.get(cacheKey) === promise) {
+        this.inFlight.delete(cacheKey);
+      }
+    });
+
+    this.inFlight.set(cacheKey, promise);
+    return promise;
   }
 }

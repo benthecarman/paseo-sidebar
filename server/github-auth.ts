@@ -110,8 +110,11 @@ export function assertAuthMatchesEndpoint(
 
 export class GitHubAuthStore {
   private readonly ghTokensByHost = new Map<string, string>();
+  private readonly ghTokenInFlight = new Map<string, Promise<GitHubAuthResolution>>();
   private readonly viewerLoginByHost = new Map<string, string>();
+  private readonly viewerLoginInFlight = new Map<string, Promise<string | null>>();
   private readonly gitEmailsByCwd = new Map<string, string | null>();
+  private readonly gitEmailInFlight = new Map<string, Promise<string | null>>();
   private lastPat = "";
   private lastPatHost = "github.com";
 
@@ -122,13 +125,16 @@ export class GitHubAuthStore {
       this.lastPat = trimmedPat;
       this.lastPatHost = trimmedHost;
       this.viewerLoginByHost.clear();
+      this.viewerLoginInFlight.clear();
     }
   }
 
   invalidateToken(host: string): void {
     const key = normalizeGitHubHost(host) ?? host.toLowerCase();
     this.ghTokensByHost.delete(key);
+    this.ghTokenInFlight.delete(key);
     this.viewerLoginByHost.delete(key);
+    this.viewerLoginInFlight.delete(key);
   }
 
   async resolveAuthDetailed(
@@ -172,33 +178,47 @@ export class GitHubAuthStore {
       };
     }
 
-    try {
-      const { stdout } = await execCommand(
-        "gh",
-        ["auth", "token", "--hostname", normalizedHost],
-        {
-          env: buildScopedGhAuthEnv(normalizedHost),
-          timeout: 10_000,
-        },
-      );
-      const token = stdout.trim();
-      if (!token) {
+    const inFlight = this.ghTokenInFlight.get(normalizedHost);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const promise: Promise<GitHubAuthResolution> = (async (): Promise<GitHubAuthResolution> => {
+      try {
+        const { stdout } = await execCommand(
+          "gh",
+          ["auth", "token", "--hostname", normalizedHost],
+          {
+            env: buildScopedGhAuthEnv(normalizedHost),
+            timeout: 10_000,
+          },
+        );
+        const token = stdout.trim();
+        if (!token) {
+          return {
+            auth: null,
+            error: `No GitHub token found for ${normalizedHost}. Run \`gh auth login --hostname ${normalizedHost}\` or configure a PAT.`,
+          };
+        }
+        this.ghTokensByHost.set(normalizedHost, token);
+        return {
+          auth: { host: normalizedHost, token, source: "gh" },
+          error: null,
+        };
+      } catch {
         return {
           auth: null,
           error: `No GitHub token found for ${normalizedHost}. Run \`gh auth login --hostname ${normalizedHost}\` or configure a PAT.`,
         };
       }
-      this.ghTokensByHost.set(normalizedHost, token);
-      return {
-        auth: { host: normalizedHost, token, source: "gh" },
-        error: null,
-      };
-    } catch {
-      return {
-        auth: null,
-        error: `No GitHub token found for ${normalizedHost}. Run \`gh auth login --hostname ${normalizedHost}\` or configure a PAT.`,
-      };
-    }
+    })().finally(() => {
+      if (this.ghTokenInFlight.get(normalizedHost) === promise) {
+        this.ghTokenInFlight.delete(normalizedHost);
+      }
+    });
+
+    this.ghTokenInFlight.set(normalizedHost, promise);
+    return promise;
   }
 
   async resolveAuth(host: string, settings: SidebarHostValues): Promise<ResolvedGitHubAuth | null> {
@@ -212,33 +232,58 @@ export class GitHubAuthStore {
     const cached = this.viewerLoginByHost.get(normalizedHost);
     if (cached) return cached;
 
-    const auth = await this.resolveAuth(normalizedHost, settings);
-    if (!auth) return null;
+    const inFlight = this.viewerLoginInFlight.get(normalizedHost);
+    if (inFlight) return inFlight;
 
-    const check = await this.queryViewer(auth, settings);
-    if (check.ok && check.login) {
-      this.viewerLoginByHost.set(normalizedHost, check.login.toLowerCase());
-      return check.login.toLowerCase();
-    }
-    return null;
+    const promise = (async () => {
+      const auth = await this.resolveAuth(normalizedHost, settings);
+      if (!auth) return null;
+
+      const check = await this.queryViewer(auth, settings);
+      if (check.ok && check.login) {
+        const normalizedLogin = check.login.toLowerCase();
+        this.viewerLoginByHost.set(normalizedHost, normalizedLogin);
+        return normalizedLogin;
+      }
+      return null;
+    })().finally(() => {
+      if (this.viewerLoginInFlight.get(normalizedHost) === promise) {
+        this.viewerLoginInFlight.delete(normalizedHost);
+      }
+    });
+
+    this.viewerLoginInFlight.set(normalizedHost, promise);
+    return promise;
   }
 
   async resolveGitEmail(cwd: string): Promise<string | null> {
     if (this.gitEmailsByCwd.has(cwd)) {
       return this.gitEmailsByCwd.get(cwd) ?? null;
     }
-    try {
-      const { stdout } = await execCommand("git", ["config", "user.email"], {
-        cwd,
-        timeout: 5_000,
-      });
-      const email = stdout.trim().toLowerCase() || null;
-      this.gitEmailsByCwd.set(cwd, email);
-      return email;
-    } catch {
-      this.gitEmailsByCwd.set(cwd, null);
-      return null;
-    }
+    const inFlight = this.gitEmailInFlight.get(cwd);
+    if (inFlight) return inFlight;
+
+    const promise = (async () => {
+      try {
+        const { stdout } = await execCommand("git", ["config", "user.email"], {
+          cwd,
+          timeout: 5_000,
+        });
+        const email = stdout.trim().toLowerCase() || null;
+        this.gitEmailsByCwd.set(cwd, email);
+        return email;
+      } catch {
+        this.gitEmailsByCwd.set(cwd, null);
+        return null;
+      }
+    })().finally(() => {
+      if (this.gitEmailInFlight.get(cwd) === promise) {
+        this.gitEmailInFlight.delete(cwd);
+      }
+    });
+
+    this.gitEmailInFlight.set(cwd, promise);
+    return promise;
   }
 
   async checkAuth(host: string, settings: SidebarHostValues): Promise<GitHubAuthCheckResult> {

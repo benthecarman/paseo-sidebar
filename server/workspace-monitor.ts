@@ -89,7 +89,9 @@ export class WorkspaceMonitor {
   private unsubscribeUpdates: (() => void) | null = null;
   private unsubscribeProjects: (() => void) | null = null;
   private githubPollTimer: TimerHandle | null = null;
+  private nextPollDelayOverrideMs: number | null = null;
   private timeWakeTimer: TimerHandle | null = null;
+  private scheduledTimeWakeTargetMs: number | null = null;
   private autoSettleTimer: TimerHandle | null = null;
   private pollInFlight = false;
   private consecutivePollErrors = 0;
@@ -107,10 +109,18 @@ export class WorkspaceMonitor {
   }
 
   updateSettings(next: SidebarHostValues): void {
+    const previous = this.settings;
     this.settings = next;
     this.authStore.updateSettings(next);
-    this.scheduleGitHubPoll();
+    if (previous.pollIntervalSeconds !== next.pollIntervalSeconds) {
+      this.scheduleGitHubPoll({ reset: true });
+    } else {
+      this.scheduleGitHubPoll();
+    }
     this.scheduleTimeWake();
+    if (previous.inactivitySettleDays !== next.inactivitySettleDays) {
+      this.scheduleAutoSettleSweep();
+    }
   }
 
   getSettings(): SidebarHostValues {
@@ -260,7 +270,9 @@ export class WorkspaceMonitor {
     cancelTimer(this.timeWakeTimer);
     cancelTimer(this.autoSettleTimer);
     this.githubPollTimer = null;
+    this.nextPollDelayOverrideMs = null;
     this.timeWakeTimer = null;
+    this.scheduledTimeWakeTargetMs = null;
     this.autoSettleTimer = null;
     this.unsubscribeProjects?.();
     this.unsubscribeProjects = null;
@@ -306,16 +318,49 @@ export class WorkspaceMonitor {
       return;
     }
 
-    void this.syncWorkspacePrMetadata(workspace);
+    const state = readSidebarState(workspace.metadata);
+    const previousState = previous ? readSidebarState(previous.metadata) : null;
+
+    const targetUnchanged =
+      previousState !== null &&
+      previousState.githubTarget?.url === state.githubTarget?.url &&
+      previousState.githubTarget?.kind === state.githubTarget?.kind &&
+      previousState.githubTarget?.number === state.githubTarget?.number;
+    const prChanged =
+      !previous ||
+      !targetUnchanged ||
+      !prSummariesEqual(readWorkspacePr(previous.metadata), readWorkspacePr(workspace.metadata)) ||
+      !prSummariesEqual(
+        normalizeRuntimePrSummary(previous.githubRuntime?.pullRequest),
+        normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest),
+      );
+    if (prChanged) {
+      void this.syncWorkspacePrMetadata(workspace);
+    }
+
+    const projectChanged = previous !== undefined && previous.projectId !== workspace.projectId;
     const iconRevisionChanged =
       previous !== undefined &&
       previous.projectCustomIconRevision !== workspace.projectCustomIconRevision;
-    if (iconRevisionChanged) {
-      this.projectIconStore.invalidate(workspace.projectId);
+    const iconRelevantChange =
+      !previous ||
+      projectChanged ||
+      iconRevisionChanged ||
+      previous.projectRootPath !== workspace.projectRootPath ||
+      !projectIconsEqual(
+        readWorkspaceProjectIcon(previous.metadata),
+        readWorkspaceProjectIcon(workspace.metadata),
+      );
+    if (iconRelevantChange) {
+      if (iconRevisionChanged) {
+        this.projectIconStore.invalidate(workspace.projectId);
+      }
+      void this.syncProjectIconForProject(workspace.projectId, iconRevisionChanged);
+      if (projectChanged && previous) {
+        void this.syncProjectIconForProject(previous.projectId);
+      }
     }
-    void this.syncProjectIconForProject(workspace.projectId, iconRevisionChanged);
 
-    const state = readSidebarState(workspace.metadata);
     if (
       isSettledWorkspaceResumed({
         state,
@@ -370,9 +415,23 @@ export class WorkspaceMonitor {
       void this.checkSingleGitHubSnooze(workspace.id, true);
     }
 
-    void this.evaluateAutoSettleForWorkspace(workspace);
-    this.scheduleGitHubPoll();
-    this.scheduleTimeWake();
+    if (!state.settled && !state.hidden && !state.autoSettleDisabled) {
+      void this.evaluateAutoSettleForWorkspace(workspace);
+    }
+
+    const githubSnoozeChanged =
+      !previous ||
+      previousSnooze?.mode !== snooze?.mode ||
+      Boolean(previousSnooze?.github) !== Boolean(snooze?.github);
+    if (githubSnoozeChanged) {
+      this.scheduleGitHubPoll();
+    }
+
+    const timeSnoozeChanged =
+      !previous || previousSnooze?.snoozedUntil !== snooze?.snoozedUntil;
+    if (timeSnoozeChanged) {
+      this.scheduleTimeWake();
+    }
   }
 
   private async runStartupSync(): Promise<void> {
@@ -556,23 +615,52 @@ export class WorkspaceMonitor {
     return result;
   }
 
-  private scheduleGitHubPoll(): void {
-    cancelTimer(this.githubPollTimer);
-    this.githubPollTimer = null;
-    if (this.disposed) return;
+  private hasActiveGitHubSnoozes(): boolean {
+    for (const workspace of this.workspaces.values()) {
+      if (workspace.background || workspace.archivingAt != null) continue;
+      const snooze = readWorkspaceSnooze(workspace.metadata);
+      if (snooze && (snooze.mode === "github" || snooze.mode === "github+time") && snooze.github) {
+        return true;
+      }
+    }
+    return false;
+  }
 
-    const active = this.listActiveGitHubSnoozes();
-    if (active.length === 0) {
-      // Zero idle work when no workspace is GitHub-snoozed.
-      this.consecutivePollErrors = 0;
+  private scheduleGitHubPoll(options?: { readonly reset?: boolean }): void {
+    if (this.disposed) {
+      cancelTimer(this.githubPollTimer);
+      this.githubPollTimer = null;
       return;
     }
 
+    if (!this.hasActiveGitHubSnoozes()) {
+      // Zero idle work when no workspace is GitHub-snoozed.
+      cancelTimer(this.githubPollTimer);
+      this.githubPollTimer = null;
+      this.consecutivePollErrors = 0;
+      this.nextPollDelayOverrideMs = null;
+      return;
+    }
+
+    if (this.pollInFlight) return;
+    if (this.githubPollTimer !== null && !options?.reset) {
+      // Keep the existing countdown running so unrelated workspace updates never starve polling.
+      return;
+    }
+
+    cancelTimer(this.githubPollTimer);
+    this.githubPollTimer = null;
+
     const baseMs = Math.max(30, this.settings.pollIntervalSeconds) * 1_000;
-    const delayMs =
+    const backoffMs =
       this.consecutivePollErrors > 0
         ? Math.min(MAX_BACKOFF_MS, baseMs * 2 ** Math.min(this.consecutivePollErrors, 4))
         : baseMs;
+    const delayMs =
+      this.nextPollDelayOverrideMs !== null
+        ? Math.min(MAX_BACKOFF_MS, Math.max(backoffMs, this.nextPollDelayOverrideMs))
+        : backoffMs;
+    this.nextPollDelayOverrideMs = null;
 
     this.githubPollTimer = scheduleTimer(() => {
       this.githubPollTimer = null;
@@ -581,9 +669,12 @@ export class WorkspaceMonitor {
   }
 
   private scheduleTimeWake(): void {
-    cancelTimer(this.timeWakeTimer);
-    this.timeWakeTimer = null;
-    if (this.disposed) return;
+    if (this.disposed) {
+      cancelTimer(this.timeWakeTimer);
+      this.timeWakeTimer = null;
+      this.scheduledTimeWakeTargetMs = null;
+      return;
+    }
 
     const nowMs = Date.now();
     const snoozes: Array<WorkspaceSnooze | null> = [];
@@ -600,20 +691,27 @@ export class WorkspaceMonitor {
       }
     }
 
-    if (hasAlreadyElapsed) {
-      this.timeWakeTimer = scheduleTimer(() => {
-        this.timeWakeTimer = null;
-        void this.processElapsedTimeSnoozes();
-      }, 250);
+    const nextTargetMs = hasAlreadyElapsed ? 0 : nextSnoozeWakeMs(snoozes, nowMs);
+    if (nextTargetMs === null) {
+      cancelTimer(this.timeWakeTimer);
+      this.timeWakeTimer = null;
+      this.scheduledTimeWakeTargetMs = null;
       return;
     }
 
-    const soonestMs = nextSnoozeWakeMs(snoozes, nowMs);
-    if (soonestMs === null) return;
+    if (this.timeWakeTimer !== null && this.scheduledTimeWakeTargetMs === nextTargetMs) {
+      return;
+    }
 
-    const delayMs = Math.min(MAX_TIMER_SLEEP_MS, Math.max(500, soonestMs - nowMs + 250));
+    cancelTimer(this.timeWakeTimer);
+    this.scheduledTimeWakeTargetMs = nextTargetMs;
+    const delayMs =
+      nextTargetMs === 0
+        ? 250
+        : Math.min(MAX_TIMER_SLEEP_MS, Math.max(500, nextTargetMs - nowMs + 250));
     this.timeWakeTimer = scheduleTimer(() => {
       this.timeWakeTimer = null;
+      this.scheduledTimeWakeTargetMs = null;
       void this.processElapsedTimeSnoozes();
     }, delayMs);
   }
@@ -705,13 +803,20 @@ export class WorkspaceMonitor {
       if (active.length === 0) return;
 
       // Initialize any snoozes missing a baseline first.
+      const missingBaselines: typeof active = [];
       const ready: typeof active = [];
       for (const entry of active) {
         if (!entry.github.baseline) {
-          await this.captureBaselineForWorkspace(entry.workspace.id);
+          missingBaselines.push(entry);
         } else {
           ready.push(entry);
         }
+      }
+      if (missingBaselines.length > 0) {
+        await runBounded(missingBaselines, STARTUP_CONCURRENCY, async (entry) => {
+          if (this.disposed) return;
+          await this.captureBaselineForWorkspace(entry.workspace.id);
+        });
       }
       if (ready.length === 0) return;
 
@@ -740,6 +845,21 @@ export class WorkspaceMonitor {
           this.authStore,
           this.settings,
         );
+
+        if (probeResult.retryAfterSeconds !== null) {
+          const retryMs = probeResult.retryAfterSeconds * 1_000;
+          this.nextPollDelayOverrideMs = Math.max(this.nextPollDelayOverrideMs ?? 0, retryMs);
+        } else if (probeResult.rateLimit && probeResult.rateLimit.remaining < 50) {
+          const resetMs = probeResult.rateLimit.resetAt
+            ? Date.parse(probeResult.rateLimit.resetAt) - Date.now()
+            : Number.NaN;
+          if (Number.isFinite(resetMs) && resetMs > 0) {
+            this.nextPollDelayOverrideMs = Math.max(
+              this.nextPollDelayOverrideMs ?? 0,
+              resetMs + 5_000,
+            );
+          }
+        }
 
         if (probeResult.error && probeResult.snapshots.size === 0) {
           hadTransportError = true;
@@ -884,22 +1004,52 @@ export class WorkspaceMonitor {
   private scheduleAutoSettleSweep(): void {
     cancelTimer(this.autoSettleTimer);
     this.autoSettleTimer = null;
-    if (this.disposed) return;
+    if (this.disposed || this.settings.inactivitySettleDays <= 0) return;
     this.autoSettleTimer = scheduleTimer(() => {
       this.autoSettleTimer = null;
       void this.runAutoSettleSweep().finally(() => this.scheduleAutoSettleSweep());
     }, AUTO_SETTLE_SWEEP_MS);
   }
 
-  private async runAutoSettleSweep(): Promise<void> {
-    if (this.disposed) return;
-    for (const workspace of this.workspaces.values()) {
-      if (this.disposed) return;
-      await this.evaluateAutoSettleForWorkspace(workspace);
+  private async fetchActiveAgentsForAutoSettle(): Promise<
+    Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"] | null
+  > {
+    try {
+      const agentsResult = await this.paseo.agents.list({
+        scope: "active",
+        filter: { includeArchived: false, includeBackground: false },
+      });
+      return agentsResult.entries;
+    } catch (error) {
+      logError("Skipped auto-settle agent check", error);
+      return null;
     }
   }
 
-  private async evaluateAutoSettleForWorkspace(workspace: PaseoWorkspace): Promise<void> {
+  private async runAutoSettleSweep(): Promise<void> {
+    if (this.disposed) return;
+    let activeAgentsPromise: Promise<
+      Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"] | null
+    > | null = null;
+    const getActiveAgents = () => {
+      if (!activeAgentsPromise) {
+        activeAgentsPromise = this.fetchActiveAgentsForAutoSettle();
+      }
+      return activeAgentsPromise;
+    };
+
+    for (const workspace of this.workspaces.values()) {
+      if (this.disposed) return;
+      await this.evaluateAutoSettleForWorkspace(workspace, getActiveAgents);
+    }
+  }
+
+  private async evaluateAutoSettleForWorkspace(
+    workspace: PaseoWorkspace,
+    getActiveAgents?: () => Promise<
+      Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"] | null
+    >,
+  ): Promise<void> {
     if (this.disposed || workspace.background || workspace.archivingAt != null) return;
     const state = readSidebarState(workspace.metadata);
     const snooze = readWorkspaceSnooze(workspace.metadata);
@@ -935,27 +1085,24 @@ export class WorkspaceMonitor {
       }
     }
 
-    // Lazy backgroundWork check: only query agents when a workspace passes all other auto-settle rules.
-    try {
-      const agentsResult = await this.paseo.agents.list({
-        scope: "active",
-        filter: { includeArchived: false, includeBackground: false },
-      });
-      const wsDir = workspace.workspaceDirectory ?? workspace.projectRootPath;
-      const hasLiveBackgroundWork = agentsResult.entries.some(({ agent }) => {
-        if (agent.background || agent.archivedAt != null) return false;
-        const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
-        const belongsToWorkspace = agentWsId ? agentWsId === workspace.id : agent.cwd === wsDir;
-        if (!belongsToWorkspace) return false;
-        const count =
-          (agent as { backgroundWork?: { count?: number } }).backgroundWork?.count ?? 0;
-        return count > 0 || agent.status === "running" || agent.status === "initializing";
-      });
-      if (hasLiveBackgroundWork) return;
-    } catch (error) {
-      logError(`Skipped auto-settle agent check for ${workspace.id}`, error);
-      return;
-    }
+    // Lazy backgroundWork check: only query agents when a workspace passes all other auto-settle rules,
+    // and reuse one agents.list() snapshot across an entire sweep.
+    const activeAgents = getActiveAgents
+      ? await getActiveAgents()
+      : await this.fetchActiveAgentsForAutoSettle();
+    if (activeAgents === null) return;
+
+    const wsDir = workspace.workspaceDirectory ?? workspace.projectRootPath;
+    const hasLiveBackgroundWork = activeAgents.some(({ agent }) => {
+      if (agent.background || agent.archivedAt != null) return false;
+      const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
+      const belongsToWorkspace = agentWsId ? agentWsId === workspace.id : agent.cwd === wsDir;
+      if (!belongsToWorkspace) return false;
+      const count =
+        (agent as { backgroundWork?: { count?: number } }).backgroundWork?.count ?? 0;
+      return count > 0 || agent.status === "running" || agent.status === "initializing";
+    });
+    if (hasLiveBackgroundWork) return;
 
     await this.settleWorkspace(workspace.id, state, decision.reason, Boolean(workspace.pinnedAt));
   }

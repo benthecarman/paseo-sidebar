@@ -223,8 +223,15 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   // Only show host badge on rows when visible workspaces actually span multiple hosts.
   const showHostLabels = useMemo(() => {
     let firstHostId: string | null = null;
-    for (const group of groups) {
-      for (const ref of group.items) {
+    const shelves = [
+      buckets.pinned,
+      buckets.active,
+      buckets.snoozed,
+      buckets.settled,
+      buckets.hidden,
+    ];
+    for (const refs of shelves) {
+      for (const ref of refs) {
         if (firstHostId === null) {
           firstHostId = ref.hostId;
         } else if (ref.hostId !== firstHostId) {
@@ -233,7 +240,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       }
     }
     return false;
-  }, [groups]);
+  }, [buckets]);
 
   const layoutSettingsRef = useRef(layoutSettings);
   layoutSettingsRef.current = layoutSettings;
@@ -252,6 +259,9 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       current.revision,
     );
   }, []);
+  const toggleSnoozedShelf = useCallback(() => toggleShelf("snoozed"), [toggleShelf]);
+  const toggleSettledShelf = useCallback(() => toggleShelf("settled"), [toggleShelf]);
+  const toggleHiddenShelf = useCallback(() => toggleShelf("hidden"), [toggleShelf]);
 
   const actionDepsRef = useRef({ paseo, navigation: view.navigation, toast });
   actionDepsRef.current = { paseo, navigation: view.navigation, toast };
@@ -382,7 +392,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
               collapsed={layoutValues.collapsedShelves.snoozed}
               color={colors.foregroundMuted}
               theme={stableTheme}
-              onPress={() => toggleShelf("snoozed")}
+              onPress={toggleSnoozedShelf}
             />
             {layoutValues.collapsedShelves.snoozed
               ? activeSnoozedRef
@@ -401,7 +411,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
               collapsed={layoutValues.collapsedShelves.settled}
               color={colors.foregroundMuted}
               theme={stableTheme}
-              onPress={() => toggleShelf("settled")}
+              onPress={toggleSettledShelf}
             />
             {layoutValues.collapsedShelves.settled ? (
               activeSettledRef ? (
@@ -436,7 +446,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
               collapsed={layoutValues.collapsedShelves.hidden}
               color={colors.foregroundMuted}
               theme={stableTheme}
-              onPress={() => toggleShelf("hidden")}
+              onPress={toggleHiddenShelf}
             />
             {layoutValues.collapsedShelves.hidden
               ? activeHiddenRef

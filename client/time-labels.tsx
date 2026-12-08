@@ -2,7 +2,12 @@ import { useCallback, useRef, useSyncExternalStore } from "react";
 import { Text, type TextStyle } from "react-native";
 import type { WorkspaceSnooze } from "../shared/metadata";
 import { formatWorkingDuration } from "../shared/sections";
-import { formatRelativeAge, formatSnoozeBadge } from "../shared/snooze";
+import {
+  formatRelativeAge,
+  formatSnoozeBadge,
+  relativeAgeTickIntervalMs,
+  snoozeBadgeTickIntervalMs,
+} from "../shared/snooze";
 
 declare function setInterval(handler: () => void, timeoutMs: number): unknown;
 declare function clearInterval(handle: unknown): void;
@@ -79,7 +84,11 @@ export function SnoozeBadgeText({
   readonly snooze: WorkspaceSnooze;
   readonly style: TextStyle;
 }) {
-  const nowMs = useSharedClock(snooze.snoozedUntil !== null ? 30_000 : null);
+  const wakeMs = snooze.snoozedUntil ? Date.parse(snooze.snoozedUntil) : Number.NaN;
+  const intervalMs = Number.isFinite(wakeMs)
+    ? snoozeBadgeTickIntervalMs(wakeMs - Date.now())
+    : null;
+  const nowMs = useSharedClock(intervalMs);
 
   return (
     <Text numberOfLines={1} style={style}>
@@ -90,6 +99,7 @@ export function SnoozeBadgeText({
 
 /**
  * Isolated leaf <Text> component for relative age ("5m", "3h", "2d").
+ * Adapts tick cadence to age so day-old rows don't re-render every minute.
  */
 export function RelativeAgeText({
   isoTimestamp,
@@ -98,7 +108,10 @@ export function RelativeAgeText({
   readonly isoTimestamp: string;
   readonly style: TextStyle;
 }) {
-  const nowMs = useSharedClock(60_000);
+  const ts = Date.parse(isoTimestamp);
+  const validTs = Number.isFinite(ts);
+  const intervalMs = validTs ? relativeAgeTickIntervalMs(Math.max(0, Date.now() - ts)) : null;
+  const nowMs = useSharedClock(intervalMs);
 
   return (
     <Text numberOfLines={1} style={style}>
