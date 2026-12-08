@@ -1,7 +1,7 @@
 {
   "name": "paseo-sidebar",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Inbox-style sidebar with Pinned, Active, Snoozed (until GitHub activity), Settled, and Hidden shelves, customizable rows, and title regeneration.",
   "license": "MIT",
   "repository": {
