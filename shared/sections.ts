@@ -419,62 +419,6 @@ export function createSidebarWorkspaceQuery(options: {
 }
 
 /**
- * Query matching only effectively-snoozed workspaces with a future timer, ordered soonest first,
- * so the sidebar can subscribe to at most 1 workspace for its wake scheduler.
- */
-export function createNextTimeSnoozeQuery(options: {
-  readonly nowMs: number;
-  readonly wakeOnAgentAttention?: boolean;
-}): {
-  readonly where: (snapshot: PluginWorkspaceSnapshot) => boolean;
-  readonly orderBy: (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) => number;
-} {
-  const wakeMsCache = new WeakMap<PluginWorkspaceSnapshot, number>();
-
-  const getFutureWakeMs = (snapshot: PluginWorkspaceSnapshot): number => {
-    const cached = wakeMsCache.get(snapshot);
-    if (cached !== undefined) return cached;
-
-    let result = Number.POSITIVE_INFINITY;
-    if (isWorkspaceVisible(snapshot)) {
-      const state = readSidebarState(snapshot.metadata);
-      if (!state.hidden) {
-        const snooze = readWorkspaceSnooze(snapshot.metadata);
-        if (
-          snooze?.snoozedUntil &&
-          isEffectivelySnoozed(snooze, {
-            nowMs: options.nowMs,
-            indicator: snapshot.indicator,
-            lastPromptAt: snapshot.lastPromptAt,
-            wakeOnAgentAttention: options.wakeOnAgentAttention,
-          })
-        ) {
-          const untilMs = Date.parse(snooze.snoozedUntil);
-          if (Number.isFinite(untilMs) && untilMs > options.nowMs) {
-            result = untilMs;
-          }
-        }
-      }
-    }
-    wakeMsCache.set(snapshot, result);
-    return result;
-  };
-
-  return {
-    where: (snapshot) => Number.isFinite(getFutureWakeMs(snapshot)),
-    orderBy: (a, b) => getFutureWakeMs(a) - getFutureWakeMs(b),
-  };
-}
-
-export function hasWorkspaceProjectIcon(snapshot: PluginWorkspaceSnapshot): boolean {
-  return isWorkspaceVisible(snapshot) && readWorkspaceProjectIcon(snapshot.metadata) !== null;
-}
-
-export function hasRegenerateTitleError(snapshot: PluginWorkspaceSnapshot): boolean {
-  return isWorkspaceVisible(snapshot) && readSidebarState(snapshot.metadata).regenerateTitleError !== null;
-}
-
-/**
  * Produce clean zero-padded lexicographical order keys for every row in a section
  * when moving one row up or down. Only returns rows whose key actually changed.
  */

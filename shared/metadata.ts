@@ -7,15 +7,14 @@ export const SNOOZE_META_KEY = "paseo-sidebar.snooze";
 export const PR_META_KEY = "paseo-sidebar.pr";
 export const ICON_META_KEY = "paseo-sidebar.icon";
 
-export const GitHubTargetSchema = z.object({
-  kind: z.enum(["pr", "issue"]),
-  host: z.string().default("github.com"),
-  owner: z.string(),
-  repo: z.string(),
-  number: z.number().int().positive(),
-  url: z.string(),
-});
-export type GitHubTarget = z.infer<typeof GitHubTargetSchema>;
+export interface GitHubTarget {
+  kind: "pr" | "issue";
+  host: string;
+  owner: string;
+  repo: string;
+  number: number;
+  url: string;
+}
 
 export const GitHubTriggersSchema = z.object({
   comments: z.boolean().default(true),
@@ -34,57 +33,53 @@ export const DEFAULT_GITHUB_TRIGGERS: GitHubTriggers = {
   prState: false,
 };
 
-export const GitHubBaselineSchema = z.object({
-  capturedAt: z.string(),
-  prState: z.string(),
-  updatedAt: z.string().nullable().default(null),
-  headSha: z.string().nullable().default(null),
-  lastCommentAt: z.string(),
-  lastReviewAt: z.string(),
-  checksState: z.enum(["passed", "failed", "running"]).nullable().default(null),
-});
-export type GitHubBaseline = z.infer<typeof GitHubBaselineSchema>;
+export type ChecksState = "passed" | "failed" | "running";
 
-export const WokeReasonSchema = z.enum([
-  "github_comment",
-  "github_review",
-  "github_commit",
-  "github_checks",
-  "github_pr_state",
-  "timer",
-  "fallback_timer",
-  "agent_attention",
-]);
-export type WokeReason = z.infer<typeof WokeReasonSchema>;
+export interface GitHubBaseline {
+  capturedAt: string;
+  prState: string;
+  updatedAt: string | null;
+  headSha: string | null;
+  lastCommentAt: string;
+  lastReviewAt: string;
+  checksState: ChecksState | null;
+}
 
-export const WokeInfoSchema = z.object({
-  at: z.string(),
-  reason: WokeReasonSchema,
-  summary: z.string(),
-  actor: z.string().nullable().default(null),
-  url: z.string().nullable().default(null),
-});
-export type WokeInfo = z.infer<typeof WokeInfoSchema>;
+export type WokeReason =
+  | "github_comment"
+  | "github_review"
+  | "github_commit"
+  | "github_checks"
+  | "github_pr_state"
+  | "timer"
+  | "fallback_timer"
+  | "agent_attention";
 
-export const SettledReasonSchema = z.enum(["manual", "pr_merged", "pr_closed", "inactivity"]);
-export type SettledReason = z.infer<typeof SettledReasonSchema>;
+export interface WokeInfo {
+  at: string;
+  reason: WokeReason;
+  summary: string;
+  actor: string | null;
+  url: string | null;
+}
 
-export const WorkspaceSidebarStateSchema = z.object({
-  settled: z.boolean().default(false),
-  settledAt: z.string().nullable().default(null),
-  settledReason: SettledReasonSchema.nullable().default(null),
-  unsettledAt: z.string().nullable().default(null),
-  hidden: z.boolean().default(false),
-  hiddenAt: z.string().nullable().default(null),
-  autoSettleDisabled: z.boolean().default(false),
-  pinOrderKey: z.string().nullable().default(null),
-  activeOrderKey: z.string().nullable().default(null),
-  woke: WokeInfoSchema.nullable().default(null),
-  githubTarget: GitHubTargetSchema.nullable().default(null),
-  regenerateTitleRequestedAt: z.string().nullable().default(null),
-  regenerateTitleError: z.string().nullable().default(null),
-});
-export type WorkspaceSidebarState = z.infer<typeof WorkspaceSidebarStateSchema>;
+export type SettledReason = "manual" | "pr_merged" | "pr_closed" | "inactivity";
+
+export interface WorkspaceSidebarState {
+  settled: boolean;
+  settledAt: string | null;
+  settledReason: SettledReason | null;
+  unsettledAt: string | null;
+  hidden: boolean;
+  hiddenAt: string | null;
+  autoSettleDisabled: boolean;
+  pinOrderKey: string | null;
+  activeOrderKey: string | null;
+  woke: WokeInfo | null;
+  githubTarget: GitHubTarget | null;
+  regenerateTitleRequestedAt: string | null;
+  regenerateTitleError: string | null;
+}
 
 export const DEFAULT_SIDEBAR_STATE: WorkspaceSidebarState = {
   settled: false,
@@ -102,40 +97,34 @@ export const DEFAULT_SIDEBAR_STATE: WorkspaceSidebarState = {
   regenerateTitleError: null,
 };
 
-export const GitHubSnoozeSchema = z.object({
-  target: GitHubTargetSchema,
-  triggers: GitHubTriggersSchema,
-  baseline: GitHubBaselineSchema.nullable().default(null),
-  status: z.enum(["pending_baseline", "watching", "error"]).default("pending_baseline"),
-  checkRequestedAt: z.string().nullable().default(null),
-  lastError: z.string().nullable().default(null),
-});
-export type GitHubSnooze = z.infer<typeof GitHubSnoozeSchema>;
+export interface GitHubSnooze {
+  target: GitHubTarget;
+  triggers: GitHubTriggers;
+  baseline: GitHubBaseline | null;
+  status: "pending_baseline" | "watching" | "error";
+  checkRequestedAt: string | null;
+  lastError: string | null;
+}
 
-export const WorkspaceSnoozeSchema = z.object({
-  mode: z.enum(["time", "github", "github+time"]),
-  snoozedAt: z.string(),
-  snoozedUntil: z.string().nullable().default(null),
-  github: GitHubSnoozeSchema.nullable().default(null),
-});
-export type WorkspaceSnooze = z.infer<typeof WorkspaceSnoozeSchema>;
+export interface WorkspaceSnooze {
+  mode: "time" | "github" | "github+time";
+  snoozedAt: string;
+  snoozedUntil: string | null;
+  github: GitHubSnooze | null;
+}
 
-export const ChecksStateSchema = z.enum(["passed", "failed", "running"]);
-export type ChecksState = z.infer<typeof ChecksStateSchema>;
-
-export const WorkspacePrSummarySchema = z.object({
-  number: z.number().int().positive(),
-  url: z.string(),
-  state: z.string(),
-  isDraft: z.boolean().default(false),
-  isMerged: z.boolean().default(false),
-  checksState: ChecksStateSchema.nullable().default(null),
-  reviewDecision: z.enum(["approved", "changes_requested", "pending"]).nullable().default(null),
-  repoOwner: z.string().nullable().default(null),
-  repoName: z.string().nullable().default(null),
-  isManualOverride: z.boolean().default(false),
-});
-export type WorkspacePrSummary = z.infer<typeof WorkspacePrSummarySchema>;
+export interface WorkspacePrSummary {
+  number: number;
+  url: string;
+  state: string;
+  isDraft: boolean;
+  isMerged: boolean;
+  checksState: ChecksState | null;
+  reviewDecision: "approved" | "changes_requested" | "pending" | null;
+  repoOwner: string | null;
+  repoName: string | null;
+  isManualOverride: boolean;
+}
 
 const VALID_WOKE_REASONS = new Set<WokeReason>([
   "github_comment",
@@ -464,11 +453,9 @@ export function readWorkspacePr(
   return parseWorkspacePrValue(metadata?.[PR_META_KEY]);
 }
 
-export const ProjectIconSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("svg"), rev: z.string(), svg: z.string() }),
-  z.object({ kind: z.literal("image"), rev: z.string(), dataUri: z.string() }),
-]);
-export type ProjectIconPayload = z.infer<typeof ProjectIconSchema>;
+export type ProjectIconPayload =
+  | { kind: "svg"; rev: string; svg: string }
+  | { kind: "image"; rev: string; dataUri: string };
 
 export function parseWorkspaceProjectIconValue(raw: unknown): ProjectIconPayload | null {
   const obj = asRecord(raw);

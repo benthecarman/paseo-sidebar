@@ -389,68 +389,67 @@ export async function generateWorkspaceTitle(
 ): Promise<{ readonly title: string } | { readonly error: string }> {
   const cwd = workspace.workspaceDirectory ?? workspace.projectRootPath;
 
-  // 1. Read Paseo's daemon metadataGeneration config + available providers.
-  let metadataGeneration: MetadataGenerationConfigLike | null = null;
-  try {
-    const configRes = await paseo.config.get();
-    const cfg = configRes.config as
-      | {
-          metadataGeneration?: MetadataGenerationConfigLike;
-          agents?: { metadataGeneration?: MetadataGenerationConfigLike };
-        }
-      | undefined;
-    metadataGeneration = cfg?.metadataGeneration ?? cfg?.agents?.metadataGeneration ?? null;
-  } catch (error) {
-    logError("Failed to read Paseo config for title generation", error);
-  }
+  // 1. Read Paseo config, available providers, active workspace agents, and repo instructions concurrently.
+  const [metadataGeneration, providers, primaryAgent, rawRepoInstructions] = await Promise.all([
+    (async (): Promise<MetadataGenerationConfigLike | null> => {
+      try {
+        const configRes = await paseo.config.get();
+        const cfg = configRes.config as
+          | {
+              metadataGeneration?: MetadataGenerationConfigLike;
+              agents?: { metadataGeneration?: MetadataGenerationConfigLike };
+            }
+          | undefined;
+        return cfg?.metadataGeneration ?? cfg?.agents?.metadataGeneration ?? null;
+      } catch (error) {
+        logError("Failed to read Paseo config for title generation", error);
+        return null;
+      }
+    })(),
+    (async (): Promise<ProviderSnapshotLike[]> => {
+      try {
+        const snap = await paseo.providers.waitForReady({ cwd, timeoutMs: 10_000 });
+        return (snap.entries ?? []).map((p) => ({
+          provider: p.provider,
+          enabled: Boolean(p.enabled),
+          models: p.models ?? null,
+        }));
+      } catch (error) {
+        logError("Failed to read Paseo providers for title generation", error);
+        return [];
+      }
+    })(),
+    (async () => {
+      try {
+        const agentsRes = await paseo.agents.list({
+          scope: "active",
+          filter: { includeArchived: false, includeBackground: false },
+        });
+        const matching = agentsRes.entries
+          .map((entry) => entry.agent)
+          .filter((agent) => {
+            if (agent.background || agent.archivedAt != null) return false;
+            const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
+            return agentWsId ? agentWsId === workspace.id : agent.cwd === cwd;
+          })
+          .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 
-  let providers: ProviderSnapshotLike[] = [];
-  try {
-    const snap = await paseo.providers.waitForReady({ cwd, timeoutMs: 10_000 });
-    providers = (snap.entries ?? []).map((p) => ({
-      provider: p.provider,
-      enabled: Boolean(p.enabled),
-      models: p.models ?? null,
-    }));
-  } catch (error) {
-    logError("Failed to read Paseo providers for title generation", error);
-  }
-
-  // 2. Find primary non-background agent in this workspace & fetch recent conversation turns.
-  let primaryAgent: {
-    readonly id: string;
-    readonly provider: string;
-    readonly model: string | null;
-    readonly thinkingOptionId: string | null;
-  } | null = null;
-
-  try {
-    const agentsRes = await paseo.agents.list({
-      scope: "active",
-      filter: { includeArchived: false, includeBackground: false },
-    });
-    const matching = agentsRes.entries
-      .map((entry) => entry.agent)
-      .filter((agent) => {
-        if (agent.background || agent.archivedAt != null) return false;
-        const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
-        return agentWsId ? agentWsId === workspace.id : agent.cwd === cwd;
-      })
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-
-    const root =
-      matching.find((a) => !a.labels?.["paseo.parent-agent-id"]) ?? matching[0] ?? null;
-    if (root) {
-      primaryAgent = {
-        id: root.id,
-        provider: root.provider,
-        model: root.model ?? null,
-        thinkingOptionId: root.thinkingOptionId ?? null,
-      };
-    }
-  } catch (error) {
-    logError(`Failed to list agents for workspace ${workspace.id}`, error);
-  }
+        const root =
+          matching.find((a) => !a.labels?.["paseo.parent-agent-id"]) ?? matching[0] ?? null;
+        if (!root) return null;
+        return {
+          id: root.id,
+          provider: root.provider,
+          model: root.model ?? null,
+          thinkingOptionId: root.thinkingOptionId ?? null,
+        };
+      } catch (error) {
+        logError(`Failed to list agents for workspace ${workspace.id}`, error);
+        return null;
+      }
+    })(),
+    readRepoTitleInstructions(cwd, workspace.projectRootPath),
+  ]);
 
   let snippets: string[] = [];
   if (primaryAgent) {
@@ -476,7 +475,7 @@ export async function generateWorkspaceTitle(
     return { error: "Not enough conversation or branch context to generate a title." };
   }
 
-  // 3. Resolve provider candidates using Paseo's exact metadataGeneration logic.
+  // 2. Resolve provider candidates using Paseo's exact metadataGeneration logic.
   const candidates = resolveTitleGenerationCandidates({
     metadataGeneration,
     providers,
@@ -499,8 +498,8 @@ export async function generateWorkspaceTitle(
   }
 
   const hostInstructions = metadataGeneration?.instructions?.trim();
-  const repoInstructions = (await readRepoTitleInstructions(cwd, workspace.projectRootPath)).map(
-    (inst) => (inst.length > 500 ? `${inst.slice(0, 500)}…` : inst),
+  const repoInstructions = rawRepoInstructions.map((inst) =>
+    inst.length > 500 ? `${inst.slice(0, 500)}…` : inst,
   );
   const prompt = [
     "Generate a concise workspace title summarizing the current task.",

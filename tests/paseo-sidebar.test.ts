@@ -37,11 +37,8 @@ import {
 import {
   classifyWorkspaces,
   computeReorderAssignments,
-  createNextTimeSnoozeQuery,
   createSidebarWorkspaceQuery,
   formatWorkingDuration,
-  hasRegenerateTitleError,
-  hasWorkspaceProjectIcon,
   isSettledWorkspaceResumed,
   resolveWorkspaceSection,
   shouldRecedeWorkspace,
@@ -1330,10 +1327,6 @@ describe("Single-pass sidebar collection queries & metadata caching", () => {
     expect(grouped.settled).toEqual(expected.settled.map((x) => x.snapshot.id));
     expect(grouped.hidden).toEqual(expected.hidden.map((x) => x.snapshot.id));
     expect(grouped.timed_snooze).toEqual(["snooze-sooner", "snooze-later"]);
-
-    const nextSnoozeQuery = createNextTimeSnoozeQuery({ nowMs, wakeOnAgentAttention: false });
-    const timedSnoozes = fixtures.filter(nextSnoozeQuery.where).sort(nextSnoozeQuery.orderBy);
-    expect(timedSnoozes.map((x) => x.id)).toEqual(["snooze-sooner", "snooze-later"]);
   });
 
   it("identifies icon carriers and title-error rows and caches parsed metadata by reference", () => {
@@ -1352,11 +1345,14 @@ describe("Single-pass sidebar collection queries & metadata caching", () => {
         [ICON_META_KEY]: rawIcon,
       },
     });
+    const plain = makeWorkspace("plain");
+    const query = createSidebarWorkspaceQuery({
+      nowMs: Date.parse("2026-12-06T12:00:00.000Z"),
+      wakeOnAgentAttention: false,
+    });
 
-    expect(hasWorkspaceProjectIcon(ws)).toBe(true);
-    expect(hasRegenerateTitleError(ws)).toBe(true);
-    expect(hasWorkspaceProjectIcon(makeWorkspace("plain"))).toBe(false);
-    expect(hasRegenerateTitleError(makeWorkspace("plain"))).toBe(false);
+    expect(query.groupBy(ws)).toEqual(["snoozed", "timed_snooze", "icon_carrier", "title_error"]);
+    expect(query.groupBy(plain)).toBe("active");
 
     expect(readSidebarState(ws.metadata)).toBe(readSidebarState(ws.metadata));
     expect(readWorkspaceSnooze(ws.metadata)).toBe(readWorkspaceSnooze(ws.metadata));
