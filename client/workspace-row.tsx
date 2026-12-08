@@ -20,7 +20,11 @@ import { runningStatusColor } from "../shared/colors";
 import { shouldRecedeWorkspace, type SidebarSection } from "../shared/sections";
 import { DEFAULT_CARD_DISPLAY, type CardDisplaySettings } from "../shared/settings";
 import { DEFAULT_WORKING_EXIT_HOLD_MS } from "../shared/working-hold";
-import { useProjectIcon } from "./icon-store";
+import {
+  getCachedImageSource,
+  getCachedSvgIconProp,
+  useProjectIcon,
+} from "./icon-store";
 import { RelativeAgeText, SnoozeBadgeText, WorkingDurationText } from "./time-labels";
 import {
   extractPressAnchor,
@@ -441,11 +445,16 @@ export const WorkspaceRow = memo(function WorkspaceRow({
     return (
       <View style={boxStyle}>
         {projectIcon?.kind === "svg" ? (
-          <Icon key={projectIcon.rev} icon={{ svg: projectIcon.svg }} size={size - 2} color={colors.foreground} />
+          <Icon
+            key={projectIcon.rev}
+            icon={getCachedSvgIconProp(projectIcon)}
+            size={size - 2}
+            color={colors.foreground}
+          />
         ) : projectIcon?.kind === "image" ? (
           <Image
             key={projectIcon.rev}
-            source={{ uri: projectIcon.dataUri }}
+            source={getCachedImageSource(projectIcon)}
             style={size === 18 ? iconImage18Style : iconImage16Style}
             resizeMode="contain"
           />

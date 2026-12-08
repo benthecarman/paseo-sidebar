@@ -13,20 +13,9 @@ export default function contribute(server: PluginServerContext) {
   let monitor: WorkspaceMonitor | null = null;
   let unsubscribeSettings: (() => void) | null = null;
   let started = false;
+  let disposed = false;
 
-  const ensureMonitor = (paseo: Parameters<typeof createMonitor>[0]) => {
-    if (!monitor) {
-      monitor = createMonitor(paseo, authStore);
-      monitor.updateSettings(currentSettings);
-    }
-    if (!started) {
-      started = true;
-      void monitor.start();
-    }
-    return monitor;
-  };
-
-  void hostSettings
+  const settingsReady = hostSettings
     .read()
     .then((state) => {
       if (state.status === "ready") {
@@ -36,6 +25,25 @@ export default function contribute(server: PluginServerContext) {
       }
     })
     .catch((error) => logError("Failed to read host settings", error));
+
+  const ensureMonitor = (paseo: Parameters<typeof createMonitor>[0]) => {
+    if (!monitor) {
+      monitor = createMonitor(paseo, authStore);
+      monitor.updateSettings(currentSettings);
+    }
+    if (!started) {
+      started = true;
+      const target = monitor;
+      // Wait for persisted host settings before starting startup sync so
+      // auto-settle/auto-archive/GitHub polling never run against defaults first.
+      void settingsReady.finally(() => {
+        if (disposed || monitor !== target) return;
+        target.updateSettings(currentSettings);
+        void target.start();
+      });
+    }
+    return monitor;
+  };
 
   unsubscribeSettings = hostSettings.subscribe((state) => {
     if (state.status === "ready") {
@@ -51,6 +59,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(checkGitHubAuthRpc, async ({ host }, { paseo }) => {
+    await settingsReady;
     ensureMonitor(paseo);
     return authStore.checkAuth(host, currentSettings);
   });
@@ -95,6 +104,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return async () => {
+    disposed = true;
     unsubscribeSettings?.();
     unsubscribeSettings = null;
     if (monitor) {

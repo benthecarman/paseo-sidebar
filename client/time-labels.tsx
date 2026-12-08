@@ -66,8 +66,10 @@ function useSharedClock(intervalMs: number | null): number {
   );
 
   const getSnapshot = useCallback(() => {
-    if (intervalMs === null) return initialNowRef.current!;
-    return clockBuckets.get(intervalMs)?.nowMs ?? initialNowRef.current!;
+    const floorNow = initialNowRef.current!;
+    if (intervalMs === null) return floorNow;
+    const bucketNow = clockBuckets.get(intervalMs)?.nowMs;
+    return bucketNow !== undefined && bucketNow > floorNow ? bucketNow : floorNow;
   }, [intervalMs]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);

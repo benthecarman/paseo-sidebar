@@ -36,6 +36,7 @@ import {
   DEFAULT_LAYOUT_SETTINGS,
   sidebarHostSettings,
   sidebarLayoutSettings,
+  type CardDisplaySettings,
   type SidebarHostValues,
 } from "../shared/settings";
 import { reportWorkspaceProjectIcon } from "./icon-store";
@@ -106,6 +107,36 @@ function useStableTheme(theme: PluginTheme): PluginTheme {
   return ref.current;
 }
 
+function sameCardDisplay(a: CardDisplaySettings, b: CardDisplaySettings): boolean {
+  return (
+    a === b ||
+    (a.showProjectIcon === b.showProjectIcon &&
+      a.showProjectName === b.showProjectName &&
+      a.showHostLabel === b.showHostLabel &&
+      a.showStatusBadge === b.showStatusBadge &&
+      a.showWorkingDuration === b.showWorkingDuration &&
+      a.showRelativeAge === b.showRelativeAge &&
+      a.showBranch === b.showBranch &&
+      a.showPullRequest === b.showPullRequest &&
+      a.showPrChecks === b.showPrChecks &&
+      a.showDiffStat === b.showDiffStat &&
+      a.recedeWorkingRows === b.recedeWorkingRows)
+  );
+}
+
+/**
+ * Stabilizes `cardDisplay` by field values so saving unrelated layout settings
+ * (like collapsing/expanding Snoozed, Settled, or Hidden shelves) never
+ * re-renders memoized WorkspaceRows in Pinned or Active.
+ */
+function useStableCardDisplay(cardDisplay: CardDisplaySettings): CardDisplaySettings {
+  const ref = useRef<CardDisplaySettings>(cardDisplay);
+  if (!sameCardDisplay(ref.current, cardDisplay)) {
+    ref.current = cardDisplay;
+  }
+  return ref.current;
+}
+
 export function InboxSidebarView(view: PluginSidebarViewProps) {
   const paseo = usePaseo();
   const toast = useToast();
@@ -117,6 +148,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
 
   const layoutValues =
     layoutSettings.status === "ready" ? layoutSettings.values : DEFAULT_LAYOUT_SETTINGS;
+  const stableCardDisplay = useStableCardDisplay(layoutValues.cardDisplay);
   const hostValues =
     hostSettings.status === "ready" ? hostSettings.values : DEFAULT_HOST_SETTINGS;
 
@@ -337,7 +369,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       compact={view.layout.compact}
       theme={stableTheme}
       hostLabel={showHostLabels ? (hostLabelsById.get(ref.hostId) ?? null) : null}
-      cardDisplay={layoutValues.cardDisplay}
+      cardDisplay={stableCardDisplay}
       callbacks={callbacks}
     />
   );
@@ -715,22 +747,6 @@ function SnoozeModalHost({
   );
 }
 
-const SectionStateObserver = memo(function SectionStateObserver({
-  reference,
-  statesRef,
-}: {
-  readonly reference: WorkspaceRef;
-  readonly statesRef: { current: Map<string, WorkspaceSidebarState> };
-}) {
-  const stateRaw = useWorkspace(reference, selectSidebarStateRaw);
-  const state = parseSidebarStateValue(stateRaw);
-  statesRef.current.set(reference.key, state);
-  useEffect(() => {
-    statesRef.current.set(reference.key, state);
-  }, [reference.key, state, statesRef]);
-  return null;
-});
-
 function WorkspaceMenuModalHost({
   target,
   sectionRefs,
@@ -761,7 +777,6 @@ function WorkspaceMenuModalHost({
   readonly onOpenLinkModal: (ref: WorkspaceRef) => void;
 }) {
   const snapshot = useWorkspace(target.ref);
-  const sectionStatesRef = useRef<Map<string, WorkspaceSidebarState>>(new Map());
   const canReorderSection = target.section === "pinned" || target.section === "active";
 
   const state = snapshot ? readSidebarState(snapshot.metadata) : DEFAULT_SIDEBAR_STATE;
@@ -772,20 +787,25 @@ function WorkspaceMenuModalHost({
     ? sectionRefs.findIndex((ref) => ref.key === target.ref.key)
     : -1;
 
-  const buildSectionItems = () =>
-    sectionRefs.map((ref) => ({
-      ref,
-      state: sectionStatesRef.current.get(ref.key) ?? DEFAULT_SIDEBAR_STATE,
-    }));
+  // Read section metadata lazily only when the user actually triggers Move up / Move down,
+  // avoiding mounting N workspace subscriptions whenever the context menu opens.
+  const loadSectionItems = async () =>
+    Promise.all(
+      sectionRefs.map(async (ref) => {
+        if (ref.key === target.ref.key) {
+          return { ref, state };
+        }
+        const handle = paseo.workspaces.ref(ref);
+        const ws = handle.current() ?? (await handle.refresh().catch(() => null));
+        return {
+          ref,
+          state: ws ? readSidebarState(ws.metadata) : DEFAULT_SIDEBAR_STATE,
+        };
+      }),
+    );
 
   return (
-    <>
-      {canReorderSection
-        ? sectionRefs.map((ref) => (
-            <SectionStateObserver key={ref.key} reference={ref} statesRef={sectionStatesRef} />
-          ))
-        : null}
-      <WorkspaceMenuModal
+    <WorkspaceMenuModal
         open={snapshot !== null}
         onOpenChange={(open) => {
           if (!open) onClose();
@@ -813,16 +833,18 @@ function WorkspaceMenuModalHost({
         onMoveUp={() => {
           if (!snapshot || (target.section !== "pinned" && target.section !== "active")) return;
           const reorderSection = target.section;
-          void runAction(() =>
-            moveWorkspaceInSection(paseo, buildSectionItems(), reorderSection, menuIndex, -1),
-          );
+          void runAction(async () => {
+            const items = await loadSectionItems();
+            await moveWorkspaceInSection(paseo, items, reorderSection, menuIndex, -1);
+          });
         }}
         onMoveDown={() => {
           if (!snapshot || (target.section !== "pinned" && target.section !== "active")) return;
           const reorderSection = target.section;
-          void runAction(() =>
-            moveWorkspaceInSection(paseo, buildSectionItems(), reorderSection, menuIndex, 1),
-          );
+          void runAction(async () => {
+            const items = await loadSectionItems();
+            await moveWorkspaceInSection(paseo, items, reorderSection, menuIndex, 1);
+          });
         }}
         onSnoozeGitHubQuick={() => {
           if (!snapshot) return;
@@ -930,7 +952,6 @@ function WorkspaceMenuModalHost({
           });
         }}
       />
-    </>
   );
 }
 

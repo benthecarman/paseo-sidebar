@@ -100,3 +100,33 @@ export function useProjectIcon(projectKey: string | null): ProjectIconPayload | 
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
+
+const svgPropCache = new WeakMap<Extract<ProjectIconPayload, { kind: "svg" }>, { readonly svg: string }>();
+const imageSourceCache = new WeakMap<
+  Extract<ProjectIconPayload, { kind: "image" }>,
+  { readonly uri: string }
+>();
+
+/** Stable `{ svg }` prop object per icon payload so hover/selection re-renders avoid SVG churn. */
+export function getCachedSvgIconProp(
+  icon: Extract<ProjectIconPayload, { kind: "svg" }>,
+): { readonly svg: string } {
+  let cached = svgPropCache.get(icon);
+  if (!cached) {
+    cached = { svg: icon.svg };
+    svgPropCache.set(icon, cached);
+  }
+  return cached;
+}
+
+/** Stable `{ uri }` source object per icon payload so React Native <Image> does not flicker on re-renders. */
+export function getCachedImageSource(
+  icon: Extract<ProjectIconPayload, { kind: "image" }>,
+): { readonly uri: string } {
+  let cached = imageSourceCache.get(icon);
+  if (!cached) {
+    cached = { uri: icon.dataUri };
+    imageSourceCache.set(icon, cached);
+  }
+  return cached;
+}
