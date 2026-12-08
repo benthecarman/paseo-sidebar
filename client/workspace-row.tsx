@@ -25,6 +25,7 @@ import { RelativeAgeText, SnoozeBadgeText, WorkingDurationText } from "./time-la
 import {
   extractPressAnchor,
   openExternal,
+  webHoverProps,
   webRowContainerProps,
   type MenuAnchorPoint,
 } from "./web";
@@ -440,9 +441,10 @@ export const WorkspaceRow = memo(function WorkspaceRow({
     return (
       <View style={boxStyle}>
         {projectIcon?.kind === "svg" ? (
-          <Icon icon={{ svg: projectIcon.svg }} size={size - 2} color={colors.foreground} />
+          <Icon key={projectIcon.rev} icon={{ svg: projectIcon.svg }} size={size - 2} color={colors.foreground} />
         ) : projectIcon?.kind === "image" ? (
           <Image
+            key={projectIcon.rev}
             source={{ uri: projectIcon.dataUri }}
             style={size === 18 ? iconImage18Style : iconImage16Style}
             resizeMode="contain"
@@ -528,17 +530,15 @@ export const WorkspaceRow = memo(function WorkspaceRow({
           </View>
 
           {prVisual && pr ? (
-            <Pressable
-              accessibilityRole="link"
+            <GitHubMetaLink
               accessibilityLabel={`Open pull request #${pr.number}`}
+              icon={prVisual.icon}
+              iconColor={prVisual.color}
+              label={`#${pr.number}`}
+              textStyle={styles.slimMetaText}
+              hoverColor={colors.foreground}
               onPress={handleOpenPr}
-              style={metaItemStyle}
-            >
-              <Icon name={prVisual.icon} size={12} color={prVisual.color} />
-              <Text numberOfLines={1} style={styles.slimMetaText}>
-                #{pr.number}
-              </Text>
-            </Pressable>
+            />
           ) : null}
 
           {showQuickActions ? (
@@ -706,24 +706,23 @@ export const WorkspaceRow = memo(function WorkspaceRow({
     metaNodes.push({
       key: "pr",
       node: (
-        <Pressable
-          accessibilityRole="link"
+        <GitHubMetaLink
           accessibilityLabel={`Open pull request #${pr.number}${checks ? `, checks ${checks.label}` : ""}`}
+          icon={prVisual.icon}
+          iconColor={prVisual.color}
+          label={`#${pr.number}`}
+          suffix={prVisual.suffix}
+          textStyle={styles.metaText}
+          hoverColor={colors.foreground}
           onPress={handleOpenPr}
-          style={metaItemStyle}
         >
-          <Icon name={prVisual.icon} size={12} color={prVisual.color} />
-          <Text numberOfLines={1} style={styles.metaText}>
-            #{pr.number}
-            {prVisual.suffix}
-          </Text>
           {checks ? <Icon name={checks.icon} size={11} color={checks.color} /> : null}
           {cardDisplay.showPrChecks && pr.reviewDecision === "changes_requested" ? (
             <Icon name="MessageSquareWarning" size={11} color={colors.statusWarning} />
           ) : cardDisplay.showPrChecks && pr.reviewDecision === "approved" && pr.state === "OPEN" ? (
             <Icon name="Check" size={11} color={colors.statusSuccess} />
           ) : null}
-        </Pressable>
+        </GitHubMetaLink>
       ),
     });
   } else if (cardDisplay.showPullRequest && state.githubTarget?.kind === "issue") {
@@ -731,17 +730,15 @@ export const WorkspaceRow = memo(function WorkspaceRow({
     metaNodes.push({
       key: "issue",
       node: (
-        <Pressable
-          accessibilityRole="link"
+        <GitHubMetaLink
           accessibilityLabel={`Open issue #${issue.number}`}
+          icon="CircleDot"
+          iconColor={colors.statusSuccess}
+          label={`#${issue.number}`}
+          textStyle={styles.metaText}
+          hoverColor={colors.foreground}
           onPress={() => void openExternal(issue.url)}
-          style={metaItemStyle}
-        >
-          <Icon name="CircleDot" size={12} color={colors.statusSuccess} />
-          <Text numberOfLines={1} style={styles.metaText}>
-            #{issue.number}
-          </Text>
-        </Pressable>
+        />
       ),
     });
   }
@@ -951,6 +948,52 @@ export const WorkspaceRow = memo(function WorkspaceRow({
     </View>
   );
 });
+
+function GitHubMetaLink({
+  accessibilityLabel,
+  icon,
+  iconColor,
+  label,
+  suffix = "",
+  textStyle,
+  hoverColor,
+  onPress,
+  children,
+}: {
+  readonly accessibilityLabel: string;
+  readonly icon: string;
+  readonly iconColor: string;
+  readonly label: string;
+  readonly suffix?: string;
+  readonly textStyle: TextStyle;
+  readonly hoverColor: string;
+  readonly onPress: () => void;
+  readonly children?: ReactNode;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const hoverProps = useMemo(() => webHoverProps(setHovered), []);
+
+  return (
+    <Pressable
+      accessibilityRole="link"
+      accessibilityLabel={accessibilityLabel}
+      onPress={onPress}
+      {...hoverProps}
+      style={metaItemStyle}
+    >
+      <Icon name={icon} size={12} color={iconColor} />
+      <Text numberOfLines={1} style={hovered ? [textStyle, { color: hoverColor }] : textStyle}>
+        <Text style={hovered ? underlineTextStyle : undefined}>{label}</Text>
+        {suffix}
+      </Text>
+      {children}
+    </Pressable>
+  );
+}
+
+const underlineTextStyle: TextStyle = {
+  textDecorationLine: "underline",
+};
 
 function ActionIconButton({
   icon,

@@ -10,6 +10,7 @@ const MAX_AUTO_ICON_BYTES = 64 * 1024;
 const MAX_CUSTOM_ICON_BYTES = 512 * 1024;
 const RESIZE_THRESHOLD_BYTES = 6 * 1024;
 const MAX_METADATA_ICON_BYTES = MAX_SVG_ICON_BYTES;
+const DEFAULT_AUTO_ICON_CACHE_TTL_MS = 60_000;
 
 const ICON_PATTERNS = [
   "favicon.svg",
@@ -39,15 +40,18 @@ export interface ProjectIconTarget {
   readonly customIconRevision: string | null;
 }
 
-function getPaseoHome(): string {
+export function getPaseoHome(): string {
   const envHome =
     typeof process !== "undefined" && process.env ? process.env.PASEO_HOME?.trim() : undefined;
   return envHome || join(homedir(), ".paseo");
 }
 
-function customIconCachePath(paseoHome: string, projectId: string): string {
-  const key = createHash("sha256").update(projectId).digest("hex");
-  return join(paseoHome, "projects", "icons", `${key}.bin`);
+export function customIconHash(projectId: string): string {
+  return createHash("sha256").update(projectId).digest("hex");
+}
+
+export function customIconCachePath(paseoHome: string, projectId: string): string {
+  return join(paseoHome, "projects", "icons", `${customIconHash(projectId)}.bin`);
 }
 
 function shortRev(buf: Buffer): string {
@@ -330,43 +334,125 @@ async function discoverAutomaticProjectIcon(rootPath: string): Promise<ProjectIc
   return null;
 }
 
+interface CachedProjectIcon {
+  readonly payload: ProjectIconPayload | null;
+  readonly resolvedAtMs: number;
+}
+
 export class ProjectIconStore {
-  private readonly cache = new Map<string, ProjectIconPayload | null>();
+  private readonly cache = new Map<string, CachedProjectIcon>();
   private readonly inFlight = new Map<string, Promise<ProjectIconPayload | null>>();
+  private readonly generations = new Map<string, number>();
+  private globalGeneration = 0;
 
-  constructor(private readonly paseoHome: string = getPaseoHome()) {}
+  constructor(
+    private readonly paseoHome: string = getPaseoHome(),
+    private readonly autoCacheTtlMs: number = DEFAULT_AUTO_ICON_CACHE_TTL_MS,
+  ) {}
 
-  async resolve(target: ProjectIconTarget): Promise<ProjectIconPayload | null> {
-    const cacheKey = `${target.projectId}:${target.customIconRevision ?? "auto"}:${target.rootPath}`;
-    if (this.cache.has(cacheKey)) {
-      return this.cache.get(cacheKey) ?? null;
+  private getGeneration(projectId: string): number {
+    return this.globalGeneration + (this.generations.get(projectId) ?? 0);
+  }
+
+  private pruneProjectCache(projectId: string): void {
+    const customPrefix = `custom:${projectId}:`;
+    const autoPrefix = `auto:${projectId}:`;
+    for (const key of this.cache.keys()) {
+      if (key.startsWith(customPrefix) || key.startsWith(autoPrefix)) {
+        this.cache.delete(key);
+      }
     }
-    const existing = this.inFlight.get(cacheKey);
-    if (existing) {
-      return existing;
+  }
+
+  invalidate(projectId?: string): void {
+    if (!projectId) {
+      this.globalGeneration += 1;
+      this.cache.clear();
+      this.inFlight.clear();
+      return;
+    }
+    this.generations.set(projectId, (this.generations.get(projectId) ?? 0) + 1);
+    this.pruneProjectCache(projectId);
+    const customPrefix = `custom:${projectId}:`;
+    const autoPrefix = `auto:${projectId}:`;
+    for (const key of this.inFlight.keys()) {
+      if (key.startsWith(customPrefix) || key.startsWith(autoPrefix)) {
+        this.inFlight.delete(key);
+      }
+    }
+  }
+
+  async resolve(
+    target: ProjectIconTarget,
+    options?: { readonly force?: boolean },
+  ): Promise<ProjectIconPayload | null> {
+    const customPath = customIconCachePath(this.paseoHome, target.projectId);
+    let customStatKey: string | null = null;
+    try {
+      const info = await lstat(customPath);
+      if (
+        !info.isSymbolicLink() &&
+        info.isFile() &&
+        info.size > 0 &&
+        info.size <= MAX_CUSTOM_ICON_BYTES
+      ) {
+        customStatKey = `${info.ino}:${info.mtimeMs}:${info.ctimeMs}:${info.size}`;
+      }
+    } catch {
+      customStatKey = null;
     }
 
+    const cacheKey =
+      customStatKey !== null
+        ? `custom:${target.projectId}:${customStatKey}`
+        : `auto:${target.projectId}:${target.rootPath}`;
+
+    if (!options?.force) {
+      const cached = this.cache.get(cacheKey);
+      if (cached) {
+        if (customStatKey !== null || Date.now() - cached.resolvedAtMs < this.autoCacheTtlMs) {
+          return cached.payload;
+        }
+      }
+      const existing = this.inFlight.get(cacheKey);
+      if (existing) {
+        return existing;
+      }
+    }
+
+    const generation = this.getGeneration(target.projectId);
     const promise = (async () => {
       let resolved: ProjectIconPayload | null = null;
-      const customPath = customIconCachePath(this.paseoHome, target.projectId);
-      try {
-        const info = await lstat(customPath);
-        if (!info.isSymbolicLink() && info.isFile() && info.size > 0 && info.size <= MAX_CUSTOM_ICON_BYTES) {
-          const bytes = await readFile(customPath);
-          resolved = await fileBufferToPayload(bytes, MAX_CUSTOM_ICON_BYTES);
+      if (customStatKey !== null) {
+        try {
+          const info = await lstat(customPath);
+          if (
+            !info.isSymbolicLink() &&
+            info.isFile() &&
+            info.size > 0 &&
+            info.size <= MAX_CUSTOM_ICON_BYTES
+          ) {
+            const bytes = await readFile(customPath);
+            resolved = await fileBufferToPayload(bytes, MAX_CUSTOM_ICON_BYTES);
+          }
+        } catch {
+          resolved = null;
         }
-      } catch {
-        resolved = null;
       }
 
       if (!resolved && target.rootPath) {
         resolved = await discoverAutomaticProjectIcon(target.rootPath);
       }
 
-      this.cache.set(cacheKey, resolved);
+      if (this.getGeneration(target.projectId) === generation) {
+        this.pruneProjectCache(target.projectId);
+        this.cache.set(cacheKey, { payload: resolved, resolvedAtMs: Date.now() });
+      }
       return resolved;
     })().finally(() => {
-      this.inFlight.delete(cacheKey);
+      if (this.inFlight.get(cacheKey) === promise) {
+        this.inFlight.delete(cacheKey);
+      }
     });
 
     this.inFlight.set(cacheKey, promise);

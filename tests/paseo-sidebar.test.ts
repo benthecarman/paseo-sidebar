@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -78,6 +78,7 @@ import {
 } from "../server/github-watcher";
 import { deriveChecksState, normalizeRuntimePrSummary } from "../server/pr-sync";
 import { ProjectIconStore } from "../server/project-icons";
+import { WorkspaceMonitor } from "../server/workspace-monitor";
 import {
   buildTextOnlyTitleAgentConfig,
   resolveTitleGenerationCandidates,
@@ -745,6 +746,203 @@ describe("ProjectIconStore", () => {
         expect(customIcon.dataUri.startsWith("data:image/png;base64,")).toBe(true);
       }
     } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("re-resolves when custom icon files are added, replaced atomically, or removed without revision change", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sidebar-icon-updates-"));
+    try {
+      const repoDir = join(tempRoot, "repo");
+      await mkdir(join(repoDir, "public"), { recursive: true });
+      const repoSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>';
+      await writeFile(join(repoDir, "public", "favicon.svg"), repoSvg, "utf8");
+
+      const paseoHome = join(tempRoot, "paseo-home");
+      const iconsDir = join(paseoHome, "projects", "icons");
+      await mkdir(iconsDir, { recursive: true });
+      const projectId = "proj-live";
+      const hash = createHash("sha256").update(projectId).digest("hex");
+      const iconPath = join(iconsDir, `${hash}.bin`);
+
+      const store = new ProjectIconStore(paseoHome, 60_000);
+
+      // Starts with auto-discovered repo SVG.
+      const initial = await store.resolve({ projectId, rootPath: repoDir, customIconRevision: null });
+      expect(initial?.kind).toBe("svg");
+
+      // Custom icon written on disk overrides auto icon even if customIconRevision is still null.
+      const customSvgA = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>';
+      await writeFile(iconPath, customSvgA, "utf8");
+      const withCustomA = await store.resolve({ projectId, rootPath: repoDir, customIconRevision: null });
+      expect(withCustomA?.kind).toBe("svg");
+      expect(withCustomA?.kind === "svg" && withCustomA.svg).toBe(customSvgA);
+
+      // Atomic replace (same length, different content, new inode) updates immediately.
+      const customSvgB = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="7" cy="7" r="5"/></svg>';
+      const tmpPath = join(iconsDir, `${hash}.tmp`);
+      await writeFile(tmpPath, customSvgB, "utf8");
+      await rename(tmpPath, iconPath);
+      const withCustomB = await store.resolve({ projectId, rootPath: repoDir, customIconRevision: null });
+      expect(withCustomB?.kind).toBe("svg");
+      expect(withCustomB?.kind === "svg" && withCustomB.svg).toBe(customSvgB);
+      expect(withCustomB?.rev).not.toBe(withCustomA?.rev);
+
+      // Removing the custom icon falls back cleanly to the repo SVG.
+      await unlink(iconPath);
+      const reverted = await store.resolve({ projectId, rootPath: repoDir, customIconRevision: null });
+      expect(reverted?.kind).toBe("svg");
+      expect(reverted?.kind === "svg" && reverted.svg).toBe(repoSvg);
+
+      // Updating the repo SVG is picked up after invalidation.
+      const repoSvg2 = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0h16v16H0z"/></svg>';
+      await writeFile(join(repoDir, "public", "favicon.svg"), repoSvg2, "utf8");
+      store.invalidate(projectId);
+      const refreshedAuto = await store.resolve({ projectId, rootPath: repoDir, customIconRevision: null });
+      expect(refreshedAuto?.kind).toBe("svg");
+      expect(refreshedAuto?.kind === "svg" && refreshedAuto.svg).toBe(repoSvg2);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("WorkspaceMonitor syncs project icon updates automatically on project.update and refreshProjectIcon", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sidebar-monitor-icons-"));
+    const paseoHome = join(tempRoot, "paseo-home");
+    const iconsDir = join(paseoHome, "projects", "icons");
+    const repoDir = join(tempRoot, "repo");
+    await mkdir(iconsDir, { recursive: true });
+    await mkdir(repoDir, { recursive: true });
+
+    const projectId = "prj_live_icon";
+    const hash = createHash("sha256").update(projectId).digest("hex");
+    const iconPath = join(iconsDir, `${hash}.bin`);
+
+    const metadataByWorkspace = new Map<string, Record<string, unknown>>([["ws_1", {}]]);
+    let projectListener: ((update: unknown) => void) | null = null;
+    let workspaceListener: ((update: unknown) => void) | null = null;
+
+    const makeWorkspace = () => ({
+      id: "ws_1",
+      projectId,
+      projectDisplayName: "demo",
+      projectRootPath: repoDir,
+      projectKind: "git" as const,
+      workspaceKind: "worktree" as const,
+      workspaceDirectory: repoDir,
+      name: "demo-ws",
+      title: "Demo",
+      status: "done" as const,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: new Date().toISOString(),
+      lastUserMessageAt: null,
+      statusEnteredAt: new Date().toISOString(),
+      activityAt: new Date().toISOString(),
+      projectCustomIconRevision: null,
+      metadata: metadataByWorkspace.get("ws_1") ?? {},
+    });
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [makeWorkspace()],
+          subscription: { release: async () => {} },
+        }),
+        ref: (id: string) => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            const next = { ...(metadataByWorkspace.get(id) ?? {}), ...patch };
+            metadataByWorkspace.set(id, next);
+            workspaceListener?.({ kind: "upsert", workspace: makeWorkspace() });
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({ entries: [] }),
+      },
+      projects: {
+        list: async () => ({
+          projects: [
+            {
+              projectId,
+              projectDisplayName: "demo",
+              projectRootPath: repoDir,
+              projectKind: "git" as const,
+              projectCustomIconRevision: null,
+            },
+          ],
+        }),
+        subscribe: (cb: (update: unknown) => void) => {
+          projectListener = cb;
+          return () => {
+            projectListener = null;
+          };
+        },
+      },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      new GitHubAuthStore(),
+      { paseoHome },
+    );
+
+    try {
+      await monitor.start();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(readWorkspaceProjectIcon(metadataByWorkspace.get("ws_1"))).toBeNull();
+
+      // Simulate Paseo saving a custom icon and emitting project.update.
+      const svgV1 = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5"/></svg>';
+      await writeFile(iconPath, svgV1, "utf8");
+      projectListener?.({
+        kind: "upsert",
+        project: {
+          projectId,
+          projectDisplayName: "demo",
+          projectRootPath: repoDir,
+          projectKind: "git",
+          projectCustomIconRevision: "rev-1",
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const iconAfterV1 = readWorkspaceProjectIcon(metadataByWorkspace.get("ws_1"));
+      expect(iconAfterV1?.kind).toBe("svg");
+      expect(iconAfterV1?.kind === "svg" && iconAfterV1.svg).toBe(svgV1);
+
+      // Simulate replacing the icon and triggering refreshProjectIcon.
+      const svgV2 = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12"/></svg>';
+      const tmpPath = join(iconsDir, `${hash}.tmp`);
+      await writeFile(tmpPath, svgV2, "utf8");
+      await rename(tmpPath, iconPath);
+      await monitor.refreshProjectIcon(projectId);
+      const iconAfterV2 = readWorkspaceProjectIcon(metadataByWorkspace.get("ws_1"));
+      expect(iconAfterV2?.kind).toBe("svg");
+      expect(iconAfterV2?.kind === "svg" && iconAfterV2.svg).toBe(svgV2);
+
+      // Simulate removing custom icon and emitting project.update with null revision.
+      await unlink(iconPath);
+      projectListener?.({
+        kind: "upsert",
+        project: {
+          projectId,
+          projectDisplayName: "demo",
+          projectRootPath: repoDir,
+          projectKind: "git",
+          projectCustomIconRevision: null,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(readWorkspaceProjectIcon(metadataByWorkspace.get("ws_1"))).toBeNull();
+    } finally {
+      await monitor.stop();
       await rm(tempRoot, { recursive: true, force: true });
     }
   });

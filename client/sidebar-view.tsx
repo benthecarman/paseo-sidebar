@@ -1,12 +1,15 @@
-import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import type { PluginProjectSnapshot, PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   useHosts,
   usePaseo,
+  useProject,
+  useProjects,
   useRpc,
   useSettings,
   useWorkspace,
   useWorkspaces,
   type PluginSidebarViewProps,
+  type ProjectRef,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
@@ -26,7 +29,7 @@ import {
   resolveEffectiveGitHubTarget,
   type WorkspaceSidebarState,
 } from "../shared/metadata";
-import { ensureMonitorRpc } from "../shared/rpc";
+import { ensureMonitorRpc, refreshProjectIconRpc } from "../shared/rpc";
 import {
   createSidebarWorkspaceQuery,
   type SidebarSection,
@@ -59,7 +62,7 @@ import {
 } from "./workspace-actions";
 import { WorkspaceMenuModal } from "./workspace-menu-modal";
 import { WorkspaceRow, type WorkspaceRowCallbacks } from "./workspace-row";
-import type { MenuAnchorPoint } from "./web";
+import { webHoverProps, type MenuAnchorPoint } from "./web";
 
 declare function setTimeout(handler: () => void, timeoutMs: number): unknown;
 declare function clearTimeout(handle: unknown): void;
@@ -76,6 +79,7 @@ const selectProjectIconRaw = (ws: PluginWorkspaceSnapshot) => ({
   projectId: ws.projectId,
   raw: ws.metadata?.[ICON_META_KEY] ?? null,
 });
+const selectProjectIconRevision = (project: PluginProjectSnapshot) => project.iconRevision;
 
 function sameThemeColors(a: PluginTheme["colors"], b: PluginTheme["colors"]): boolean {
   return (
@@ -110,6 +114,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const paseo = usePaseo();
   const toast = useToast();
   const ensureMonitor = useRpc(ensureMonitorRpc);
+  const refreshProjectIcon = useRpc(refreshProjectIconRpc);
   const hosts = useHosts();
   const layoutSettings = useSettings(sidebarLayoutSettings);
   const hostSettings = useSettings(sidebarHostSettings);
@@ -119,6 +124,13 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     layoutSettings.status === "ready" ? layoutSettings.values : DEFAULT_LAYOUT_SETTINGS;
   const hostValues =
     hostSettings.status === "ready" ? hostSettings.values : DEFAULT_HOST_SETTINGS;
+
+  const handleProjectIconRevisionChange = useCallback(
+    (projectId: string) => {
+      void refreshProjectIcon({ projectId }).catch(() => {});
+    },
+    [refreshProjectIcon],
+  );
 
   // Boot the daemon's WorkspaceMonitor once when the sidebar view mounts.
   useEffect(() => {
@@ -338,6 +350,9 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       {layoutValues.cardDisplay.showProjectIcon && buckets.iconCarriers.length > 0 ? (
         <ProjectIconBridge refs={buckets.iconCarriers} />
       ) : null}
+      {layoutValues.cardDisplay.showProjectIcon ? (
+        <ProjectIconRevisionBridge onRevisionChange={handleProjectIconRevisionChange} />
+      ) : null}
       {soonestTimeSnoozeRef ? (
         <SnoozeWakeScheduler reference={soonestTimeSnoozeRef} nowMs={nowMs} onWake={setNowMs} />
       ) : null}
@@ -534,6 +549,53 @@ const ProjectIconObserver = memo(function ProjectIconObserver({
   useEffect(() => {
     return () => reportWorkspaceProjectIcon(reference.key, null, null);
   }, [reference.key]);
+
+  return null;
+});
+
+/**
+ * Watches each project's live `iconRevision` from Paseo's client state and notifies
+ * the server monitor immediately whenever a project icon is set, changed, or reset.
+ */
+const ProjectIconRevisionBridge = memo(function ProjectIconRevisionBridge({
+  onRevisionChange,
+}: {
+  readonly onRevisionChange: (projectId: string) => void;
+}) {
+  const projectRefs = useProjects();
+  return (
+    <>
+      {projectRefs.map((ref) => (
+        <ProjectIconRevisionObserver
+          key={ref.key}
+          reference={ref}
+          onRevisionChange={onRevisionChange}
+        />
+      ))}
+    </>
+  );
+});
+
+const ProjectIconRevisionObserver = memo(function ProjectIconRevisionObserver({
+  reference,
+  onRevisionChange,
+}: {
+  readonly reference: ProjectRef;
+  readonly onRevisionChange: (projectId: string) => void;
+}) {
+  const iconRevision = useProject(reference, selectProjectIconRevision);
+  const previousRevisionRef = useRef<string | null | undefined>(undefined);
+
+  useEffect(() => {
+    if (previousRevisionRef.current === undefined) {
+      previousRevisionRef.current = iconRevision;
+      return;
+    }
+    if (previousRevisionRef.current !== iconRevision) {
+      previousRevisionRef.current = iconRevision;
+      onRevisionChange(reference.id);
+    }
+  }, [iconRevision, onRevisionChange, reference.id]);
 
   return null;
 });
@@ -977,26 +1039,52 @@ const ShelfHeader = memo(function ShelfHeader({
   readonly theme: PluginTheme;
   readonly onPress: () => void;
 }) {
+  const [hovered, setHovered] = useState(false);
+  const hoverProps = useMemo(() => webHoverProps(setHovered), []);
+
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`${collapsed ? "Expand" : "Collapse"} ${title} (${count})`}
       onPress={onPress}
-      style={{
+      {...hoverProps}
+      style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
         gap: 6,
-        paddingHorizontal: 10,
+        marginHorizontal: 4,
+        paddingHorizontal: 6,
         paddingVertical: 5,
-      }}
+        borderRadius: 6,
+        backgroundColor: pressed
+          ? theme.colors.surface2
+          : hovered
+            ? theme.colors.surface1
+            : "transparent",
+      })}
     >
       <Icon
         name={collapsed ? "ChevronRight" : "ChevronDown"}
         size={12}
-        color={theme.colors.foregroundMuted}
+        color={hovered ? theme.colors.foreground : theme.colors.foregroundMuted}
       />
-      <Text style={{ color, fontSize: 11, fontWeight: "600" }}>{title}</Text>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{count}</Text>
+      <Text
+        style={{
+          color: hovered ? theme.colors.foreground : color,
+          fontSize: 11,
+          fontWeight: "600",
+        }}
+      >
+        {title}
+      </Text>
+      <Text
+        style={{
+          color: hovered ? theme.colors.foreground : theme.colors.foregroundMuted,
+          fontSize: 11,
+        }}
+      >
+        {count}
+      </Text>
     </Pressable>
   );
 });
