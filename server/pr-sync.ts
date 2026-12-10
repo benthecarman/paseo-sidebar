@@ -1,4 +1,4 @@
-import type { ChecksState, WorkspacePrSummary } from "../shared/metadata";
+import type { ChecksState, GitHubTarget, WorkspacePrSummary } from "../shared/metadata";
 import { isSafeHttpsUrl } from "../shared/safe-content";
 
 interface RuntimeCheck {
@@ -71,5 +71,72 @@ export function normalizeRuntimePrSummary(
     repoOwner: pr.repoOwner ?? null,
     repoName: pr.repoName ?? null,
     isManualOverride: false,
+    stateChangedAt: null,
+  };
+}
+
+export interface GitHubPrStatusSnapshot {
+  readonly state: string;
+  readonly isDraft: boolean;
+  readonly updatedAt: string | null;
+  readonly mergedAt?: string | null;
+  readonly closedAt?: string | null;
+  readonly checksState: ChecksState | null;
+  readonly reviewDecision?: "approved" | "changes_requested" | "pending" | null;
+}
+
+export function doesPrSummaryMatchTarget(
+  summary: WorkspacePrSummary | null,
+  target: GitHubTarget,
+): boolean {
+  return (
+    summary !== null &&
+    summary.isManualOverride &&
+    summary.url === target.url &&
+    summary.number === target.number
+  );
+}
+
+export function buildPlaceholderManualPrSummary(target: GitHubTarget): WorkspacePrSummary {
+  return {
+    number: target.number,
+    url: target.url,
+    state: "OPEN",
+    isDraft: false,
+    isMerged: false,
+    checksState: null,
+    reviewDecision: null,
+    repoOwner: target.owner,
+    repoName: target.repo,
+    isManualOverride: true,
+    stateChangedAt: null,
+  };
+}
+
+export function buildManualPrSummary(
+  target: GitHubTarget,
+  snapshot: GitHubPrStatusSnapshot,
+  fallbackNowIso?: string,
+): WorkspacePrSummary {
+  const state = snapshot.state.toUpperCase();
+  const isMerged = state === "MERGED";
+  const stateChangedAt = isMerged
+    ? (snapshot.mergedAt ?? snapshot.closedAt ?? snapshot.updatedAt ?? fallbackNowIso ?? null)
+    : state === "CLOSED"
+      ? (snapshot.closedAt ?? snapshot.updatedAt ?? fallbackNowIso ?? null)
+      : null;
+
+  return {
+    number: target.number,
+    url: target.url,
+    state,
+    isDraft: state === "OPEN" ? Boolean(snapshot.isDraft) : false,
+    isMerged,
+    checksState: snapshot.checksState ?? null,
+    reviewDecision: snapshot.reviewDecision ?? null,
+    repoOwner: target.owner,
+    repoName: target.repo,
+    isManualOverride: true,
+    stateChangedAt,
   };
 }

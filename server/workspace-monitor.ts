@@ -63,7 +63,13 @@ import {
   toProbeMemoryState,
   type ProbeMemoryState,
 } from "./github-watcher";
-import { normalizeRuntimePrSummary } from "./pr-sync";
+import {
+  buildManualPrSummary,
+  buildPlaceholderManualPrSummary,
+  doesPrSummaryMatchTarget,
+  normalizeRuntimePrSummary,
+  type GitHubPrStatusSnapshot,
+} from "./pr-sync";
 import { getPaseoHome, ProjectIconStore } from "./project-icons";
 import { generateWorkspaceTitle } from "./title-generator";
 import { cancelTimer, logError, scheduleTimer, type TimerHandle } from "./runtime-globals";
@@ -90,16 +96,22 @@ async function runBounded<T>(
   await Promise.all(workers);
 }
 
+function gitHubTargetKey(target: GitHubTarget): string {
+  return `${target.kind}:${target.owner.toLowerCase()}/${target.repo.toLowerCase()}#${target.number}`;
+}
+
 export class WorkspaceMonitor {
   private readonly workspaces = new Map<string, PaseoWorkspace>();
   private readonly projects = new Map<string, PaseoProject>();
   private readonly probeMemory = new Map<string, ProbeMemoryState>();
   private readonly lastCheckRequestHandled = new Map<string, string>();
   private readonly lastTitleRegenHandled = new Map<string, string>();
+  private readonly manualPrRefreshSeq = new Map<string, number>();
   private readonly titleRegenInFlight = new Set<string>();
   private readonly unsettleInFlight = new Set<string>();
   private readonly unsnoozeInFlight = new Set<string>();
   private readonly autoSettleInFlight = new Set<string>();
+  private readonly locallySettledIds = new Set<string>();
   private readonly archiveInFlight = new Set<string>();
   private readonly iconSyncInFlight = new Map<string, Promise<void>>();
   private readonly iconSyncPending = new Set<string>();
@@ -337,12 +349,20 @@ export class WorkspaceMonitor {
     }
   }
 
+  private bumpManualPrRefreshSeq(workspaceId: string): number {
+    const next = (this.manualPrRefreshSeq.get(workspaceId) ?? 0) + 1;
+    this.manualPrRefreshSeq.set(workspaceId, next);
+    return next;
+  }
+
   private onWorkspaceRemoved(workspaceId: string): void {
     const removed = this.workspaces.get(workspaceId);
     this.workspaces.delete(workspaceId);
     this.probeMemory.delete(workspaceId);
     this.lastCheckRequestHandled.delete(workspaceId);
     this.lastTitleRegenHandled.delete(workspaceId);
+    this.manualPrRefreshSeq.delete(workspaceId);
+    this.locallySettledIds.delete(workspaceId);
     this.branchResolver.clearForWorkspace(workspaceId);
     if (removed && readWorkspaceProjectIcon(removed.metadata) !== null) {
       void this.syncProjectIconForProject(removed.projectId);
@@ -356,27 +376,37 @@ export class WorkspaceMonitor {
     this.workspaces.set(workspace.id, workspace);
     if (workspace.background || workspace.archivingAt != null) {
       this.probeMemory.delete(workspace.id);
+      this.locallySettledIds.delete(workspace.id);
       return;
     }
 
     const state = readSidebarState(workspace.metadata);
     const previousState = previous ? readSidebarState(previous.metadata) : null;
+    const currentPr = readWorkspacePr(workspace.metadata);
+    const previousPr = previous ? readWorkspacePr(previous.metadata) : null;
 
-    const targetUnchanged =
-      previousState !== null &&
-      previousState.githubTarget?.url === state.githubTarget?.url &&
-      previousState.githubTarget?.kind === state.githubTarget?.kind &&
-      previousState.githubTarget?.number === state.githubTarget?.number;
+    if (state.settled || (previousState && previousState.unsettledAt !== state.unsettledAt)) {
+      this.locallySettledIds.delete(workspace.id);
+    }
+
+    const targetChanged =
+      !previous ||
+      previousState?.githubTarget?.url !== state.githubTarget?.url ||
+      previousState?.githubTarget?.kind !== state.githubTarget?.kind ||
+      previousState?.githubTarget?.number !== state.githubTarget?.number;
+    if (targetChanged) {
+      this.bumpManualPrRefreshSeq(workspace.id);
+    }
     const prChanged =
       !previous ||
-      !targetUnchanged ||
-      !prSummariesEqual(readWorkspacePr(previous.metadata), readWorkspacePr(workspace.metadata)) ||
+      targetChanged ||
+      !prSummariesEqual(previousPr, currentPr) ||
       !prSummariesEqual(
         normalizeRuntimePrSummary(previous.githubRuntime?.pullRequest),
         normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest),
       );
     if (prChanged) {
-      void this.syncWorkspacePrMetadata(workspace);
+      void this.syncWorkspacePrMetadata(workspace, { refreshManualPr: targetChanged });
     }
 
     const projectChanged = previous !== undefined && previous.projectId !== workspace.projectId;
@@ -461,18 +491,27 @@ export class WorkspaceMonitor {
     } else if (state.settled && !state.hidden && !state.autoSettleDisabled && hasAnyAutoArchiveRule(this.settings)) {
       const newlySettled = !previousState?.settled;
       const prNewlyMerged =
-        Boolean(workspace.githubRuntime?.pullRequest?.isMerged) &&
-        !previous?.githubRuntime?.pullRequest?.isMerged;
+        (Boolean(workspace.githubRuntime?.pullRequest?.isMerged) &&
+          !previous?.githubRuntime?.pullRequest?.isMerged) ||
+        (Boolean(currentPr?.isMerged) && !previousPr?.isMerged);
       if (newlySettled || prNewlyMerged) {
         void this.triggerAutoArchiveSweep();
       }
+    }
+
+    const wasManualPrPollable = previousState
+      ? this.isManualPrPollable(previousState, previousPr)
+      : false;
+    const isManualPrPollable = this.isManualPrPollable(state, currentPr);
+    if (!wasManualPrPollable && isManualPrPollable && !targetChanged) {
+      void this.refreshManualPrs([workspace]);
     }
 
     const githubSnoozeChanged =
       !previous ||
       previousSnooze?.mode !== snooze?.mode ||
       Boolean(previousSnooze?.github) !== Boolean(snooze?.github);
-    if (githubSnoozeChanged) {
+    if (githubSnoozeChanged || targetChanged || wasManualPrPollable !== isManualPrPollable) {
       this.scheduleGitHubPoll();
     }
 
@@ -489,6 +528,8 @@ export class WorkspaceMonitor {
     this.scheduleTimeWake();
 
     const visibleWorkspaces: PaseoWorkspace[] = [];
+    const syncMetadataWorkspaces: PaseoWorkspace[] = [];
+    const startupManualPrWorkspaces: PaseoWorkspace[] = [];
     const projectIds = new Set<string>();
     const pendingBaselineIds: string[] = [];
     const resumedSettled: Array<{ readonly id: string; readonly state: WorkspaceSidebarState }> = [];
@@ -499,6 +540,7 @@ export class WorkspaceMonitor {
       visibleWorkspaces.push(workspace);
       projectIds.add(workspace.projectId);
       const state = readSidebarState(workspace.metadata);
+      const currentPr = readWorkspacePr(workspace.metadata);
       if (
         isSettledWorkspaceResumed({
           state,
@@ -509,14 +551,34 @@ export class WorkspaceMonitor {
         resumedSettled.push({ id: workspace.id, state });
       }
       const snooze = readWorkspaceSnooze(workspace.metadata);
+      let pendingBaselineSameManualPr = false;
       if (snooze && isSnoozedWorkspaceResumed(snooze, workspace.lastUserMessageAt)) {
         resumedSnoozedIds.push(workspace.id);
       } else if (snooze?.github && snooze.github.status === "pending_baseline" && !snooze.github.baseline) {
         pendingBaselineIds.push(workspace.id);
+        pendingBaselineSameManualPr =
+          state.githubTarget?.kind === "pr" &&
+          snooze.github.target.kind === "pr" &&
+          snooze.github.target.url === state.githubTarget.url &&
+          snooze.github.target.number === state.githubTarget.number;
+      }
+
+      if (
+        state.githubTarget?.kind === "pr" &&
+        !state.hidden &&
+        !pendingBaselineSameManualPr &&
+        !(doesPrSummaryMatchTarget(currentPr, state.githubTarget) && currentPr?.isMerged)
+      ) {
+        startupManualPrWorkspaces.push(workspace);
+      } else {
+        syncMetadataWorkspaces.push(workspace);
       }
     }
 
-    // Run project icons, PR metadata sync, resumed-settled/snoozed cleanup, and pending baseline captures concurrently.
+    const manualPrOverrides = new Map<string, WorkspacePrSummary>();
+
+    // Run project icons, PR metadata sync, resumed-settled/snoozed cleanup, pending baseline captures,
+    // and batched manual PR refresh concurrently.
     await Promise.all([
       runBounded(resumedSettled, STARTUP_CONCURRENCY, async ({ id, state }) => {
         if (this.disposed) return;
@@ -530,47 +592,66 @@ export class WorkspaceMonitor {
         if (this.disposed) return;
         await this.syncProjectIconForProject(projectId);
       }),
-      runBounded(visibleWorkspaces, STARTUP_CONCURRENCY, async (workspace) => {
+      runBounded(syncMetadataWorkspaces, STARTUP_CONCURRENCY, async (workspace) => {
         if (this.disposed) return;
-        await this.syncWorkspacePrMetadata(workspace);
+        await this.syncWorkspacePrMetadata(workspace, { refreshManualPr: false });
       }),
       runBounded(pendingBaselineIds, STARTUP_CONCURRENCY, async (workspaceId) => {
         if (this.disposed) return;
         await this.captureBaselineForWorkspace(workspaceId);
       }),
+      this.refreshManualPrs(startupManualPrWorkspaces, {
+        evaluateAutoSettle: false,
+        ensurePlaceholderOnMiss: true,
+        resolvedOut: manualPrOverrides,
+      }),
     ]);
 
     if (this.disposed) return;
-    this.scheduleGitHubPoll();
     this.scheduleTimeWake();
-    await this.runAutoSettleSweep();
+    await this.runAutoSettleSweep(manualPrOverrides);
+    this.scheduleGitHubPoll();
     if (hasAnyAutoArchiveRule(this.settings)) {
       await this.triggerAutoArchiveSweep();
     }
   }
 
-  private async syncWorkspacePrMetadata(workspace: PaseoWorkspace): Promise<void> {
+  private async syncWorkspacePrMetadata(
+    workspace: PaseoWorkspace,
+    options?: { readonly refreshManualPr?: boolean },
+  ): Promise<void> {
     if (this.disposed || workspace.background || workspace.archivingAt != null) return;
     const state = readSidebarState(workspace.metadata);
     const currentMirrored = readWorkspacePr(workspace.metadata);
 
     // If user pinned a manual GitHub PR/Issue override, don't overwrite it with branch PR.
     if (state.githubTarget) {
-      if (state.githubTarget.kind === "pr" && !currentMirrored?.isManualOverride) {
-        const manualSummary: WorkspacePrSummary = {
-          number: state.githubTarget.number,
-          url: state.githubTarget.url,
-          state: "OPEN",
-          isDraft: false,
-          isMerged: false,
-          checksState: null,
-          reviewDecision: null,
-          repoOwner: state.githubTarget.owner,
-          repoName: state.githubTarget.repo,
-          isManualOverride: true,
-        };
+      if (state.githubTarget.kind === "issue") {
+        if (currentMirrored !== null) {
+          await this.safeSetMetadata(workspace.id, { [PR_META_KEY]: null });
+        }
+        return;
+      }
+
+      const target = state.githubTarget;
+      const matchesTarget = doesPrSummaryMatchTarget(currentMirrored, target);
+      if (!matchesTarget) {
+        const manualSummary = buildPlaceholderManualPrSummary(target);
         if (!prSummariesEqual(currentMirrored, manualSummary)) {
           await this.safeSetMetadata(workspace.id, { [PR_META_KEY]: manualSummary });
+        }
+      }
+
+      if (options?.refreshManualPr && !(matchesTarget && currentMirrored?.isMerged)) {
+        const snooze = readWorkspaceSnooze(workspace.metadata);
+        const pendingBaselineOnSamePr =
+          snooze?.github?.status === "pending_baseline" &&
+          !snooze.github.baseline &&
+          snooze.github.target.kind === "pr" &&
+          snooze.github.target.url === target.url &&
+          snooze.github.target.number === target.number;
+        if (!pendingBaselineOnSamePr) {
+          await this.refreshManualPrs([workspace]);
         }
       }
       return;
@@ -589,6 +670,188 @@ export class WorkspaceMonitor {
 
     if (prSummariesEqual(currentMirrored, nextPr)) return;
     await this.safeSetMetadata(workspace.id, { [PR_META_KEY]: nextPr });
+  }
+
+  private isManualPrPollable(
+    state: WorkspaceSidebarState,
+    currentPr: WorkspacePrSummary | null,
+  ): boolean {
+    if (state.settled || state.hidden) return false;
+    const target = state.githubTarget;
+    if (!target || target.kind !== "pr") return false;
+    if (doesPrSummaryMatchTarget(currentPr, target) && currentPr?.isMerged) {
+      return false;
+    }
+    return true;
+  }
+
+  private listPollableManualPrWorkspaces(): Array<{
+    readonly workspace: PaseoWorkspace;
+    readonly state: WorkspaceSidebarState;
+    readonly target: GitHubTarget;
+  }> {
+    const result: Array<{
+      workspace: PaseoWorkspace;
+      state: WorkspaceSidebarState;
+      target: GitHubTarget;
+    }> = [];
+    for (const workspace of this.workspaces.values()) {
+      if (workspace.background || workspace.archivingAt != null) continue;
+      const state = readSidebarState(workspace.metadata);
+      const currentPr = readWorkspacePr(workspace.metadata);
+      if (!this.isManualPrPollable(state, currentPr) || !state.githubTarget) continue;
+      result.push({ workspace, state, target: state.githubTarget });
+    }
+    return result;
+  }
+
+  private async refreshManualPrs(
+    workspaces: ReadonlyArray<PaseoWorkspace>,
+    options?: {
+      readonly evaluateAutoSettle?: boolean;
+      readonly ensurePlaceholderOnMiss?: boolean;
+      readonly resolvedOut?: Map<string, WorkspacePrSummary>;
+    },
+  ): Promise<void> {
+    if (this.disposed || workspaces.length === 0) return;
+
+    const entries: Array<{
+      readonly workspaceId: string;
+      readonly target: GitHubTarget;
+      readonly seq: number;
+    }> = [];
+    const byHost = new Map<string, Map<string, GitHubTarget>>();
+
+    for (const workspace of workspaces) {
+      if (workspace.background || workspace.archivingAt != null) continue;
+      const state = readSidebarState(workspace.metadata);
+      const target = state.githubTarget;
+      if (!target || target.kind !== "pr") continue;
+      const seq = this.bumpManualPrRefreshSeq(workspace.id);
+      entries.push({ workspaceId: workspace.id, target, seq });
+
+      const host = target.host.toLowerCase();
+      let targetsForHost = byHost.get(host);
+      if (!targetsForHost) {
+        targetsForHost = new Map();
+        byHost.set(host, targetsForHost);
+      }
+      targetsForHost.set(gitHubTargetKey(target), target);
+    }
+    if (entries.length === 0) return;
+
+    const snapshotsByHostAndKey = new Map<string, GitHubPrStatusSnapshot>();
+    for (const [host, targetsMap] of byHost) {
+      if (this.disposed) return;
+      const probeResult = await probeTargetsBatch(
+        host,
+        Array.from(targetsMap.entries()).map(([key, target]) => ({
+          key,
+          target,
+          includeChecks: true,
+        })),
+        this.authStore,
+        this.settings,
+      );
+      this.applyProbeRateLimitOverrides(probeResult);
+      for (const [key, snapshot] of probeResult.snapshots) {
+        snapshotsByHostAndKey.set(`${host}:${key}`, snapshot);
+      }
+    }
+
+    for (const entry of entries) {
+      if (this.disposed) return;
+      if (this.manualPrRefreshSeq.get(entry.workspaceId) !== entry.seq) continue;
+      const lookupKey = `${entry.target.host.toLowerCase()}:${gitHubTargetKey(entry.target)}`;
+      const snapshot = snapshotsByHostAndKey.get(lookupKey);
+      if (!snapshot) {
+        if (options?.ensurePlaceholderOnMiss) {
+          const latestWorkspace = this.workspaces.get(entry.workspaceId);
+          if (!latestWorkspace || latestWorkspace.background || latestWorkspace.archivingAt != null) continue;
+          const latestState = readSidebarState(latestWorkspace.metadata);
+          if (
+            latestState.githubTarget?.kind === "pr" &&
+            latestState.githubTarget.url === entry.target.url &&
+            latestState.githubTarget.number === entry.target.number
+          ) {
+            const currentMirrored = readWorkspacePr(latestWorkspace.metadata);
+            if (!doesPrSummaryMatchTarget(currentMirrored, latestState.githubTarget)) {
+              const placeholder = buildPlaceholderManualPrSummary(latestState.githubTarget);
+              await this.safeSetMetadata(entry.workspaceId, { [PR_META_KEY]: placeholder });
+            }
+          }
+        }
+        continue;
+      }
+      await this.applyManualPrSnapshot(entry.workspaceId, entry.target, snapshot, {
+        evaluateAutoSettle: options?.evaluateAutoSettle ?? true,
+        resolvedOut: options?.resolvedOut,
+      });
+    }
+  }
+
+  private async applyManualPrSnapshot(
+    workspaceId: string,
+    target: GitHubTarget,
+    snapshot: GitHubPrStatusSnapshot,
+    options?: {
+      readonly evaluateAutoSettle?: boolean;
+      readonly resolvedOut?: Map<string, WorkspacePrSummary>;
+    },
+  ): Promise<void> {
+    if (this.disposed) return;
+    const latestWorkspace = this.workspaces.get(workspaceId);
+    if (!latestWorkspace || latestWorkspace.background || latestWorkspace.archivingAt != null) return;
+    const latestState = readSidebarState(latestWorkspace.metadata);
+    if (
+      latestState.githubTarget?.kind !== "pr" ||
+      latestState.githubTarget.url !== target.url ||
+      latestState.githubTarget.number !== target.number
+    ) {
+      return;
+    }
+
+    const nextSummary = buildManualPrSummary(
+      latestState.githubTarget,
+      snapshot,
+      new Date().toISOString(),
+    );
+    options?.resolvedOut?.set(workspaceId, nextSummary);
+
+    const currentMirrored = readWorkspacePr(latestWorkspace.metadata);
+    if (!prSummariesEqual(currentMirrored, nextSummary)) {
+      await this.safeSetMetadata(workspaceId, { [PR_META_KEY]: nextSummary });
+    }
+
+    if (
+      options?.evaluateAutoSettle !== false &&
+      !latestState.settled &&
+      !latestState.hidden &&
+      !latestState.autoSettleDisabled &&
+      (nextSummary.isMerged || nextSummary.state === "CLOSED")
+    ) {
+      await this.evaluateAutoSettleForWorkspace(latestWorkspace, undefined, nextSummary);
+    }
+  }
+
+  private applyProbeRateLimitOverrides(probeResult: {
+    readonly retryAfterSeconds: number | null;
+    readonly rateLimit: { readonly remaining: number; readonly resetAt: string | null } | null;
+  }): void {
+    if (probeResult.retryAfterSeconds !== null) {
+      const retryMs = probeResult.retryAfterSeconds * 1_000;
+      this.nextPollDelayOverrideMs = Math.max(this.nextPollDelayOverrideMs ?? 0, retryMs);
+    } else if (probeResult.rateLimit && probeResult.rateLimit.remaining < 50) {
+      const resetMs = probeResult.rateLimit.resetAt
+        ? Date.parse(probeResult.rateLimit.resetAt) - Date.now()
+        : Number.NaN;
+      if (Number.isFinite(resetMs) && resetMs > 0) {
+        this.nextPollDelayOverrideMs = Math.max(
+          this.nextPollDelayOverrideMs ?? 0,
+          resetMs + 5_000,
+        );
+      }
+    }
   }
 
   private async findOpenPrGuard(
@@ -667,11 +930,16 @@ export class WorkspaceMonitor {
     return result;
   }
 
-  private hasActiveGitHubSnoozes(): boolean {
+  private hasGitHubPollTargets(): boolean {
     for (const workspace of this.workspaces.values()) {
       if (workspace.background || workspace.archivingAt != null) continue;
+      if (this.locallySettledIds.has(workspace.id)) continue;
       const snooze = readWorkspaceSnooze(workspace.metadata);
       if (snooze && (snooze.mode === "github" || snooze.mode === "github+time") && snooze.github) {
+        return true;
+      }
+      const state = readSidebarState(workspace.metadata);
+      if (this.isManualPrPollable(state, readWorkspacePr(workspace.metadata))) {
         return true;
       }
     }
@@ -685,8 +953,8 @@ export class WorkspaceMonitor {
       return;
     }
 
-    if (!this.hasActiveGitHubSnoozes()) {
-      // Zero idle work when no workspace is GitHub-snoozed.
+    if (!this.hasGitHubPollTargets()) {
+      // Zero idle work when no workspace is GitHub-snoozed or watching a manually linked PR.
       cancelTimer(this.githubPollTimer);
       this.githubPollTimer = null;
       this.consecutivePollErrors = 0;
@@ -716,7 +984,7 @@ export class WorkspaceMonitor {
 
     this.githubPollTimer = scheduleTimer(() => {
       this.githubPollTimer = null;
-      void this.pollAllGitHubSnoozes();
+      void this.pollGitHubTargets();
     }, delayMs);
   }
 
@@ -800,10 +1068,16 @@ export class WorkspaceMonitor {
     const snooze = readWorkspaceSnooze(workspace.metadata);
     if (!snooze?.github || snooze.github.baseline) return;
 
+    const state = readSidebarState(workspace.metadata);
     const target = snooze.github.target;
+    const matchesManualPr =
+      state.githubTarget?.kind === "pr" &&
+      target.kind === "pr" &&
+      state.githubTarget.url === target.url &&
+      state.githubTarget.number === target.number;
     const result = await fetchTargetDetail(
       target,
-      { includeChecks: snooze.github.triggers.checks },
+      { includeChecks: snooze.github.triggers.checks || matchesManualPr },
       this.authStore,
       this.settings,
     );
@@ -834,7 +1108,9 @@ export class WorkspaceMonitor {
       checksState: result.data.checksState,
     });
 
-    await this.safeSetMetadata(workspaceId, {
+    const latestWorkspace = this.workspaces.get(workspaceId) ?? workspace;
+    const latestState = readSidebarState(latestWorkspace.metadata);
+    const patch: Record<string, unknown> = {
       [SNOOZE_META_KEY]: {
         ...snooze,
         github: {
@@ -844,24 +1120,41 @@ export class WorkspaceMonitor {
           lastError: null,
         },
       } satisfies WorkspaceSnooze,
-    });
+    };
+    if (
+      latestState.githubTarget?.kind === "pr" &&
+      target.kind === "pr" &&
+      latestState.githubTarget.url === target.url &&
+      latestState.githubTarget.number === target.number
+    ) {
+      const nextSummary = buildManualPrSummary(latestState.githubTarget, result.data, nowIso);
+      const currentMirrored = readWorkspacePr(latestWorkspace.metadata);
+      if (!prSummariesEqual(currentMirrored, nextSummary)) {
+        patch[PR_META_KEY] = nextSummary;
+      }
+    }
+
+    await this.safeSetMetadata(workspaceId, patch);
   }
 
-  private async pollAllGitHubSnoozes(): Promise<void> {
+  private async pollGitHubTargets(): Promise<void> {
     if (this.disposed || this.pollInFlight) return;
     this.pollInFlight = true;
     try {
-      const active = this.listActiveGitHubSnoozes();
-      if (active.length === 0) return;
+      const activeSnoozes = this.listActiveGitHubSnoozes();
+      const pollableManualPrs = this.listPollableManualPrWorkspaces().filter(
+        (entry) => !this.locallySettledIds.has(entry.workspace.id),
+      );
+      if (activeSnoozes.length === 0 && pollableManualPrs.length === 0) return;
 
       // Initialize any snoozes missing a baseline first.
-      const missingBaselines: typeof active = [];
-      const ready: typeof active = [];
-      for (const entry of active) {
+      const missingBaselines: typeof activeSnoozes = [];
+      const readySnoozes: typeof activeSnoozes = [];
+      for (const entry of activeSnoozes) {
         if (!entry.github.baseline) {
           missingBaselines.push(entry);
         } else {
-          ready.push(entry);
+          readySnoozes.push(entry);
         }
       }
       if (missingBaselines.length > 0) {
@@ -870,48 +1163,89 @@ export class WorkspaceMonitor {
           await this.captureBaselineForWorkspace(entry.workspace.id);
         });
       }
-      if (ready.length === 0) return;
 
-      // Group ready targets by GitHub hostname for Stage-1 batched probe.
-      const byHost = new Map<string, typeof ready>();
-      for (const entry of ready) {
-        const host = entry.github.target.host.toLowerCase();
-        let list = byHost.get(host);
-        if (!list) {
-          list = [];
-          byHost.set(host, list);
+      const missingBaselineSameManualPrIds = new Set<string>();
+      for (const entry of missingBaselines) {
+        if (
+          entry.state.githubTarget?.kind === "pr" &&
+          entry.github.target.kind === "pr" &&
+          entry.state.githubTarget.url === entry.github.target.url &&
+          entry.state.githubTarget.number === entry.github.target.number
+        ) {
+          missingBaselineSameManualPrIds.add(entry.workspace.id);
         }
-        list.push(entry);
+      }
+      const readyManualPrs = pollableManualPrs.filter(
+        (entry) => !missingBaselineSameManualPrIds.has(entry.workspace.id),
+      );
+
+      if (readySnoozes.length === 0 && readyManualPrs.length === 0) return;
+
+      // Group unique targets by GitHub hostname for Stage-1 batched probe.
+      const byHost = new Map<
+        string,
+        {
+          readonly snoozes: Array<(typeof readySnoozes)[number]>;
+          readonly manualPrs: Array<(typeof readyManualPrs)[number]>;
+          readonly probeItems: Map<
+            string,
+            { readonly key: string; readonly target: GitHubTarget; includeChecks: boolean }
+          >;
+        }
+      >();
+      const getHostBucket = (host: string) => {
+        const normalized = host.toLowerCase();
+        let bucket = byHost.get(normalized);
+        if (!bucket) {
+          bucket = { snoozes: [], manualPrs: [], probeItems: new Map() };
+          byHost.set(normalized, bucket);
+        }
+        return bucket;
+      };
+
+      for (const entry of readySnoozes) {
+        const bucket = getHostBucket(entry.github.target.host);
+        bucket.snoozes.push(entry);
+        const key = gitHubTargetKey(entry.github.target);
+        const existing = bucket.probeItems.get(key);
+        if (existing) {
+          existing.includeChecks = existing.includeChecks || entry.github.triggers.checks;
+        } else {
+          bucket.probeItems.set(key, {
+            key,
+            target: entry.github.target,
+            includeChecks: entry.github.triggers.checks,
+          });
+        }
+      }
+
+      for (const entry of readyManualPrs) {
+        const bucket = getHostBucket(entry.target.host);
+        bucket.manualPrs.push(entry);
+        const key = gitHubTargetKey(entry.target);
+        const existing = bucket.probeItems.get(key);
+        if (existing) {
+          existing.includeChecks = true;
+        } else {
+          bucket.probeItems.set(key, {
+            key,
+            target: entry.target,
+            includeChecks: true,
+          });
+        }
       }
 
       let hadTransportError = false;
-      for (const [host, entries] of byHost) {
+      for (const [host, bucket] of byHost) {
         if (this.disposed) return;
         const probeResult = await probeTargetsBatch(
           host,
-          entries.map((e) => ({
-            key: e.workspace.id,
-            target: e.github.target,
-            includeChecks: e.github.triggers.checks,
-          })),
+          Array.from(bucket.probeItems.values()),
           this.authStore,
           this.settings,
         );
 
-        if (probeResult.retryAfterSeconds !== null) {
-          const retryMs = probeResult.retryAfterSeconds * 1_000;
-          this.nextPollDelayOverrideMs = Math.max(this.nextPollDelayOverrideMs ?? 0, retryMs);
-        } else if (probeResult.rateLimit && probeResult.rateLimit.remaining < 50) {
-          const resetMs = probeResult.rateLimit.resetAt
-            ? Date.parse(probeResult.rateLimit.resetAt) - Date.now()
-            : Number.NaN;
-          if (Number.isFinite(resetMs) && resetMs > 0) {
-            this.nextPollDelayOverrideMs = Math.max(
-              this.nextPollDelayOverrideMs ?? 0,
-              resetMs + 5_000,
-            );
-          }
-        }
+        this.applyProbeRateLimitOverrides(probeResult);
 
         if (probeResult.error && probeResult.snapshots.size === 0) {
           hadTransportError = true;
@@ -919,12 +1253,16 @@ export class WorkspaceMonitor {
           continue;
         }
 
-        for (const entry of entries) {
+        const snoozeHandledManualPrIds = new Set<string>();
+        const activeSnoozeTargetKeyByWs = new Map<string, string>();
+        for (const entry of bucket.snoozes) {
           if (this.disposed) return;
           const workspaceId = entry.workspace.id;
-          const probe = probeResult.snapshots.get(workspaceId);
+          const targetKey = gitHubTargetKey(entry.github.target);
+          activeSnoozeTargetKeyByWs.set(workspaceId, targetKey);
+          const probe = probeResult.snapshots.get(targetKey);
           if (!probe) {
-            if (probeResult.missingKeys.has(workspaceId) && entry.github.status !== "error") {
+            if (probeResult.missingKeys.has(targetKey) && entry.github.status !== "error") {
               await this.safeSetMetadata(workspaceId, {
                 [SNOOZE_META_KEY]: {
                   ...entry.snooze,
@@ -960,8 +1298,29 @@ export class WorkspaceMonitor {
 
           if (!changed) continue;
 
+          if (
+            entry.state.githubTarget?.kind === "pr" &&
+            gitHubTargetKey(entry.state.githubTarget) === targetKey
+          ) {
+            snoozeHandledManualPrIds.add(workspaceId);
+          }
+
           // Stage 2: fetch detail ONLY for this workspace whose probe changed!
           await this.checkSingleGitHubSnooze(workspaceId, false);
+        }
+
+        for (const entry of bucket.manualPrs) {
+          if (this.disposed) return;
+          const workspaceId = entry.workspace.id;
+          if (snoozeHandledManualPrIds.has(workspaceId)) continue;
+          const targetKey = gitHubTargetKey(entry.target);
+          const probe = probeResult.snapshots.get(targetKey);
+          if (!probe) continue;
+          const isGitHubSnoozedOnSameTarget =
+            activeSnoozeTargetKeyByWs.get(workspaceId) === targetKey;
+          await this.applyManualPrSnapshot(workspaceId, entry.target, probe, {
+            evaluateAutoSettle: !isGitHubSnoozedOnSameTarget,
+          });
         }
       }
 
@@ -989,9 +1348,14 @@ export class WorkspaceMonitor {
     }
 
     const target: GitHubTarget = snooze.github.target;
+    const matchesManualPr =
+      state.githubTarget?.kind === "pr" &&
+      target.kind === "pr" &&
+      state.githubTarget.url === target.url &&
+      state.githubTarget.number === target.number;
     const detailResult = await fetchTargetDetail(
       target,
-      { includeChecks: snooze.github.triggers.checks },
+      { includeChecks: snooze.github.triggers.checks || matchesManualPr },
       this.authStore,
       this.settings,
     );
@@ -1015,32 +1379,56 @@ export class WorkspaceMonitor {
     const cwd = workspace.workspaceDirectory ?? workspace.projectRootPath;
     const selfEmail = cwd ? await this.authStore.resolveGitEmail(cwd) : null;
     const selfEmails = selfEmail ? new Set([selfEmail]) : undefined;
+    const nowIso = new Date().toISOString();
+
+    const latestWorkspace = this.workspaces.get(workspaceId) ?? workspace;
+    const latestState = readSidebarState(latestWorkspace.metadata);
+    let manualPrPatch: Record<string, unknown> | undefined;
+    if (
+      latestState.githubTarget?.kind === "pr" &&
+      target.kind === "pr" &&
+      latestState.githubTarget.url === target.url &&
+      latestState.githubTarget.number === target.number
+    ) {
+      const nextSummary = buildManualPrSummary(latestState.githubTarget, detailResult.data, nowIso);
+      const currentMirrored = readWorkspacePr(latestWorkspace.metadata);
+      if (!prSummariesEqual(currentMirrored, nextSummary)) {
+        manualPrPatch = { [PR_META_KEY]: nextSummary };
+      }
+    }
 
     const outcome = evaluateGitHubActivity({
       snooze,
       github: snooze.github,
-      state,
+      state: latestState,
       detail: detailResult.data,
       selfLogin,
       selfEmails,
       settings: this.settings,
-      nowIso: new Date().toISOString(),
+      nowIso,
     });
 
     if (outcome.kind === "wake") {
-      await this.wakeWorkspace(workspaceId, state, outcome.woke);
+      await this.wakeWorkspace(workspaceId, latestState, outcome.woke, manualPrPatch);
       return;
     }
 
     if (outcome.kind === "auto_settle") {
-      await this.settleWorkspace(workspaceId, state, outcome.reason, Boolean(workspace.pinnedAt));
+      await this.settleWorkspace(
+        workspaceId,
+        latestState,
+        outcome.reason,
+        Boolean(latestWorkspace.pinnedAt),
+        manualPrPatch,
+      );
       return;
     }
 
-    // No wake event (e.g. self or ignored bot): keep baseline quiet in memory; only write if clearing error/checkRequest.
-    if (clearRequest || snooze.github.status === "error") {
-      await this.safeSetMetadata(workspaceId, {
-        [SNOOZE_META_KEY]: {
+    // No wake event (e.g. self or ignored bot): keep baseline quiet in memory; only write if clearing error/checkRequest or syncing manual PR pill.
+    if (clearRequest || snooze.github.status === "error" || manualPrPatch) {
+      const patch: Record<string, unknown> = { ...(manualPrPatch ?? {}) };
+      if (clearRequest || snooze.github.status === "error") {
+        patch[SNOOZE_META_KEY] = {
           ...snooze,
           github: {
             ...snooze.github,
@@ -1048,8 +1436,9 @@ export class WorkspaceMonitor {
             checkRequestedAt: null,
             lastError: null,
           },
-        } satisfies WorkspaceSnooze,
-      });
+        } satisfies WorkspaceSnooze;
+      }
+      await this.safeSetMetadata(workspaceId, patch);
     }
   }
 
@@ -1078,7 +1467,9 @@ export class WorkspaceMonitor {
     }
   }
 
-  private async runAutoSettleSweep(): Promise<void> {
+  private async runAutoSettleSweep(
+    prOverrides?: ReadonlyMap<string, WorkspacePrSummary>,
+  ): Promise<void> {
     if (this.disposed) return;
     let activeAgentsPromise: Promise<
       Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"] | null
@@ -1092,7 +1483,11 @@ export class WorkspaceMonitor {
 
     for (const workspace of this.workspaces.values()) {
       if (this.disposed) return;
-      await this.evaluateAutoSettleForWorkspace(workspace, getActiveAgents);
+      await this.evaluateAutoSettleForWorkspace(
+        workspace,
+        getActiveAgents,
+        prOverrides?.get(workspace.id),
+      );
     }
   }
 
@@ -1101,12 +1496,17 @@ export class WorkspaceMonitor {
     getActiveAgents?: () => Promise<
       Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"] | null
     >,
+    overridePr?: WorkspacePrSummary | null,
   ): Promise<void> {
     if (this.disposed || workspace.background || workspace.archivingAt != null) return;
-    if (this.autoSettleInFlight.has(workspace.id)) return;
+    if (this.autoSettleInFlight.has(workspace.id) || this.locallySettledIds.has(workspace.id)) return;
     const state = readSidebarState(workspace.metadata);
     const snooze = readWorkspaceSnooze(workspace.metadata);
-    const pr = readWorkspacePr(workspace.metadata) ?? normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest);
+    const pr =
+      overridePr !== undefined
+        ? overridePr
+        : (readWorkspacePr(workspace.metadata) ??
+          normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest));
 
     const decision = evaluateAutoSettleCandidate({
       workspace: {
@@ -1181,6 +1581,7 @@ export class WorkspaceMonitor {
     workspaceId: string,
     state: WorkspaceSidebarState,
     woke: WokeInfo,
+    extraPatch?: Record<string, unknown>,
   ): Promise<void> {
     this.probeMemory.delete(workspaceId);
     this.lastCheckRequestHandled.delete(workspaceId);
@@ -1189,6 +1590,7 @@ export class WorkspaceMonitor {
       woke,
     };
     await this.safeSetMetadata(workspaceId, {
+      ...(extraPatch ?? {}),
       [SNOOZE_META_KEY]: null,
       [STATE_META_KEY]: nextState,
     });
@@ -1200,6 +1602,7 @@ export class WorkspaceMonitor {
   ): Promise<void> {
     if (this.disposed || !state.settled || this.unsettleInFlight.has(workspaceId)) return;
     this.unsettleInFlight.add(workspaceId);
+    this.locallySettledIds.delete(workspaceId);
     try {
       const nextState: WorkspaceSidebarState = {
         ...state,
@@ -1220,6 +1623,7 @@ export class WorkspaceMonitor {
     state: WorkspaceSidebarState,
     reason: Exclude<SettledReason, "manual">,
     isPinned: boolean,
+    extraPatch?: Record<string, unknown>,
   ): Promise<void> {
     this.probeMemory.delete(workspaceId);
     this.lastCheckRequestHandled.delete(workspaceId);
@@ -1239,10 +1643,17 @@ export class WorkspaceMonitor {
       activeOrderKey: null,
       woke: null,
     };
-    await this.safeSetMetadata(workspaceId, {
+    this.locallySettledIds.add(workspaceId);
+    const ok = await this.safeSetMetadata(workspaceId, {
+      ...(extraPatch ?? {}),
       [SNOOZE_META_KEY]: null,
       [STATE_META_KEY]: nextState,
     });
+    if (!ok) {
+      this.locallySettledIds.delete(workspaceId);
+      return;
+    }
+    this.scheduleGitHubPoll();
     if (hasAnyAutoArchiveRule(this.settings)) {
       void this.triggerAutoArchiveSweep();
     }
@@ -1742,14 +2153,16 @@ export class WorkspaceMonitor {
   private async safeSetMetadata(
     workspaceId: string,
     patch: Record<string, unknown>,
-  ): Promise<void> {
-    if (this.disposed) return;
+  ): Promise<boolean> {
+    if (this.disposed) return false;
     try {
       await this.paseo.workspaces
         .ref(workspaceId)
         .setMetadata(patch as Parameters<ReturnType<PaseoApi["workspaces"]["ref"]>["setMetadata"]>[0]);
+      return true;
     } catch (error) {
       logError(`Failed to write metadata for workspace ${workspaceId}`, error);
+      return false;
     }
   }
 }

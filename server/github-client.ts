@@ -20,11 +20,14 @@ export interface TargetProbeSnapshot {
   readonly state: string;
   readonly isDraft: boolean;
   readonly updatedAt: string | null;
+  readonly mergedAt?: string | null;
+  readonly closedAt?: string | null;
   readonly headSha: string | null;
   readonly commentsCount: number;
   readonly reviewsCount: number;
   readonly reviewThreadsCount: number;
   readonly checksState: ChecksState | null;
+  readonly reviewDecision?: "approved" | "changes_requested" | "pending" | null;
 }
 
 export interface GitHubActivityActor {
@@ -60,6 +63,8 @@ export interface TargetDetailSnapshot {
   readonly state: string;
   readonly isDraft: boolean;
   readonly updatedAt: string | null;
+  readonly mergedAt?: string | null;
+  readonly closedAt?: string | null;
   readonly headSha: string | null;
   readonly headRefName?: string | null;
   readonly baseRefName?: string | null;
@@ -293,6 +298,9 @@ export async function probeTargetsBatch(
       state
       isDraft
       updatedAt
+      mergedAt
+      closedAt
+      reviewDecision
       headRefOid
       comments { totalCount }
       reviews { totalCount }
@@ -349,6 +357,8 @@ export async function probeTargetsBatch(
           state: String(pr.state ?? "OPEN").toUpperCase(),
           isDraft: Boolean(pr.isDraft),
           updatedAt: typeof pr.updatedAt === "string" ? pr.updatedAt : null,
+          mergedAt: typeof pr.mergedAt === "string" ? pr.mergedAt : null,
+          closedAt: typeof pr.closedAt === "string" ? pr.closedAt : null,
           headSha: typeof pr.headRefOid === "string" ? pr.headRefOid : null,
           commentsCount: Number((pr.comments as { totalCount?: number } | undefined)?.totalCount ?? 0),
           reviewsCount: Number((pr.reviews as { totalCount?: number } | undefined)?.totalCount ?? 0),
@@ -356,6 +366,9 @@ export async function probeTargetsBatch(
             (pr.reviewThreads as { totalCount?: number } | undefined)?.totalCount ?? 0,
           ),
           checksState: normalizeRollupState(rollupState),
+          reviewDecision: normalizeReviewDecision(
+            typeof pr.reviewDecision === "string" ? pr.reviewDecision : null,
+          ),
         });
       }
     }
@@ -402,6 +415,8 @@ export async function fetchTargetDetail(
       state
       isDraft
       updatedAt
+      mergedAt
+      closedAt
       headRefOid
       headRefName
       baseRefName
@@ -582,6 +597,8 @@ export async function fetchTargetDetail(
       state: String(pr.state ?? "OPEN").toUpperCase(),
       isDraft: Boolean(pr.isDraft),
       updatedAt: typeof pr.updatedAt === "string" ? pr.updatedAt : null,
+      mergedAt: typeof pr.mergedAt === "string" ? pr.mergedAt : null,
+      closedAt: typeof pr.closedAt === "string" ? pr.closedAt : null,
       headSha: typeof pr.headRefOid === "string" ? pr.headRefOid : null,
       headRefName: typeof pr.headRefName === "string" ? pr.headRefName : null,
       baseRefName: typeof pr.baseRefName === "string" ? pr.baseRefName : null,

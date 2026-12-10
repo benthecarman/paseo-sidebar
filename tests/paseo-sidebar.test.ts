@@ -89,7 +89,11 @@ import {
   hasProbeChanged,
   isActorIgnored,
 } from "../server/github-watcher";
-import { deriveChecksState, normalizeRuntimePrSummary } from "../server/pr-sync";
+import {
+  buildManualPrSummary,
+  deriveChecksState,
+  normalizeRuntimePrSummary,
+} from "../server/pr-sync";
 import { ProjectIconStore } from "../server/project-icons";
 import { WorkspaceMonitor } from "../server/workspace-monitor";
 import {
@@ -2649,6 +2653,640 @@ describe("Auto-archive settled worktrees (guards & rules)", () => {
       expect(terminalListCalls).toBe(0);
     } finally {
       await monitor.stop();
+    }
+  });
+});
+
+describe("Manually linked PR syncing and auto-settle", () => {
+  it("builds manual PR summaries and respects merge/close timestamps for auto-settle", () => {
+    const target = parseGitHubUrl("https://github.com/getpaseo/plugins/pull/5156/")!;
+    expect(target.url).toBe("https://github.com/getpaseo/plugins/pull/5156");
+
+    const openSummary = buildManualPrSummary(target, {
+      state: "OPEN",
+      isDraft: true,
+      updatedAt: "2026-12-09T18:00:00.000Z",
+      mergedAt: null,
+      closedAt: null,
+      checksState: "running",
+      reviewDecision: "pending",
+    });
+    expect(openSummary).toEqual({
+      number: 5156,
+      url: "https://github.com/getpaseo/plugins/pull/5156",
+      state: "OPEN",
+      isDraft: true,
+      isMerged: false,
+      checksState: "running",
+      reviewDecision: "pending",
+      repoOwner: "getpaseo",
+      repoName: "plugins",
+      isManualOverride: true,
+      stateChangedAt: null,
+    });
+
+    const mergedSummary = buildManualPrSummary(target, {
+      state: "MERGED",
+      isDraft: false,
+      updatedAt: "2026-12-09T19:05:00.000Z",
+      mergedAt: "2026-12-09T19:00:00.000Z",
+      closedAt: "2026-12-09T19:00:00.000Z",
+      checksState: "passed",
+      reviewDecision: "approved",
+    });
+    expect(mergedSummary.isMerged).toBe(true);
+    expect(mergedSummary.state).toBe("MERGED");
+    expect(mergedSummary.stateChangedAt).toBe("2026-12-09T19:00:00.000Z");
+
+    const nowMs = Date.parse("2026-12-09T20:00:00.000Z");
+    // Auto-settles even when githubRuntime.refreshedAt is null and activityAt equals lastPromptAt
+    expect(
+      evaluateAutoSettleCandidate({
+        workspace: {
+          id: "ws-manual",
+          status: "done",
+          lastPromptAt: "2026-12-09T17:00:00.000Z",
+          activityAt: "2026-12-09T17:00:00.000Z",
+          prRefreshedAt: null,
+        },
+        state: { ...DEFAULT_SIDEBAR_STATE, githubTarget: target },
+        snooze: null,
+        pr: mergedSummary,
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+      }),
+    ).toEqual({ shouldSettle: true, reason: "pr_merged", verifyClosedPrNotMasked: false });
+
+    // Does NOT re-settle after manual un-settle even if an unrelated runtime prRefreshedAt is newer
+    expect(
+      evaluateAutoSettleCandidate({
+        workspace: {
+          id: "ws-manual",
+          status: "done",
+          lastPromptAt: "2026-12-09T17:00:00.000Z",
+          activityAt: "2026-12-09T17:00:00.000Z",
+          prRefreshedAt: "2026-12-09T19:45:00.000Z",
+        },
+        state: {
+          ...DEFAULT_SIDEBAR_STATE,
+          githubTarget: target,
+          unsettledAt: "2026-12-09T19:30:00.000Z",
+        },
+        snooze: null,
+        pr: mergedSummary,
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+      }).shouldSettle,
+    ).toBe(false);
+
+    // Does NOT settle if the user prompted the thread after the PR was merged
+    expect(
+      evaluateAutoSettleCandidate({
+        workspace: {
+          id: "ws-manual",
+          status: "done",
+          lastPromptAt: "2026-12-09T19:15:00.000Z",
+          activityAt: "2026-12-09T19:15:00.000Z",
+          prRefreshedAt: null,
+        },
+        state: { ...DEFAULT_SIDEBAR_STATE, githubTarget: target },
+        snooze: null,
+        pr: mergedSummary,
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+      }).shouldSettle,
+    ).toBe(false);
+  });
+
+  it("syncs stale manually linked PRs on startup and auto-settles when merged", async () => {
+    const originalFetch = globalThis.fetch;
+    const target = parseGitHubUrl("https://github.com/getpaseo/plugins/pull/5156/")!;
+    let fetchCalls = 0;
+
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          data: {
+            rateLimit: { remaining: 4999, resetAt: "2026-12-10T00:00:00Z" },
+            t0: {
+              pullRequest: {
+                state: "MERGED",
+                isDraft: false,
+                updatedAt: "2026-12-09T19:00:00.000Z",
+                mergedAt: "2026-12-09T19:00:00.000Z",
+                closedAt: "2026-12-09T19:00:00.000Z",
+                reviewDecision: "APPROVED",
+                headRefOid: "sha-merged",
+                comments: { totalCount: 1 },
+                reviews: { totalCount: 1 },
+                reviewThreads: { totalCount: 0 },
+                commits: {
+                  nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }],
+                },
+              },
+            },
+          },
+        }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    const ws = {
+      id: "ws_5156",
+      projectId: "prj_1",
+      projectDisplayName: "paseo-private-input",
+      projectRootPath: "/nonexistent/repo",
+      projectKind: "git" as const,
+      workspaceKind: "worktree" as const,
+      workspaceDirectory: "/nonexistent/wt",
+      name: "paseo-private-input",
+      title: "Add secret input tool to Paseo",
+      status: "done" as const,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-09T16:00:00.000Z",
+      lastUserMessageAt: "2026-12-09T17:00:00.000Z",
+      statusEnteredAt: "2026-12-09T17:05:00.000Z",
+      activityAt: "2026-12-09T17:05:00.000Z",
+      projectCustomIconRevision: null,
+      metadata: {
+        [STATE_META_KEY]: {
+          ...DEFAULT_SIDEBAR_STATE,
+          githubTarget: target,
+        },
+        [PR_META_KEY]: {
+          number: 5156,
+          url: target.url,
+          state: "OPEN",
+          isDraft: false,
+          isMerged: false,
+          checksState: null,
+          reviewDecision: null,
+          repoOwner: "getpaseo",
+          repoName: "plugins",
+          isManualOverride: true,
+        },
+      } as Record<string, unknown>,
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [{ ...ws, metadata: { ...ws.metadata } }],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            ws.metadata = { ...ws.metadata, ...patch };
+            workspaceListener?.({ kind: "upsert", workspace: { ...ws, metadata: { ...ws.metadata } } });
+          },
+          setPinned: async () => ({ pinnedAt: null }),
+        }),
+      },
+      agents: { list: async () => ({ entries: [] }) },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      new GitHubAuthStore(),
+      { paseoHome: "/nonexistent-paseo-home" },
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      githubToken: "ghp_test_token",
+      inactivitySettleDays: 0,
+    });
+
+    try {
+      await monitor.start();
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(fetchCalls).toBe(1);
+      const syncedPr = parseWorkspacePrValue(ws.metadata[PR_META_KEY]);
+      expect(syncedPr).toEqual({
+        number: 5156,
+        url: "https://github.com/getpaseo/plugins/pull/5156",
+        state: "MERGED",
+        isDraft: false,
+        isMerged: true,
+        checksState: "passed",
+        reviewDecision: "approved",
+        repoOwner: "getpaseo",
+        repoName: "plugins",
+        isManualOverride: true,
+        stateChangedAt: "2026-12-09T19:00:00.000Z",
+      });
+      const finalState = readSidebarState(ws.metadata);
+      expect(finalState.settled).toBe(true);
+      expect(finalState.settledReason).toBe("pr_merged");
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("polls manually linked open PRs until merged, settles them, and stops idle polling", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    const target = parseGitHubUrl("https://github.com/getpaseo/plugins/pull/5156")!;
+    let prState: "OPEN" | "MERGED" = "OPEN";
+    let fetchCalls = 0;
+
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      const merged = prState === "MERGED";
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          data: {
+            rateLimit: { remaining: 4999, resetAt: "2026-12-10T00:00:00Z" },
+            t0: {
+              pullRequest: {
+                state: prState,
+                isDraft: false,
+                updatedAt: merged ? "2026-12-09T19:00:00.000Z" : "2026-12-09T18:00:00.000Z",
+                mergedAt: merged ? "2026-12-09T19:00:00.000Z" : null,
+                closedAt: merged ? "2026-12-09T19:00:00.000Z" : null,
+                reviewDecision: merged ? "APPROVED" : "REVIEW_REQUIRED",
+                headRefOid: "sha-1",
+                comments: { totalCount: 0 },
+                reviews: { totalCount: merged ? 1 : 0 },
+                reviewThreads: { totalCount: 0 },
+                commits: {
+                  nodes: [
+                    { commit: { statusCheckRollup: { state: merged ? "SUCCESS" : "PENDING" } } },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    const ws = {
+      id: "ws_live_manual",
+      projectId: "prj_1",
+      projectDisplayName: "demo",
+      projectRootPath: "/nonexistent/repo",
+      projectKind: "git" as const,
+      workspaceKind: "worktree" as const,
+      workspaceDirectory: "/nonexistent/wt",
+      name: "demo",
+      title: "Demo",
+      status: "done" as const,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-09T16:00:00.000Z",
+      lastUserMessageAt: "2026-12-09T17:00:00.000Z",
+      statusEnteredAt: "2026-12-09T17:05:00.000Z",
+      activityAt: "2026-12-09T17:05:00.000Z",
+      projectCustomIconRevision: null,
+      metadata: {} as Record<string, unknown>,
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [{ ...ws, metadata: { ...ws.metadata } }],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            ws.metadata = { ...ws.metadata, ...patch };
+            workspaceListener?.({ kind: "upsert", workspace: { ...ws, metadata: { ...ws.metadata } } });
+          },
+          setPinned: async () => ({ pinnedAt: null }),
+        }),
+      },
+      agents: { list: async () => ({ entries: [] }) },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      new GitHubAuthStore(),
+      { paseoHome: "/nonexistent-paseo-home" },
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      githubToken: "ghp_test_token",
+      pollIntervalSeconds: 60,
+      inactivitySettleDays: 0,
+    });
+
+    try {
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fetchCalls).toBe(0);
+
+      // User manually links PR #5156 while it is still OPEN
+      ws.metadata = {
+        ...ws.metadata,
+        [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, githubTarget: target },
+        [PR_META_KEY]: {
+          number: 5156,
+          url: target.url,
+          state: "OPEN",
+          isDraft: false,
+          isMerged: false,
+          checksState: null,
+          reviewDecision: null,
+          repoOwner: "getpaseo",
+          repoName: "plugins",
+          isManualOverride: true,
+        },
+      };
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws, metadata: { ...ws.metadata } } });
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(fetchCalls).toBe(1);
+      expect(parseWorkspacePrValue(ws.metadata[PR_META_KEY])).toMatchObject({
+        state: "OPEN",
+        isMerged: false,
+        checksState: "running",
+        reviewDecision: "pending",
+      });
+      expect(readSidebarState(ws.metadata).settled).toBe(false);
+
+      // PR merges on GitHub; next 60s poll detects merge, updates PR pill, and settles workspace
+      prState = "MERGED";
+      await vi.advanceTimersByTimeAsync(60_500);
+
+      expect(fetchCalls).toBe(2);
+      expect(parseWorkspacePrValue(ws.metadata[PR_META_KEY])).toMatchObject({
+        state: "MERGED",
+        isMerged: true,
+        checksState: "passed",
+        reviewDecision: "approved",
+        stateChangedAt: "2026-12-09T19:00:00.000Z",
+      });
+      expect(readSidebarState(ws.metadata)).toMatchObject({
+        settled: true,
+        settledReason: "pr_merged",
+      });
+
+      // Zero idle polling once settled and merged
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(fetchCalls).toBe(2);
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("updates manually linked PR metadata when a GitHub-snoozed PR merges and clears stale PR when switching to an issue", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    const prTarget = parseGitHubUrl("https://github.com/getpaseo/plugins/pull/5156")!;
+    const issueTarget = parseGitHubUrl("https://github.com/getpaseo/plugins/issues/99")!;
+    const queries: string[] = [];
+
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : { query: "" };
+      const query = String(body.query ?? "");
+      queries.push(query);
+
+      if (query.includes("viewer { login }")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: async () => ({
+            data: {
+              viewer: { login: "benthecarman" },
+              rateLimit: { remaining: 4999, resetAt: "2026-12-10T00:00:00Z" },
+            },
+          }),
+        } as unknown as Response;
+      }
+
+      if (query.includes("t0:")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: async () => ({
+            data: {
+              rateLimit: { remaining: 4999, resetAt: "2026-12-10T00:00:00Z" },
+              t0: {
+                pullRequest: {
+                  state: "MERGED",
+                  isDraft: false,
+                  updatedAt: "2026-12-09T19:00:00.000Z",
+                  mergedAt: "2026-12-09T19:00:00.000Z",
+                  closedAt: "2026-12-09T19:00:00.000Z",
+                  reviewDecision: "APPROVED",
+                  headRefOid: "sha-1",
+                  comments: { totalCount: 0 },
+                  reviews: { totalCount: 1 },
+                  reviewThreads: { totalCount: 0 },
+                  commits: {
+                    nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }],
+                  },
+                },
+              },
+            },
+          }),
+        } as unknown as Response;
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          data: {
+            rateLimit: { remaining: 4999, resetAt: "2026-12-10T00:00:00Z" },
+            repository: {
+              pullRequest: {
+                state: "MERGED",
+                isDraft: false,
+                updatedAt: "2026-12-09T19:00:00.000Z",
+                mergedAt: "2026-12-09T19:00:00.000Z",
+                closedAt: "2026-12-09T19:00:00.000Z",
+                headRefOid: "sha-1",
+                headRefName: "feat/x",
+                baseRefName: "main",
+                reviewDecision: "APPROVED",
+                commits: {
+                  nodes: [
+                    {
+                      url: "https://github.com/getpaseo/plugins/pull/5156/commits/sha-1",
+                      commit: {
+                        oid: "sha-1",
+                        committedDate: "2026-12-09T17:00:00.000Z",
+                        author: { email: "ben@example.com", user: { __typename: "User", login: "benthecarman" } },
+                        statusCheckRollup: { state: "SUCCESS" },
+                      },
+                    },
+                  ],
+                },
+                comments: { nodes: [] },
+                reviews: { nodes: [] },
+                reviewThreads: { nodes: [] },
+              },
+            },
+          },
+        }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    const ws = {
+      id: "ws_snoozed_manual",
+      projectId: "prj_1",
+      projectDisplayName: "demo",
+      projectRootPath: "/nonexistent/repo",
+      projectKind: "git" as const,
+      workspaceKind: "worktree" as const,
+      workspaceDirectory: "/nonexistent/wt",
+      name: "demo",
+      title: "Demo",
+      status: "done" as const,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-09T16:00:00.000Z",
+      lastUserMessageAt: "2026-12-09T17:00:00.000Z",
+      statusEnteredAt: "2026-12-09T17:05:00.000Z",
+      activityAt: "2026-12-09T17:05:00.000Z",
+      projectCustomIconRevision: null,
+      metadata: {
+        [STATE_META_KEY]: {
+          ...DEFAULT_SIDEBAR_STATE,
+          autoSettleDisabled: true,
+          githubTarget: prTarget,
+        },
+        [PR_META_KEY]: {
+          number: 5156,
+          url: prTarget.url,
+          state: "OPEN",
+          isDraft: false,
+          isMerged: false,
+          checksState: null,
+          reviewDecision: null,
+          repoOwner: "getpaseo",
+          repoName: "plugins",
+          isManualOverride: true,
+        },
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: "2026-12-09T18:00:00.000Z",
+          snoozedUntil: null,
+          github: {
+            target: prTarget,
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline: {
+              capturedAt: "2026-12-09T18:00:00.000Z",
+              prState: "OPEN",
+              updatedAt: "2026-12-09T18:00:00.000Z",
+              headSha: "sha-1",
+              lastCommentAt: "2026-12-09T18:00:00.000Z",
+              lastReviewAt: "2026-12-09T18:00:00.000Z",
+              checksState: null,
+            },
+            status: "watching",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        },
+      } as Record<string, unknown>,
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [{ ...ws, metadata: { ...ws.metadata } }],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            ws.metadata = { ...ws.metadata, ...patch };
+            workspaceListener?.({ kind: "upsert", workspace: { ...ws, metadata: { ...ws.metadata } } });
+          },
+          setPinned: async () => ({ pinnedAt: null }),
+        }),
+      },
+      agents: { list: async () => ({ entries: [] }) },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      new GitHubAuthStore(),
+      { paseoHome: "/nonexistent-paseo-home" },
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      githubToken: "ghp_test_token",
+      pollIntervalSeconds: 60,
+      inactivitySettleDays: 0,
+    });
+
+    try {
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(60_500);
+
+      // Should have deduplicated PR #5156 into a single alias `t0` (never `t1`)
+      const probeQuery = queries.find((q) => q.includes("t0:"));
+      expect(probeQuery).toBeDefined();
+      expect(probeQuery).not.toContain("t1:");
+
+      // With autoSettleDisabled: true, wakes on merge AND updates manual PR summary to MERGED
+      expect(readWorkspaceSnooze(ws.metadata)).toBeNull();
+      expect(readSidebarState(ws.metadata).woke?.summary).toBe("PR #5156 merged");
+      expect(parseWorkspacePrValue(ws.metadata[PR_META_KEY])).toMatchObject({
+        state: "MERGED",
+        isMerged: true,
+        checksState: "passed",
+        reviewDecision: "approved",
+      });
+
+      // Switching manual target from PR to an Issue clears the stale PR_META_KEY
+      ws.metadata = {
+        ...ws.metadata,
+        [STATE_META_KEY]: {
+          ...readSidebarState(ws.metadata),
+          githubTarget: issueTarget,
+        },
+      };
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws, metadata: { ...ws.metadata } } });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(ws.metadata[PR_META_KEY]).toBeNull();
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
     }
   });
 });

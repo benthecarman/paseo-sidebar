@@ -66,7 +66,11 @@ export function evaluateAutoSettleCandidate(input: {
   }
 
   const resumedAtMs = Math.max(parseMs(state.unsettledAt), parseMs(workspace.lastPromptAt));
-  const prEventMs = Math.max(parseMs(workspace.prRefreshedAt), parseMs(workspace.activityAt));
+  const prStateChangedAtMs = parseMs(pr?.stateChangedAt);
+  const prEventMs =
+    pr?.isManualOverride && prStateChangedAtMs > 0
+      ? prStateChangedAtMs
+      : Math.max(prStateChangedAtMs, parseMs(workspace.prRefreshedAt), parseMs(workspace.activityAt));
 
   // 1. PR merged
   if (settings.settleOnPrMerged && pr?.isMerged) {

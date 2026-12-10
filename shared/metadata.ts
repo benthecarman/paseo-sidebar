@@ -124,6 +124,7 @@ export interface WorkspacePrSummary {
   repoOwner: string | null;
   repoName: string | null;
   isManualOverride: boolean;
+  stateChangedAt?: string | null;
 }
 
 const VALID_WOKE_REASONS = new Set<WokeReason>([
@@ -413,6 +414,7 @@ export function parseWorkspacePrValue(raw: unknown): WorkspacePrSummary | null {
   const reviewDecision = obj.reviewDecision === undefined ? null : obj.reviewDecision;
   const repoOwner = nullableString(obj.repoOwner);
   const repoName = nullableString(obj.repoName);
+  const stateChangedAt = nullableString(obj.stateChangedAt);
 
   if (
     typeof obj.number === "number" &&
@@ -428,7 +430,8 @@ export function parseWorkspacePrValue(raw: unknown): WorkspacePrSummary | null {
     (reviewDecision === null ||
       VALID_REVIEW_DECISIONS.has(reviewDecision as "approved" | "changes_requested" | "pending")) &&
     repoOwner !== undefined &&
-    repoName !== undefined
+    repoName !== undefined &&
+    stateChangedAt !== undefined
   ) {
     result = {
       number: obj.number,
@@ -441,6 +444,7 @@ export function parseWorkspacePrValue(raw: unknown): WorkspacePrSummary | null {
       repoOwner,
       repoName,
       isManualOverride,
+      stateChangedAt,
     };
   }
   prParseCache.set(obj, result);
@@ -513,7 +517,8 @@ export function prSummariesEqual(
     a.reviewDecision === b.reviewDecision &&
     a.repoOwner === b.repoOwner &&
     a.repoName === b.repoName &&
-    a.isManualOverride === b.isManualOverride
+    a.isManualOverride === b.isManualOverride &&
+    (a.stateChangedAt ?? null) === (b.stateChangedAt ?? null)
   );
 }
 
