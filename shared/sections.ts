@@ -1,7 +1,6 @@
 import type { PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
 import {
   readSidebarState,
-  readWorkspaceProjectIcon,
   readWorkspaceSnooze,
   type WorkspaceSidebarState,
   type WorkspaceSnooze,
@@ -31,7 +30,7 @@ export function shouldRecedeWorkspace(input: {
   if (input.isSelected || input.indicator === "needs_input" || input.indicator === "failed") {
     return false;
   }
-  if (input.indicator === "running") {
+  if (input.indicator === "running" || input.indicator === "waiting") {
     return true;
   }
   if (input.indicator === "attention") {
@@ -72,6 +71,7 @@ export function isSettledWorkspaceResumed(input: {
   if (!input.state.settled || input.state.hidden) return false;
   if (
     input.indicator === "running" ||
+    input.indicator === "waiting" ||
     input.indicator === "needs_input" ||
     input.indicator === "failed"
   ) {
@@ -263,7 +263,6 @@ export function classifyWorkspaces(
 export type SidebarGroupKey =
   | SidebarSection
   | "timed_snooze"
-  | "icon_carrier"
   | "title_error";
 
 interface CachedClassification {
@@ -325,7 +324,7 @@ function compareCachedInSameSection(a: CachedClassification, b: CachedClassifica
 
 /**
  * Builds a single-pass `useWorkspaces({ where, orderBy, groupBy })` query that classifies,
- * sorts, and tags auxiliary groups (`timed_snooze`, `icon_carrier`, `title_error`) synchronously
+ * sorts, and tags auxiliary groups (`timed_snooze`, `title_error`) synchronously
  * inside Paseo's collection projection in one pass, memoizing per-snapshot metadata & parsed
  * timestamps in a WeakMap so unchanged snapshots stay O(1).
  */
@@ -371,14 +370,12 @@ export function createSidebarWorkspaceQuery(options: {
       section === "snoozed" &&
       Number.isFinite(snoozedUntilMs) &&
       snoozedUntilMs > options.nowMs;
-    const isIconCarrier = readWorkspaceProjectIcon(snapshot.metadata) !== null;
     const isTitleError = state.regenerateTitleError !== null;
 
     let groupKeys: SidebarGroupKey | readonly SidebarGroupKey[] = section;
-    if (isFutureTimedSnooze || isIconCarrier || isTitleError) {
+    if (isFutureTimedSnooze || isTitleError) {
       const keys: SidebarGroupKey[] = [section];
       if (isFutureTimedSnooze) keys.push("timed_snooze");
-      if (isIconCarrier) keys.push("icon_carrier");
       if (isTitleError) keys.push("title_error");
       groupKeys = keys;
     }

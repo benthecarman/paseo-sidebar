@@ -6,6 +6,7 @@ import { runningStatusColor } from "../shared/colors";
 import type { WorkspacePrSummary } from "../shared/metadata";
 import { shouldRecedeWorkspace } from "../shared/sections";
 import type { CardDisplaySettings } from "../shared/settings";
+import { resolveSidebarTypography } from "../shared/typography";
 import {
   checksMeta,
   prIconAndColor,
@@ -99,13 +100,15 @@ export function CardDisplayPreview({
   readonly theme: PluginTheme;
 }) {
   const { colors } = theme;
+  const typography = resolveSidebarTypography(theme.fontSize);
 
   return (
     <View style={{ gap: 6 }}>
       <Text
         style={{
           color: colors.foregroundMuted,
-          fontSize: 11,
+          fontSize: typography.captionSize,
+          lineHeight: typography.captionLineHeight,
           fontWeight: "600",
           letterSpacing: 0.4,
           textTransform: "uppercase",
@@ -134,15 +137,20 @@ export function CardDisplayPreview({
               isWoke: false,
               isSelected: false,
             });
-          const rowOpacity = shouldRecede && sample.indicator === "running" ? 0.7 : 1;
+          const rowOpacity =
+            shouldRecede && (sample.indicator === "running" || sample.indicator === "waiting")
+              ? 0.7
+              : 1;
           const dotColor = statusDotColor(sample.indicator, false, colors);
 
           const statusBadge = cardDisplay.showStatusBadge
             ? sample.indicator === "running"
               ? { label: "Working", color: runningStatusColor(colors), showDuration: true }
-              : sample.indicator === "attention"
-                ? { label: "Done", color: colors.statusSuccess, showDuration: false }
-                : null
+              : sample.indicator === "waiting"
+                ? { label: "Waiting", color: runningStatusColor(colors), showDuration: true }
+                : sample.indicator === "attention"
+                  ? { label: "Done", color: colors.statusSuccess, showDuration: false }
+                  : null
             : null;
           const visibleDiffStat = cardDisplay.showDiffStat ? (sample.diffStat ?? null) : null;
           const ageLabel = cardDisplay.showRelativeAge ? (sample.relativeAgeLabel ?? null) : null;
@@ -154,7 +162,14 @@ export function CardDisplayPreview({
             metaNodes.push({
               key: "project",
               node: (
-                <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: colors.foregroundMuted,
+                    fontSize: typography.metaSize,
+                    lineHeight: typography.metaLineHeight,
+                  }}
+                >
                   {sample.projectDisplayName}
                 </Text>
               ),
@@ -168,7 +183,12 @@ export function CardDisplayPreview({
                 <View style={rowLayoutStyles.metaItem}>
                   <Text
                     numberOfLines={1}
-                    style={{ color: statusBadge.color, fontSize: 11.5, lineHeight: 16, fontWeight: "500" }}
+                    style={{
+                      color: statusBadge.color,
+                      fontSize: typography.metaSize,
+                      lineHeight: typography.metaLineHeight,
+                      fontWeight: "500",
+                    }}
                   >
                     {statusBadge.label}
                   </Text>
@@ -177,7 +197,12 @@ export function CardDisplayPreview({
                   sample.workingDurationLabel ? (
                     <Text
                       numberOfLines={1}
-                      style={{ color: statusBadge.color, fontSize: 11.5, lineHeight: 16, fontWeight: "500" }}
+                      style={{
+                        color: statusBadge.color,
+                        fontSize: typography.metaSize,
+                        lineHeight: typography.metaLineHeight,
+                        fontWeight: "500",
+                      }}
                     >
                       {sample.workingDurationLabel}
                     </Text>
@@ -200,8 +225,8 @@ export function CardDisplayPreview({
                     ellipsizeMode="tail"
                     style={{
                       color: colors.foregroundMuted,
-                      fontSize: 11.5,
-                      lineHeight: 16,
+                      fontSize: typography.metaSize,
+                      lineHeight: typography.metaLineHeight,
                       flexShrink: 1,
                       minWidth: 0,
                     }}
@@ -221,7 +246,14 @@ export function CardDisplayPreview({
               node: (
                 <View style={rowLayoutStyles.metaItem}>
                   <Icon name={prVisual.icon} size={12} color={prVisual.color} />
-                  <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: typography.metaSize,
+                      lineHeight: typography.metaLineHeight,
+                    }}
+                  >
                     #{sample.pr.number}
                   </Text>
                   {checks ? <Icon name={checks.icon} size={11} color={checks.color} /> : null}
@@ -237,7 +269,14 @@ export function CardDisplayPreview({
             metaNodes.push({
               key: "host",
               node: (
-                <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: colors.foregroundMuted,
+                    fontSize: typography.metaSize,
+                    lineHeight: typography.metaLineHeight,
+                  }}
+                >
                   {sample.hostLabel}
                 </Text>
               ),
@@ -248,7 +287,14 @@ export function CardDisplayPreview({
             metaNodes.push({
               key: "age",
               node: (
-                <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: colors.foregroundMuted,
+                    fontSize: typography.metaSize,
+                    lineHeight: typography.metaLineHeight,
+                  }}
+                >
                   {ageLabel}
                 </Text>
               ),
@@ -257,7 +303,11 @@ export function CardDisplayPreview({
 
           const hasLeadingVisual = cardDisplay.showProjectIcon || dotColor !== null;
           const isSingleLine = metaNodes.length === 0;
-          const leadingWidthOffset = cardDisplay.showProjectIcon ? 26 : dotColor !== null ? 16 : 0;
+          const leadingWidthOffset = cardDisplay.showProjectIcon
+            ? typography.rowIconSize + 8
+            : dotColor !== null
+              ? 16
+              : 0;
 
           return (
             <View
@@ -274,12 +324,17 @@ export function CardDisplayPreview({
                 <View style={rowLayoutStyles.titlePressArea}>
                   {hasLeadingVisual ? (
                     cardDisplay.showProjectIcon ? (
-                      <View style={rowLayoutStyles.projectIconSlot}>
+                      <View
+                        style={[
+                          rowLayoutStyles.projectIconSlot,
+                          { width: typography.rowIconSize, height: typography.rowIconSize },
+                        ]}
+                      >
                         <View
                           style={{
-                            width: 18,
-                            height: 18,
-                            borderRadius: 4,
+                            width: typography.rowIconSize,
+                            height: typography.rowIconSize,
+                            borderRadius: Math.round(typography.rowIconSize * 0.25),
                             alignItems: "center",
                             justifyContent: "center",
                             overflow: "hidden",
@@ -289,15 +344,19 @@ export function CardDisplayPreview({
                           }}
                         >
                           {sample.usePaseoIcon ? (
-                            <Icon icon={{ svg: PASEO_FAVICON_SVG }} size={16} color={colors.foreground} />
+                            <Icon
+                              icon={{ svg: PASEO_FAVICON_SVG }}
+                              size={Math.max(14, typography.rowIconSize - 2)}
+                              color={colors.foreground}
+                            />
                           ) : (
                             <Text
                               numberOfLines={1}
                               style={{
                                 color: colors.foregroundMuted,
-                                fontSize: 9,
+                                fontSize: Math.max(9, Math.round(typography.rowIconSize * 0.5)),
                                 fontWeight: "700",
-                                lineHeight: 11,
+                                lineHeight: Math.max(11, Math.round(typography.rowIconSize * 0.62)),
                               }}
                             >
                               {projectInitials(sample.projectDisplayName)}
@@ -338,8 +397,8 @@ export function CardDisplayPreview({
                     numberOfLines={1}
                     style={{
                       color: colors.foreground,
-                      fontSize: 13.5,
-                      lineHeight: 20,
+                      fontSize: typography.titleSize,
+                      lineHeight: typography.titleLineHeight,
                       fontWeight: sample.indicator === "attention" ? "500" : "400",
                       opacity: shouldRecede ? 0.76 : 1,
                       flex: 1,
@@ -353,15 +412,34 @@ export function CardDisplayPreview({
                 <View style={rowLayoutStyles.trailingMeta}>
                   {visibleDiffStat ? (
                     <View style={rowLayoutStyles.diffStat}>
-                      <Text style={{ color: colors.statusSuccess, fontSize: 11.5, lineHeight: 16 }}>
+                      <Text
+                        style={{
+                          color: colors.statusSuccess,
+                          fontSize: typography.metaSize,
+                          lineHeight: typography.metaLineHeight,
+                        }}
+                      >
                         +{visibleDiffStat.additions}
                       </Text>
-                      <Text style={{ color: colors.statusDanger, fontSize: 11.5, lineHeight: 16 }}>
+                      <Text
+                        style={{
+                          color: colors.statusDanger,
+                          fontSize: typography.metaSize,
+                          lineHeight: typography.metaLineHeight,
+                        }}
+                      >
                         -{visibleDiffStat.deletions}
                       </Text>
                     </View>
                   ) : showAgeOnTitleLine && ageLabel ? (
-                    <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: colors.foregroundMuted,
+                        fontSize: typography.captionSize,
+                        lineHeight: typography.metaLineHeight,
+                      }}
+                    >
                       {ageLabel}
                     </Text>
                   ) : null}
@@ -376,8 +454,8 @@ export function CardDisplayPreview({
                         <Text
                           style={{
                             color: colors.foregroundMuted,
-                            fontSize: 11.5,
-                            lineHeight: 16,
+                            fontSize: typography.metaSize,
+                            lineHeight: typography.metaLineHeight,
                             opacity: 0.6,
                           }}
                         >

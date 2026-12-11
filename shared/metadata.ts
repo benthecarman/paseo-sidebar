@@ -1,10 +1,11 @@
 import { z } from "zod";
 import { parseGitHubUrl } from "./github-url";
-import { isSafeHttpsUrl, isSafeRasterDataUri, isSafeSvgMarkup } from "./safe-content";
+import { isSafeHttpsUrl } from "./safe-content";
 
 export const STATE_META_KEY = "paseo-sidebar.state";
 export const SNOOZE_META_KEY = "paseo-sidebar.snooze";
 export const PR_META_KEY = "paseo-sidebar.pr";
+/** Legacy icon cache key from pre-0.21 versions; cleared automatically on startup. */
 export const ICON_META_KEY = "paseo-sidebar.icon";
 
 export interface GitHubTarget {
@@ -263,7 +264,6 @@ function parseWokeInfoFast(raw: unknown): WokeInfo | null {
 const stateParseCache = new WeakMap<object, WorkspaceSidebarState>();
 const snoozeParseCache = new WeakMap<object, WorkspaceSnooze | null>();
 const prParseCache = new WeakMap<object, WorkspacePrSummary | null>();
-const iconParseCache = new WeakMap<object, ProjectIconPayload | null>();
 
 export function parseSidebarStateValue(raw: unknown): WorkspaceSidebarState {
   const obj = asRecord(raw);
@@ -455,50 +455,6 @@ export function readWorkspacePr(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): WorkspacePrSummary | null {
   return parseWorkspacePrValue(metadata?.[PR_META_KEY]);
-}
-
-export type ProjectIconPayload =
-  | { kind: "svg"; rev: string; svg: string }
-  | { kind: "image"; rev: string; dataUri: string };
-
-export function parseWorkspaceProjectIconValue(raw: unknown): ProjectIconPayload | null {
-  const obj = asRecord(raw);
-  if (!obj) return null;
-  if (iconParseCache.has(obj)) return iconParseCache.get(obj) ?? null;
-
-  let result: ProjectIconPayload | null = null;
-  if (
-    obj.kind === "svg" &&
-    typeof obj.rev === "string" &&
-    typeof obj.svg === "string" &&
-    isSafeSvgMarkup(obj.svg)
-  ) {
-    result = { kind: "svg", rev: obj.rev, svg: obj.svg };
-  } else if (
-    obj.kind === "image" &&
-    typeof obj.rev === "string" &&
-    typeof obj.dataUri === "string" &&
-    isSafeRasterDataUri(obj.dataUri)
-  ) {
-    result = { kind: "image", rev: obj.rev, dataUri: obj.dataUri };
-  }
-  iconParseCache.set(obj, result);
-  return result;
-}
-
-export function readWorkspaceProjectIcon(
-  metadata: Readonly<Record<string, unknown>> | null | undefined,
-): ProjectIconPayload | null {
-  return parseWorkspaceProjectIconValue(metadata?.[ICON_META_KEY]);
-}
-
-export function projectIconsEqual(
-  a: ProjectIconPayload | null,
-  b: ProjectIconPayload | null,
-): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return a.kind === b.kind && a.rev === b.rev;
 }
 
 export function prSummariesEqual(

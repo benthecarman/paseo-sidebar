@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -23,11 +22,9 @@ import {
   ICON_META_KEY,
   parseSidebarStateValue,
   parseWorkspacePrValue,
-  parseWorkspaceProjectIconValue,
   PR_META_KEY,
   prSummariesEqual,
   readSidebarState,
-  readWorkspaceProjectIcon,
   readWorkspaceSnooze,
   SNOOZE_META_KEY,
   STATE_META_KEY,
@@ -57,6 +54,7 @@ import {
   resolveSnoozePresets,
   snoozeBadgeTickIntervalMs,
 } from "../shared/snooze";
+import { resolveSidebarTypography, sameThemeFontSizes } from "../shared/typography";
 import {
   computeAutoArchiveActivityAtMs,
   hasDisallowedIgnoredEntries,
@@ -94,8 +92,7 @@ import {
   deriveChecksState,
   normalizeRuntimePrSummary,
 } from "../server/pr-sync";
-import { ProjectIconStore } from "../server/project-icons";
-import { WorkspaceMonitor } from "../server/workspace-monitor";
+import { buildSnoozeWakeNotification, WorkspaceMonitor } from "../server/workspace-monitor";
 import {
   buildTextOnlyTitleAgentConfig,
   resolveTitleGenerationCandidates,
@@ -103,12 +100,7 @@ import {
   supportsEnforcedTextOnlyTitleGeneration,
   type ProviderSnapshotLike,
 } from "../server/title-generator";
-import {
-  isSafeHttpsUrl,
-  isSafeRasterDataUri,
-  isSafeSvgMarkup,
-  normalizeAndValidateSvg,
-} from "../shared/safe-content";
+import { isSafeHttpsUrl } from "../shared/safe-content";
 import { reconcileWorkingHolds } from "../shared/working-hold";
 
 function makeWorkspace(
@@ -648,6 +640,17 @@ describe("Auto-settle guards & PR summary normalization", () => {
 
     expect(
       evaluateAutoSettleCandidate({
+        workspace: { id: "1", status: "waiting" },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: null,
+        pr: mergedPr,
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+      }).shouldSettle,
+    ).toBe(false);
+
+    expect(
+      evaluateAutoSettleCandidate({
         workspace: { id: "1", status: "done", prRefreshedAt: "2026-12-10T15:00:00.000Z" },
         state: DEFAULT_SIDEBAR_STATE,
         snooze: null,
@@ -721,134 +724,24 @@ describe("Auto-settle guards & PR summary normalization", () => {
   });
 });
 
-describe("ProjectIconStore", () => {
-  it("resolves automatic repo SVG icons and custom cached Paseo icons", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sidebar-icons-"));
-    try {
-      const repoDir = join(tempRoot, "repo");
-      await mkdir(join(repoDir, "public"), { recursive: true });
-      const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"></svg>';
-      await writeFile(join(repoDir, "public", "favicon.svg"), svgMarkup, "utf8");
+describe("Legacy project icon metadata cleanup & typography scaling", () => {
+  it("clears legacy cached paseo-sidebar.icon metadata on startup", async () => {
+    const metadataByWorkspace = new Map<string, Record<string, unknown>>([
+      ["ws_legacy", { [ICON_META_KEY]: { kind: "svg", rev: "old", svg: "<svg/>" } }],
+      ["ws_clean", {}],
+    ]);
+    const patches: Array<{ id: string; patch: Record<string, unknown> }> = [];
 
-      const paseoHome = join(tempRoot, "paseo-home");
-      await mkdir(join(paseoHome, "projects", "icons"), { recursive: true });
-      const customProjectId = "proj-custom";
-      const hash = createHash("sha256").update(customProjectId).digest("hex");
-      // Minimal valid 1x1 PNG bytes
-      const pngBytes = Buffer.from(
-        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489",
-        "hex",
-      );
-      await writeFile(join(paseoHome, "projects", "icons", `${hash}.bin`), pngBytes);
-
-      const store = new ProjectIconStore(paseoHome);
-      const autoIcon = await store.resolve({
-        projectId: "proj-auto",
-        rootPath: repoDir,
-        customIconRevision: null,
-      });
-      const customIcon = await store.resolve({
-        projectId: customProjectId,
-        rootPath: "/nonexistent",
-        customIconRevision: "rev-1",
-      });
-
-      expect(autoIcon?.kind).toBe("svg");
-      if (autoIcon?.kind === "svg") {
-        expect(autoIcon.svg).toBe(svgMarkup);
-        expect(autoIcon.rev.length).toBeGreaterThan(0);
-      }
-      expect(customIcon?.kind).toBe("image");
-      if (customIcon?.kind === "image") {
-        expect(customIcon.dataUri.startsWith("data:image/png;base64,")).toBe(true);
-      }
-    } finally {
-      await rm(tempRoot, { recursive: true, force: true });
-    }
-  });
-
-  it("re-resolves when custom icon files are added, replaced atomically, or removed without revision change", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sidebar-icon-updates-"));
-    try {
-      const repoDir = join(tempRoot, "repo");
-      await mkdir(join(repoDir, "public"), { recursive: true });
-      const repoSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>';
-      await writeFile(join(repoDir, "public", "favicon.svg"), repoSvg, "utf8");
-
-      const paseoHome = join(tempRoot, "paseo-home");
-      const iconsDir = join(paseoHome, "projects", "icons");
-      await mkdir(iconsDir, { recursive: true });
-      const projectId = "proj-live";
-      const hash = createHash("sha256").update(projectId).digest("hex");
-      const iconPath = join(iconsDir, `${hash}.bin`);
-
-      const store = new ProjectIconStore(paseoHome);
-
-      // Starts with auto-discovered repo SVG.
-      const initial = await store.resolve({ projectId, rootPath: repoDir, customIconRevision: null });
-      expect(initial?.kind).toBe("svg");
-
-      // Custom icon written on disk overrides auto icon even if customIconRevision is still null.
-      const customSvgA = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>';
-      await writeFile(iconPath, customSvgA, "utf8");
-      const withCustomA = await store.resolve({ projectId, rootPath: repoDir, customIconRevision: null });
-      expect(withCustomA?.kind).toBe("svg");
-      expect(withCustomA?.kind === "svg" && withCustomA.svg).toBe(customSvgA);
-
-      // Atomic replace (same length, different content, new inode) updates immediately.
-      const customSvgB = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="7" cy="7" r="5"/></svg>';
-      const tmpPath = join(iconsDir, `${hash}.tmp`);
-      await writeFile(tmpPath, customSvgB, "utf8");
-      await rename(tmpPath, iconPath);
-      const withCustomB = await store.resolve({ projectId, rootPath: repoDir, customIconRevision: null });
-      expect(withCustomB?.kind).toBe("svg");
-      expect(withCustomB?.kind === "svg" && withCustomB.svg).toBe(customSvgB);
-      expect(withCustomB?.rev).not.toBe(withCustomA?.rev);
-
-      // Removing the custom icon falls back cleanly to the repo SVG.
-      await unlink(iconPath);
-      const reverted = await store.resolve({ projectId, rootPath: repoDir, customIconRevision: null });
-      expect(reverted?.kind).toBe("svg");
-      expect(reverted?.kind === "svg" && reverted.svg).toBe(repoSvg);
-
-      // Updating the repo SVG is picked up after invalidation.
-      const repoSvg2 = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0h16v16H0z"/></svg>';
-      await writeFile(join(repoDir, "public", "favicon.svg"), repoSvg2, "utf8");
-      store.invalidate(projectId);
-      const refreshedAuto = await store.resolve({ projectId, rootPath: repoDir, customIconRevision: null });
-      expect(refreshedAuto?.kind).toBe("svg");
-      expect(refreshedAuto?.kind === "svg" && refreshedAuto.svg).toBe(repoSvg2);
-    } finally {
-      await rm(tempRoot, { recursive: true, force: true });
-    }
-  });
-
-  it("WorkspaceMonitor syncs project icon updates automatically via project.update", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sidebar-monitor-icons-"));
-    const paseoHome = join(tempRoot, "paseo-home");
-    const iconsDir = join(paseoHome, "projects", "icons");
-    const repoDir = join(tempRoot, "repo");
-    await mkdir(iconsDir, { recursive: true });
-    await mkdir(repoDir, { recursive: true });
-
-    const projectId = "prj_live_icon";
-    const hash = createHash("sha256").update(projectId).digest("hex");
-    const iconPath = join(iconsDir, `${hash}.bin`);
-
-    const metadataByWorkspace = new Map<string, Record<string, unknown>>([["ws_1", {}]]);
-    let projectListener: ((update: unknown) => void) | null = null;
-    let workspaceListener: ((update: unknown) => void) | null = null;
-
-    const makeWorkspace = () => ({
-      id: "ws_1",
-      projectId,
+    const makeWs = (id: string) => ({
+      id,
+      projectId: "prj_1",
       projectDisplayName: "demo",
-      projectRootPath: repoDir,
+      projectRootPath: "/tmp/demo",
       projectKind: "git" as const,
       workspaceKind: "worktree" as const,
-      workspaceDirectory: repoDir,
-      name: "demo-ws",
-      title: "Demo",
+      workspaceDirectory: "/tmp/demo",
+      name: id,
+      title: id,
       status: "done" as const,
       background: false,
       archivingAt: null,
@@ -858,120 +751,92 @@ describe("ProjectIconStore", () => {
       statusEnteredAt: new Date().toISOString(),
       activityAt: new Date().toISOString(),
       projectCustomIconRevision: null,
-      metadata: metadataByWorkspace.get("ws_1") ?? {},
+      metadata: metadataByWorkspace.get(id) ?? {},
     });
 
     const fakePaseo = {
       workspaces: {
-        subscribe: (cb: (update: unknown) => void) => {
-          workspaceListener = cb;
-          return () => {
-            workspaceListener = null;
-          };
-        },
+        subscribe: () => () => {},
         list: async () => ({
-          entries: [makeWorkspace()],
+          entries: [makeWs("ws_legacy"), makeWs("ws_clean")],
           subscription: { release: async () => {} },
         }),
         ref: (id: string) => ({
           setMetadata: async (patch: Record<string, unknown>) => {
-            const next = { ...(metadataByWorkspace.get(id) ?? {}), ...patch };
-            metadataByWorkspace.set(id, next);
-            workspaceListener?.({ kind: "upsert", workspace: makeWorkspace() });
+            patches.push({ id, patch });
+            metadataByWorkspace.set(id, { ...(metadataByWorkspace.get(id) ?? {}), ...patch });
           },
         }),
       },
-      agents: {
-        list: async () => ({ entries: [] }),
-      },
-      projects: {
-        list: async () => ({
-          projects: [
-            {
-              projectId,
-              projectDisplayName: "demo",
-              projectRootPath: repoDir,
-              projectKind: "git" as const,
-              projectCustomIconRevision: null,
-            },
-          ],
-        }),
-        subscribe: (cb: (update: unknown) => void) => {
-          projectListener = cb;
-          return () => {
-            projectListener = null;
-          };
-        },
-      },
+      agents: { list: async () => ({ entries: [] }) },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
     };
 
     const monitor = new WorkspaceMonitor(
       fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
       new GitHubAuthStore(),
-      { paseoHome },
     );
 
     try {
       await monitor.start();
       await new Promise((r) => setTimeout(r, 20));
-      expect(readWorkspaceProjectIcon(metadataByWorkspace.get("ws_1"))).toBeNull();
-
-      // Simulate Paseo saving a custom icon and emitting project.update.
-      const svgV1 = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5"/></svg>';
-      await writeFile(iconPath, svgV1, "utf8");
-      projectListener?.({
-        kind: "upsert",
-        project: {
-          projectId,
-          projectDisplayName: "demo",
-          projectRootPath: repoDir,
-          projectKind: "git",
-          projectCustomIconRevision: "rev-1",
-        },
-      });
-      await new Promise((r) => setTimeout(r, 30));
-      const iconAfterV1 = readWorkspaceProjectIcon(metadataByWorkspace.get("ws_1"));
-      expect(iconAfterV1?.kind).toBe("svg");
-      expect(iconAfterV1?.kind === "svg" && iconAfterV1.svg).toBe(svgV1);
-
-      // Simulate replacing the icon and emitting another project.update with a new revision.
-      const svgV2 = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12"/></svg>';
-      const tmpPath = join(iconsDir, `${hash}.tmp`);
-      await writeFile(tmpPath, svgV2, "utf8");
-      await rename(tmpPath, iconPath);
-      projectListener?.({
-        kind: "upsert",
-        project: {
-          projectId,
-          projectDisplayName: "demo",
-          projectRootPath: repoDir,
-          projectKind: "git",
-          projectCustomIconRevision: "rev-2",
-        },
-      });
-      await new Promise((r) => setTimeout(r, 30));
-      const iconAfterV2 = readWorkspaceProjectIcon(metadataByWorkspace.get("ws_1"));
-      expect(iconAfterV2?.kind).toBe("svg");
-      expect(iconAfterV2?.kind === "svg" && iconAfterV2.svg).toBe(svgV2);
-
-      // Simulate removing custom icon and emitting project.update with null revision.
-      await unlink(iconPath);
-      projectListener?.({
-        kind: "upsert",
-        project: {
-          projectId,
-          projectDisplayName: "demo",
-          projectRootPath: repoDir,
-          projectKind: "git",
-          projectCustomIconRevision: null,
-        },
-      });
-      await new Promise((r) => setTimeout(r, 30));
-      expect(readWorkspaceProjectIcon(metadataByWorkspace.get("ws_1"))).toBeNull();
+      expect(patches).toEqual([{ id: "ws_legacy", patch: { [ICON_META_KEY]: null } }]);
+      expect(metadataByWorkspace.get("ws_legacy")?.[ICON_META_KEY]).toBeNull();
     } finally {
       await monitor.stop();
-      await rm(tempRoot, { recursive: true, force: true });
     }
+  });
+
+  it("derives scaled sidebar typography from theme.fontSize with exact default fallbacks", () => {
+    const defaults = resolveSidebarTypography(undefined);
+    expect(defaults).toEqual({
+      titleSize: 13.5,
+      titleLineHeight: 20,
+      slimTitleSize: 13,
+      slimTitleLineHeight: 19,
+      metaSize: 11.5,
+      metaLineHeight: 16,
+      captionSize: 11,
+      captionLineHeight: 15,
+      bodySize: 12,
+      bodyLineHeight: 16,
+      inputSize: 13,
+      rowIconSize: 18,
+      slimIconSize: 16,
+    });
+
+    const large = resolveSidebarTypography({
+      sm: 14,
+      base: 16,
+      lg: 18,
+      xl: 20,
+      "2xl": 22,
+      "3xl": 24,
+      "4xl": 28,
+      content: 17,
+      code: 14,
+    });
+    expect(large.titleSize).toBe(15.5);
+    expect(large.metaSize).toBe(13.5);
+    expect(large.bodySize).toBe(14);
+    expect(large.rowIconSize).toBe(21);
+    expect(large.slimIconSize).toBe(18);
+
+    const a = {
+      sm: 12,
+      base: 14,
+      lg: 16,
+      xl: 18,
+      "2xl": 20,
+      "3xl": 22,
+      "4xl": 26,
+      content: 15,
+      code: 12,
+    };
+    expect(sameThemeFontSizes(a, { ...a })).toBe(true);
+    expect(sameThemeFontSizes(a, { ...a, base: 16 })).toBe(false);
+    expect(sameThemeFontSizes(undefined, undefined)).toBe(true);
+    expect(sameThemeFontSizes(undefined, a)).toBe(false);
   });
 });
 
@@ -998,13 +863,14 @@ describe("Working shelf exit-hold hysteresis", () => {
     expect(step5.heldKeys.has("w1")).toBe(false);
   });
 
-  it("releases immediately on needs_input or failed without waiting for hold", () => {
+  it("releases immediately on needs_input, failed, or waiting without waiting for hold", () => {
     const t0 = 200_000;
     const step1 = reconcileWorkingHolds(
       new Map(),
       [
         { key: "w1", indicator: "running" },
         { key: "w2", indicator: "running" },
+        { key: "w3", indicator: "running" },
       ],
       t0,
       3_500,
@@ -1014,6 +880,7 @@ describe("Working shelf exit-hold hysteresis", () => {
       [
         { key: "w1", indicator: "needs_input" },
         { key: "w2", indicator: "failed" },
+        { key: "w3", indicator: "waiting" },
       ],
       t0 + 100,
       3_500,
@@ -1152,10 +1019,12 @@ describe("Title regeneration provider selection & output cleanup", () => {
 });
 
 describe("Row recession & working duration formatting", () => {
-  it("recedes unselected working and read-done rows while keeping attention/input/failed/woke prominent", () => {
+  it("recedes unselected working, waiting, and read-done rows while keeping attention/input/failed/woke prominent", () => {
     expect(shouldRecedeWorkspace({ indicator: "running", isWoke: false, isSelected: false })).toBe(true);
     expect(shouldRecedeWorkspace({ indicator: "running", isWoke: true, isSelected: false })).toBe(true);
     expect(shouldRecedeWorkspace({ indicator: "running", isWoke: false, isSelected: true })).toBe(false);
+    expect(shouldRecedeWorkspace({ indicator: "waiting", isWoke: false, isSelected: false })).toBe(true);
+    expect(shouldRecedeWorkspace({ indicator: "waiting", isWoke: false, isSelected: true })).toBe(false);
     expect(shouldRecedeWorkspace({ indicator: "done", isWoke: false, isSelected: false })).toBe(true);
     expect(shouldRecedeWorkspace({ indicator: "done", isWoke: true, isSelected: false })).toBe(false);
     expect(shouldRecedeWorkspace({ indicator: "attention", isWoke: false, isSelected: false })).toBe(false);
@@ -1347,7 +1216,7 @@ describe("Single-pass sidebar collection queries & metadata caching", () => {
     expect(grouped.timed_snooze).toEqual(["snooze-sooner", "snooze-later"]);
   });
 
-  it("identifies icon carriers and title-error rows and caches parsed metadata by reference", () => {
+  it("identifies timed-snooze and title-error rows and caches parsed metadata by reference", () => {
     const rawState = { ...DEFAULT_SIDEBAR_STATE, regenerateTitleError: "Provider timeout" };
     const rawSnooze: WorkspaceSnooze = {
       mode: "time",
@@ -1355,12 +1224,10 @@ describe("Single-pass sidebar collection queries & metadata caching", () => {
       snoozedUntil: "2026-12-06T15:00:00.000Z",
       github: null,
     };
-    const rawIcon = { kind: "svg" as const, rev: "abc", svg: "<svg></svg>" };
     const ws = makeWorkspace("cached", {
       metadata: {
         [STATE_META_KEY]: rawState,
         [SNOOZE_META_KEY]: rawSnooze,
-        [ICON_META_KEY]: rawIcon,
       },
     });
     const plain = makeWorkspace("plain");
@@ -1369,23 +1236,20 @@ describe("Single-pass sidebar collection queries & metadata caching", () => {
       wakeOnAgentAttention: false,
     });
 
-    expect(query.groupBy(ws)).toEqual(["snoozed", "timed_snooze", "icon_carrier", "title_error"]);
+    expect(query.groupBy(ws)).toEqual(["snoozed", "timed_snooze", "title_error"]);
     expect(query.groupBy(plain)).toBe("active");
 
     expect(readSidebarState(ws.metadata)).toBe(readSidebarState(ws.metadata));
     expect(readWorkspaceSnooze(ws.metadata)).toBe(readWorkspaceSnooze(ws.metadata));
-    expect(readWorkspaceProjectIcon(ws.metadata)).toBe(readWorkspaceProjectIcon(ws.metadata));
 
     // Malformed metadata safely falls back to defaults / null without throwing
     const badMeta = {
       [STATE_META_KEY]: { settled: "yes" },
       [SNOOZE_META_KEY]: { mode: "bogus", snoozedAt: 123 },
       [PR_META_KEY]: { number: -5, url: 42 },
-      [ICON_META_KEY]: { kind: "gif", rev: "1" },
     };
     expect(readSidebarState(badMeta)).toEqual(DEFAULT_SIDEBAR_STATE);
     expect(readWorkspaceSnooze(badMeta)).toBeNull();
-    expect(readWorkspaceProjectIcon(badMeta)).toBeNull();
   });
 });
 
@@ -1415,10 +1279,18 @@ describe("Auto-unsettle when resuming a settled thread", () => {
       }),
     ).toBe("settled");
 
-    // Running settled workspace immediately returns to active
+    // Running or waiting settled workspace immediately returns to active
     expect(
       resolveWorkspaceSection({
         snapshot: { pinnedAt: null, indicator: "running", lastPromptAt: "2026-12-06T09:00:00.000Z" },
+        state: settledState,
+        snooze: null,
+        nowMs,
+      }),
+    ).toBe("active");
+    expect(
+      resolveWorkspaceSection({
+        snapshot: { pinnedAt: null, indicator: "waiting", lastPromptAt: "2026-12-06T09:00:00.000Z" },
         state: settledState,
         snooze: null,
         nowMs,
@@ -1627,37 +1499,8 @@ describe("GitHub PAT host scoping & origin checks", () => {
   });
 });
 
-describe("SVG, symlink, and URL content hardening", () => {
-  it("validates self-contained SVG markup and rejects scripts, handlers, entities, and external refs", () => {
-    const cleanWithXml =
-      '<?xml version="1.0" encoding="UTF-8"?>\n<!-- logo -->\n<svg viewBox="0 0 16 16"><defs><linearGradient id="g"/></defs><rect fill="url(#g)" width="16" height="16"/><use href="#g"/></svg>';
-    const normalized = normalizeAndValidateSvg(cleanWithXml);
-    expect(normalized?.startsWith("<svg")).toBe(true);
-    expect(isSafeSvgMarkup(normalized!)).toBe(true);
-
-    expect(isSafeSvgMarkup('<svg><script>alert(1)</script></svg>')).toBe(false);
-    expect(isSafeSvgMarkup('<svg onload="alert(1)"><circle r="4"/></svg>')).toBe(false);
-    expect(isSafeSvgMarkup('<svg><foreignObject><div/></foreignObject></svg>')).toBe(false);
-    expect(isSafeSvgMarkup('<svg><style>svg{background:url(https://evil.example)}</style></svg>')).toBe(false);
-    expect(isSafeSvgMarkup('<svg><use href="https://evil.example/a.svg#x"/></svg>')).toBe(false);
-    expect(
-      isSafeSvgMarkup(
-        '<svg xmlns:x="http://www.w3.org/1999/xlink"><use x:href="https://evil.example/a.svg#x"/></svg>',
-      ),
-    ).toBe(false);
-    expect(isSafeSvgMarkup('<svg><rect style="fill:\\75rl(https://evil.example/bg)"/></svg>')).toBe(
-      false,
-    );
-    expect(isSafeSvgMarkup('<svg><rect fill="url(https://evil.example/bg)"/></svg>')).toBe(false);
-    expect(isSafeSvgMarkup('<!DOCTYPE svg [<!ENTITY xxe "bad">]><svg/>')).toBe(false);
-    expect(isSafeSvgMarkup('<svg><a href="javascript:alert(1)"><rect/></a></svg>')).toBe(false);
-  });
-
-  it("rejects unsafe raster data URIs and non-HTTPS URLs in metadata parsers", () => {
-    expect(isSafeRasterDataUri("data:image/png;base64,iVBORw0KGgo=")).toBe(true);
-    expect(isSafeRasterDataUri("data:image/svg+xml;base64,PHN2Zz4=")).toBe(false);
-    expect(isSafeRasterDataUri("data:text/html;base64,PHNjcmlwdD4=")).toBe(false);
-
+describe("URL content hardening", () => {
+  it("rejects non-HTTPS URLs in metadata parsers", () => {
     expect(isSafeHttpsUrl("https://github.com/getpaseo/paseo/pull/1")).toBe(true);
     expect(isSafeHttpsUrl("http://github.com/getpaseo/paseo/pull/1")).toBe(false);
     expect(isSafeHttpsUrl("javascript:alert(1)")).toBe(false);
@@ -1669,20 +1512,6 @@ describe("SVG, symlink, and URL content hardening", () => {
         number: 1,
         url: "javascript:alert(1)",
         state: "OPEN",
-      }),
-    ).toBeNull();
-    expect(
-      parseWorkspaceProjectIconValue({
-        kind: "svg",
-        rev: "abc",
-        svg: "<svg><script>alert(1)</script></svg>",
-      }),
-    ).toBeNull();
-    expect(
-      parseWorkspaceProjectIconValue({
-        kind: "image",
-        rev: "abc",
-        dataUri: "data:image/svg+xml;base64,PHN2Zz4=",
       }),
     ).toBeNull();
 
@@ -1698,43 +1527,6 @@ describe("SVG, symlink, and URL content hardening", () => {
       },
     });
     expect(parsedState).toEqual(DEFAULT_SIDEBAR_STATE);
-  });
-
-  it("rejects symlinked icon files, symlinked directories, and unsafe SVGs in ProjectIconStore", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sidebar-sec-icon-"));
-    try {
-      const outsideDir = join(tempRoot, "outside");
-      const repoA = join(tempRoot, "repo-symlink-file");
-      const repoB = join(tempRoot, "repo-symlink-dir");
-      const repoC = join(tempRoot, "repo-unsafe-svg");
-      const fakeHome = join(tempRoot, "paseo-home");
-      await mkdir(outsideDir, { recursive: true });
-      await mkdir(join(repoA, "public"), { recursive: true });
-      await mkdir(repoB, { recursive: true });
-      await mkdir(join(repoC, "public"), { recursive: true });
-
-      const secretSvg = join(outsideDir, "secret.svg");
-      await writeFile(secretSvg, '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>');
-      await symlink(secretSvg, join(repoA, "public", "favicon.svg"));
-      await symlink(outsideDir, join(repoB, "public"));
-      await writeFile(
-        join(repoC, "public", "favicon.svg"),
-        '<svg viewBox="0 0 16 16"><script>alert(1)</script></svg>',
-      );
-
-      const store = new ProjectIconStore(fakeHome);
-      expect(
-        await store.resolve({ projectId: "proj-a", rootPath: repoA, customIconRevision: null }),
-      ).toBeNull();
-      expect(
-        await store.resolve({ projectId: "proj-b", rootPath: repoB, customIconRevision: null }),
-      ).toBeNull();
-    expect(
-      await store.resolve({ projectId: "proj-c", rootPath: repoC, customIconRevision: null }),
-    ).toBeNull();
-    } finally {
-      await rm(tempRoot, { recursive: true, force: true });
-    }
   });
 });
 
@@ -2090,7 +1882,15 @@ describe("Auto-archive settled worktrees (guards & rules)", () => {
       }),
     ).toBe(true);
 
-    // Rejects unsettled, hidden, pinned, disabled, running/input/failed, running scripts, non-Paseo, non-worktree
+    // Rejects unsettled, hidden, pinned, disabled, running/waiting/input/failed, running scripts, non-Paseo, non-worktree
+    expect(
+      isAutoArchiveEligiblePrecheck({
+        workspace: { ...baseWs, status: "waiting" },
+        state: settledState,
+        snooze: null,
+        settings: enabled,
+      }),
+    ).toBe(false);
     expect(
       isAutoArchiveEligiblePrecheck({
         workspace: baseWs,
@@ -3286,6 +3086,161 @@ describe("Manually linked PR syncing and auto-settle", () => {
     } finally {
       await monitor.stop();
       globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("Snooze wake notifications", () => {
+  it("builds bounded workspace-targeted wake notifications", () => {
+    const longTitle = "A".repeat(200);
+    const longSummary = "B".repeat(600);
+    const payload = buildSnoozeWakeNotification(
+      { id: "ws_123", title: longTitle, name: "fallback-name" },
+      {
+        at: "2026-12-10T18:00:00.000Z",
+        reason: "github_review",
+        summary: longSummary,
+        actor: "alice",
+        url: "https://github.com/org/repo/pull/42",
+      },
+    );
+
+    expect(payload.title.length).toBeLessThanOrEqual(160);
+    expect(payload.title.endsWith("…")).toBe(true);
+    expect(payload.body.length).toBeLessThanOrEqual(500);
+    expect(payload.body.endsWith("…")).toBe(true);
+    expect(payload.key).toBe("wake:ws_123:github_review:2026-12-10T18:00:00.000Z");
+    expect(payload.open).toEqual({ type: "workspace", workspaceId: "ws_123" });
+
+    const fallback = buildSnoozeWakeNotification(
+      { id: "ws_456", title: "   ", name: "my-branch" },
+      {
+        at: "2026-12-10T18:05:00.000Z",
+        reason: "timer",
+        summary: "",
+        actor: null,
+        url: null,
+      },
+    );
+    expect(fallback.title).toBe("my-branch");
+    expect(fallback.body).toBe("Snooze ended");
+  });
+
+  it("sends a Paseo notification on wake only when notifyOnSnoozeWake is enabled and tolerates send failures", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+
+    const createHarness = (notifyOnSnoozeWake: boolean, failSend = false) => {
+      const sent: Array<unknown> = [];
+      const ws = {
+        id: "ws_wake",
+        projectId: "prj_1",
+        projectDisplayName: "demo",
+        projectRootPath: "/tmp/demo",
+        projectKind: "git" as const,
+        workspaceKind: "worktree" as const,
+        workspaceDirectory: "/tmp/demo",
+        name: "ws_wake",
+        title: "Fix retry loop",
+        status: "done" as const,
+        background: false,
+        archivingAt: null,
+        pinnedAt: null,
+        createdAt: "2026-12-10T10:00:00.000Z",
+        lastUserMessageAt: null,
+        statusEnteredAt: "2026-12-10T10:00:00.000Z",
+        activityAt: "2026-12-10T10:00:00.000Z",
+        projectCustomIconRevision: null,
+        metadata: {
+          [SNOOZE_META_KEY]: {
+            mode: "time",
+            snoozedAt: "2026-12-10T11:00:00.000Z",
+            snoozedUntil: "2026-12-10T12:00:05.000Z",
+            github: null,
+          } satisfies WorkspaceSnooze,
+        } as Record<string, unknown>,
+      };
+
+      const fakePaseo = {
+        workspaces: {
+          subscribe: () => () => {},
+          list: async () => ({
+            entries: [ws],
+            subscription: { release: async () => {} },
+          }),
+          ref: () => ({
+            setMetadata: async (patch: Record<string, unknown>) => {
+              ws.metadata = { ...ws.metadata, ...patch };
+            },
+          }),
+        },
+        agents: { list: async () => ({ entries: [] }) },
+        projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+      };
+
+      const notifications = {
+        send: async (input: unknown) => {
+          if (failSend) throw new Error("notification transport unavailable");
+          sent.push(input);
+          return { status: "sent" as const, notificationId: "notif-1" };
+        },
+      };
+
+      const monitor = new WorkspaceMonitor(
+        fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+        new GitHubAuthStore(),
+        { notifications },
+      );
+      monitor.updateSettings({
+        ...DEFAULT_HOST_SETTINGS,
+        inactivitySettleDays: 0,
+        notifyOnSnoozeWake,
+      });
+
+      return { monitor, ws, sent };
+    };
+
+    try {
+      // Off by default: wakes workspace without sending notification
+      const off = createHarness(false);
+      await off.monitor.start();
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(readWorkspaceSnooze(off.ws.metadata)).toBeNull();
+      expect(readSidebarState(off.ws.metadata).woke?.summary).toBe("Snooze ended");
+      expect(off.sent).toHaveLength(0);
+      await off.monitor.stop();
+
+      // Enabled: sends notification targeting the woken workspace
+      vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+      const on = createHarness(true);
+      await on.monitor.start();
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(readWorkspaceSnooze(on.ws.metadata)).toBeNull();
+      expect(on.sent).toEqual([
+        {
+          title: "Fix retry loop",
+          body: "Snooze ended",
+          key: "wake:ws_wake:timer:2026-12-10T12:00:05.000Z",
+          open: { type: "workspace", workspaceId: "ws_wake" },
+        },
+      ]);
+      await on.monitor.stop();
+
+      // Send failure never breaks waking
+      vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const failing = createHarness(true, true);
+        await failing.monitor.start();
+        await vi.advanceTimersByTimeAsync(6_000);
+        expect(readWorkspaceSnooze(failing.ws.metadata)).toBeNull();
+        expect(readSidebarState(failing.ws.metadata).woke?.summary).toBe("Snooze ended");
+        await failing.monitor.stop();
+      } finally {
+        errSpy.mockRestore();
+      }
+    } finally {
       vi.useRealTimers();
     }
   });

@@ -39,8 +39,8 @@ export function reconcileWorkingHolds(
       continue;
     }
 
-    // Never delay surfacing errors or approval/input prompts.
-    if (ws.indicator === "needs_input" || ws.indicator === "failed") {
+    // Never delay surfacing errors, approval/input prompts, or explicit waiting states.
+    if (ws.indicator === "needs_input" || ws.indicator === "failed" || ws.indicator === "waiting") {
       entries.set(ws.key, { wasRunning: false, holdUntilMs: null });
       continue;
     }

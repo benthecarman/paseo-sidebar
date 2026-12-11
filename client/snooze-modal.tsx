@@ -12,6 +12,7 @@ import {
   resolveSnoozePresets,
   type FallbackTimerPresetId,
 } from "../shared/snooze";
+import { resolveSidebarTypography } from "../shared/typography";
 import {
   clampMenuPosition,
   useWebMenuDismiss,
@@ -198,6 +199,7 @@ export function SnoozeModal({
   }, [customTimeMode, durationAmount, durationUnit, dateStr, timeStr, onSnoozeTime, onOpenChange]);
 
   const { colors } = theme;
+  const typography = resolveSidebarTypography(theme.fontSize);
   const ghLabel = detectedTarget
     ? `Until GitHub activity (#${detectedTarget.number})`
     : "Until GitHub activity";
@@ -324,7 +326,13 @@ export function SnoozeModal({
                       borderColor: active ? colors.accent : colors.border,
                     }}
                   >
-                    <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                    <Text
+                      style={{
+                        color: colors.foreground,
+                        fontSize: typography.bodySize,
+                        fontWeight: "600",
+                      }}
+                    >
                       {tab.label}
                     </Text>
                   </Pressable>
@@ -358,7 +366,7 @@ export function SnoozeModal({
                         <Text
                           style={{
                             color: active ? colors.foreground : colors.foregroundMuted,
-                            fontSize: 12,
+                            fontSize: typography.bodySize,
                           }}
                         >
                           {tab === "duration" ? "In duration" : "Date & time"}
@@ -383,7 +391,7 @@ export function SnoozeModal({
                         borderRadius: 6,
                         paddingHorizontal: 10,
                         paddingVertical: 8,
-                        fontSize: 13,
+                        fontSize: typography.inputSize,
                       }}
                     />
                     {(["minutes", "hours", "days"] as const).map((unit) => {
@@ -405,7 +413,7 @@ export function SnoozeModal({
                           <Text
                             style={{
                               color: selected ? colors.accentForeground : colors.foreground,
-                              fontSize: 12,
+                              fontSize: typography.bodySize,
                             }}
                           >
                             {unit}
@@ -430,7 +438,7 @@ export function SnoozeModal({
                         borderRadius: 6,
                         paddingHorizontal: 10,
                         paddingVertical: 8,
-                        fontSize: 13,
+                        fontSize: typography.inputSize,
                       }}
                     />
                     <TextInput
@@ -447,14 +455,16 @@ export function SnoozeModal({
                         borderRadius: 6,
                         paddingHorizontal: 10,
                         paddingVertical: 8,
-                        fontSize: 13,
+                        fontSize: typography.inputSize,
                       }}
                     />
                   </View>
                 )}
 
                 {error ? (
-                  <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text>
+                  <Text style={{ color: colors.statusDanger, fontSize: typography.bodySize }}>
+                    {error}
+                  </Text>
                 ) : null}
 
                 <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
@@ -469,7 +479,9 @@ export function SnoozeModal({
                       borderColor: colors.border,
                     }}
                   >
-                    <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Cancel</Text>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: typography.bodySize }}>
+                      Cancel
+                    </Text>
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
@@ -483,7 +495,11 @@ export function SnoozeModal({
                     }}
                   >
                     <Text
-                      style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}
+                      style={{
+                        color: colors.accentForeground,
+                        fontSize: typography.bodySize,
+                        fontWeight: "600",
+                      }}
                     >
                       {pending ? "Snoozing…" : "Snooze"}
                     </Text>
@@ -493,7 +509,13 @@ export function SnoozeModal({
             ) : (
               <View style={{ gap: 12 }}>
                 <View style={{ gap: 4 }}>
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                  <Text
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: typography.captionSize,
+                      fontWeight: "600",
+                    }}
+                  >
                     GITHUB PR OR ISSUE URL
                   </Text>
                   <TextInput
@@ -514,13 +536,19 @@ export function SnoozeModal({
                       borderRadius: 6,
                       paddingHorizontal: 10,
                       paddingVertical: 8,
-                      fontSize: 13,
+                      fontSize: typography.inputSize,
                     }}
                   />
                 </View>
 
                 <View style={{ gap: 6 }}>
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                  <Text
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: typography.captionSize,
+                      fontWeight: "600",
+                    }}
+                  >
                     WAKE ON
                   </Text>
                   <TriggerToggleRow
@@ -556,7 +584,13 @@ export function SnoozeModal({
                 </View>
 
                 <View style={{ gap: 6 }}>
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                  <Text
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: typography.captionSize,
+                      fontWeight: "600",
+                    }}
+                  >
                     FALLBACK TIMER (OPTIONAL)
                   </Text>
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
@@ -579,7 +613,7 @@ export function SnoozeModal({
                           <Text
                             style={{
                               color: selected ? colors.accentForeground : colors.foreground,
-                              fontSize: 12,
+                              fontSize: typography.bodySize,
                             }}
                           >
                             {preset.label}
@@ -591,7 +625,9 @@ export function SnoozeModal({
                 </View>
 
                 {error ? (
-                  <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text>
+                  <Text style={{ color: colors.statusDanger, fontSize: typography.bodySize }}>
+                    {error}
+                  </Text>
                 ) : null}
 
                 <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
@@ -606,7 +642,9 @@ export function SnoozeModal({
                       borderColor: colors.border,
                     }}
                   >
-                    <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Cancel</Text>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: typography.bodySize }}>
+                      Cancel
+                    </Text>
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
@@ -620,7 +658,11 @@ export function SnoozeModal({
                     }}
                   >
                     <Text
-                      style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}
+                      style={{
+                        color: colors.accentForeground,
+                        fontSize: typography.bodySize,
+                        fontWeight: "600",
+                      }}
                     >
                       {pending ? "Snoozing…" : "Snooze until activity"}
                     </Text>
@@ -648,6 +690,7 @@ function SnoozeMenuItem({
 }) {
   const [hovered, setHovered] = useState(false);
   const hoverProps = useMemo(() => webHoverProps(setHovered), []);
+  const typography = resolveSidebarTypography(theme.fontSize);
 
   return (
     <Pressable
@@ -666,7 +709,12 @@ function SnoozeMenuItem({
     >
       <Text
         numberOfLines={1}
-        style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 16, flex: 1 }}
+        style={{
+          color: theme.colors.foreground,
+          fontSize: typography.bodySize,
+          lineHeight: typography.bodyLineHeight,
+          flex: 1,
+        }}
       >
         {label}
       </Text>
@@ -686,6 +734,7 @@ function TriggerToggleRow({
   readonly onToggle: () => void;
 }) {
   const { colors } = theme;
+  const typography = resolveSidebarTypography(theme.fontSize);
   return (
     <Pressable
       accessibilityRole="checkbox"
@@ -712,7 +761,9 @@ function TriggerToggleRow({
       >
         {checked ? <Icon name="Check" size={11} color={colors.accentForeground} /> : null}
       </View>
-      <Text style={{ color: colors.foreground, fontSize: 12, flex: 1 }}>{label}</Text>
+      <Text style={{ color: colors.foreground, fontSize: typography.bodySize, flex: 1 }}>
+        {label}
+      </Text>
     </Pressable>
   );
 }

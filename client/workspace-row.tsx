@@ -3,9 +3,9 @@ import {
   useWorkspace,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, ProjectIcon } from "@getpaseo/plugin/client/ui";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Image, Platform, Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
+import { Platform, Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import {
   PR_META_KEY,
   SNOOZE_META_KEY,
@@ -19,12 +19,8 @@ import {
 import { runningStatusColor } from "../shared/colors";
 import { shouldRecedeWorkspace, type SidebarSection } from "../shared/sections";
 import { DEFAULT_CARD_DISPLAY, type CardDisplaySettings } from "../shared/settings";
+import { resolveSidebarTypography, type SidebarTypography } from "../shared/typography";
 import { DEFAULT_WORKING_EXIT_HOLD_MS } from "../shared/working-hold";
-import {
-  getCachedImageSource,
-  getCachedSvgIconProp,
-  useProjectIcon,
-} from "./icon-store";
 import { RelativeAgeText, SnoozeBadgeText, WorkingDurationText } from "./time-labels";
 import {
   extractPressAnchor,
@@ -46,7 +42,12 @@ function useWorkingHold(indicator: WorkspaceIndicator | null): boolean {
   if (indicator === "running") {
     prevWasRunningRef.current = true;
     holdUntilRef.current = null;
-  } else if (indicator === "needs_input" || indicator === "failed" || indicator === null) {
+  } else if (
+    indicator === "waiting" ||
+    indicator === "needs_input" ||
+    indicator === "failed" ||
+    indicator === null
+  ) {
     prevWasRunningRef.current = false;
     holdUntilRef.current = null;
   } else if (prevWasRunningRef.current) {
@@ -88,6 +89,7 @@ export function statusDotColor(
     case "failed":
       return colors.statusDanger;
     case "running":
+    case "waiting":
       return runningStatusColor(colors);
     case "attention":
       return colors.statusSuccess;
@@ -131,7 +133,7 @@ export function checksMeta(
 
 const selectRowData = (workspace: PluginWorkspaceSnapshot) => ({
   hostId: workspace.hostId,
-  projectId: workspace.projectId,
+  project: workspace.project,
   title: workspace.title ?? workspace.name,
   branch: workspace.branch,
   indicator: workspace.indicator,
@@ -161,6 +163,7 @@ const IS_WEB = Platform.OS === "web";
 
 interface RowThemeStyles {
   readonly runningColor: string;
+  readonly typography: SidebarTypography;
   readonly metaText: TextStyle;
   readonly metaShrinkText: TextStyle;
   readonly metaSepText: TextStyle;
@@ -176,68 +179,116 @@ interface RowThemeStyles {
   readonly statusDangerText: TextStyle;
   readonly statusSuccessText: TextStyle;
   readonly branchText: TextStyle;
-  readonly iconFallback18: ViewStyle;
-  readonly iconFallback16: ViewStyle;
-  readonly iconFallback16Dim: ViewStyle;
-  readonly iconInitials18: TextStyle;
-  readonly iconInitials16: TextStyle;
+  readonly iconFallbackRow: ViewStyle;
+  readonly iconFallbackSlim: ViewStyle;
+  readonly iconFallbackSlimDim: ViewStyle;
+  readonly iconInitialsRow: TextStyle;
+  readonly iconInitialsSlim: TextStyle;
 }
 
-const rowThemeStylesCache = new WeakMap<PluginTheme["colors"], RowThemeStyles>();
+const rowThemeStylesCache = new WeakMap<PluginTheme, RowThemeStyles>();
 
-function getRowThemeStyles(colors: PluginTheme["colors"]): RowThemeStyles {
-  const cached = rowThemeStylesCache.get(colors);
+function getRowThemeStyles(theme: PluginTheme): RowThemeStyles {
+  const cached = rowThemeStylesCache.get(theme);
   if (cached) return cached;
 
+  const { colors } = theme;
+  const typography = resolveSidebarTypography(theme.fontSize);
   const runningColor = runningStatusColor(colors);
+  const rowIconSize = typography.rowIconSize;
+  const slimIconSize = typography.slimIconSize;
   const styles: RowThemeStyles = {
     runningColor,
-    metaText: { color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 },
+    typography,
+    metaText: {
+      color: colors.foregroundMuted,
+      fontSize: typography.metaSize,
+      lineHeight: typography.metaLineHeight,
+    },
     metaShrinkText: {
       color: colors.foregroundMuted,
-      fontSize: 11.5,
-      lineHeight: 16,
+      fontSize: typography.metaSize,
+      lineHeight: typography.metaLineHeight,
       flexShrink: 1,
       minWidth: 0,
     },
-    metaSepText: { color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16, opacity: 0.6 },
-    slimMetaText: { color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 },
-    slimWarningText: { color: colors.statusWarning, fontSize: 11, lineHeight: 15 },
-    slimRunningText: { color: runningColor, fontSize: 11, lineHeight: 15 },
-    diffAddText: { color: colors.statusSuccess, fontSize: 11.5, lineHeight: 16 },
-    diffDelText: { color: colors.statusDanger, fontSize: 11.5, lineHeight: 16 },
-    titleAgeText: { color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 },
-    wokeText: { color: colors.statusWarning, fontSize: 11, lineHeight: 15, flexShrink: 1 },
-    statusRunningText: { color: runningColor, fontSize: 11.5, lineHeight: 16, fontWeight: "500" },
+    metaSepText: {
+      color: colors.foregroundMuted,
+      fontSize: typography.metaSize,
+      lineHeight: typography.metaLineHeight,
+      opacity: 0.6,
+    },
+    slimMetaText: {
+      color: colors.foregroundMuted,
+      fontSize: typography.captionSize,
+      lineHeight: typography.captionLineHeight,
+    },
+    slimWarningText: {
+      color: colors.statusWarning,
+      fontSize: typography.captionSize,
+      lineHeight: typography.captionLineHeight,
+    },
+    slimRunningText: {
+      color: runningColor,
+      fontSize: typography.captionSize,
+      lineHeight: typography.captionLineHeight,
+    },
+    diffAddText: {
+      color: colors.statusSuccess,
+      fontSize: typography.metaSize,
+      lineHeight: typography.metaLineHeight,
+    },
+    diffDelText: {
+      color: colors.statusDanger,
+      fontSize: typography.metaSize,
+      lineHeight: typography.metaLineHeight,
+    },
+    titleAgeText: {
+      color: colors.foregroundMuted,
+      fontSize: typography.captionSize,
+      lineHeight: typography.metaLineHeight,
+    },
+    wokeText: {
+      color: colors.statusWarning,
+      fontSize: typography.captionSize,
+      lineHeight: typography.captionLineHeight,
+      flexShrink: 1,
+    },
+    statusRunningText: {
+      color: runningColor,
+      fontSize: typography.metaSize,
+      lineHeight: typography.metaLineHeight,
+      fontWeight: "500",
+    },
     statusWarningText: {
       color: colors.statusWarning,
-      fontSize: 11.5,
-      lineHeight: 16,
+      fontSize: typography.metaSize,
+      lineHeight: typography.metaLineHeight,
       fontWeight: "500",
     },
     statusDangerText: {
       color: colors.statusDanger,
-      fontSize: 11.5,
-      lineHeight: 16,
+      fontSize: typography.metaSize,
+      lineHeight: typography.metaLineHeight,
       fontWeight: "500",
     },
     statusSuccessText: {
       color: colors.statusSuccess,
-      fontSize: 11.5,
-      lineHeight: 16,
+      fontSize: typography.metaSize,
+      lineHeight: typography.metaLineHeight,
       fontWeight: "500",
     },
     branchText: {
       color: colors.foregroundMuted,
-      fontSize: 11.5,
-      lineHeight: 16,
+      fontSize: typography.metaSize,
+      lineHeight: typography.metaLineHeight,
       flexShrink: 1,
       minWidth: 0,
     },
-    iconFallback18: {
-      width: 18,
-      height: 18,
-      borderRadius: 4,
+    iconFallbackRow: {
+      width: rowIconSize,
+      height: rowIconSize,
+      borderRadius: Math.round(rowIconSize * 0.25),
       alignItems: "center",
       justifyContent: "center",
       overflow: "hidden",
@@ -246,10 +297,10 @@ function getRowThemeStyles(colors: PluginTheme["colors"]): RowThemeStyles {
       borderColor: colors.border,
       flexShrink: 0,
     },
-    iconFallback16: {
-      width: 16,
-      height: 16,
-      borderRadius: 4,
+    iconFallbackSlim: {
+      width: slimIconSize,
+      height: slimIconSize,
+      borderRadius: Math.round(slimIconSize * 0.25),
       alignItems: "center",
       justifyContent: "center",
       overflow: "hidden",
@@ -258,10 +309,10 @@ function getRowThemeStyles(colors: PluginTheme["colors"]): RowThemeStyles {
       borderColor: colors.border,
       flexShrink: 0,
     },
-    iconFallback16Dim: {
-      width: 16,
-      height: 16,
-      borderRadius: 4,
+    iconFallbackSlimDim: {
+      width: slimIconSize,
+      height: slimIconSize,
+      borderRadius: Math.round(slimIconSize * 0.25),
       alignItems: "center",
       justifyContent: "center",
       overflow: "hidden",
@@ -271,47 +322,26 @@ function getRowThemeStyles(colors: PluginTheme["colors"]): RowThemeStyles {
       flexShrink: 0,
       opacity: 0.45,
     },
-    iconInitials18: {
+    iconInitialsRow: {
       color: colors.foregroundMuted,
-      fontSize: 9,
+      fontSize: Math.max(9, Math.round(rowIconSize * 0.5)),
       fontWeight: "700",
-      lineHeight: 11,
+      lineHeight: Math.max(11, Math.round(rowIconSize * 0.62)),
     },
-    iconInitials16: {
+    iconInitialsSlim: {
       color: colors.foregroundMuted,
-      fontSize: 8,
+      fontSize: Math.max(8, Math.round(slimIconSize * 0.5)),
       fontWeight: "700",
-      lineHeight: 10,
+      lineHeight: Math.max(10, Math.round(slimIconSize * 0.62)),
     },
   };
-  rowThemeStylesCache.set(colors, styles);
+  rowThemeStylesCache.set(theme, styles);
   return styles;
 }
 
-const iconTransparent18Style: ViewStyle = {
-  width: 18,
-  height: 18,
-  borderRadius: 4,
-  alignItems: "center",
-  justifyContent: "center",
-  overflow: "hidden",
-  flexShrink: 0,
-};
-const iconTransparent16Style: ViewStyle = {
-  width: 16,
-  height: 16,
-  borderRadius: 4,
-  alignItems: "center",
-  justifyContent: "center",
-  overflow: "hidden",
-  flexShrink: 0,
-};
-const iconTransparent16DimStyle: ViewStyle = {
-  ...iconTransparent16Style,
-  opacity: 0.45,
-};
-const iconImage18Style = { width: 17, height: 17, borderRadius: 3 } as const;
-const iconImage16Style = { width: 15, height: 15, borderRadius: 3 } as const;
+const HAS_NATIVE_PROJECT_ICON = typeof ProjectIcon === "function";
+const dimmedIconStyle: ViewStyle = { opacity: 0.45, flexShrink: 0 };
+const solidIconStyle: ViewStyle = { flexShrink: 0 };
 
 export const WorkspaceRow = memo(function WorkspaceRow({
   reference,
@@ -336,11 +366,9 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   const [hovered, setHovered] = useState(false);
 
   const { colors } = theme;
-  const styles = getRowThemeStyles(colors);
+  const styles = getRowThemeStyles(theme);
+  const { typography } = styles;
   const heldWorking = useWorkingHold(row ? row.indicator : null);
-  const projectIcon = useProjectIcon(
-    cardDisplay.showProjectIcon && row ? `${row.hostId}:${row.projectId}` : null,
-  );
 
   const state = row ? parseSidebarStateValue(row.stateRaw) : null;
   const snooze = row ? parseWorkspaceSnoozeValue(row.snoozeRaw) : null;
@@ -415,54 +443,45 @@ export const WorkspaceRow = memo(function WorkspaceRow({
       isSelected,
     });
 
-  // Row recession: working rows fade gently at rest (restoring on hover);
+  // Row recession: working & waiting rows fade gently at rest (restoring on hover);
   // settled & hidden rows dim until hovered.
   const rowOpacity = hovered
     ? 1
     : section === "settled" || section === "hidden"
       ? 0.72
-      : shouldRecede && effectiveIndicator === "running"
+      : shouldRecede && (effectiveIndicator === "running" || effectiveIndicator === "waiting")
         ? 0.7
         : 1;
 
   const rowBgColor = isSelected ? colors.surface2 : hovered ? colors.surface1 : colors.surface0;
   const dotColor = statusDotColor(effectiveIndicator, isWoke, colors);
+  const isWaitingIndicator = effectiveIndicator === "waiting";
 
-  const renderProjectIcon = (size: 16 | 18, dimWhenSlim: boolean) => {
+  const renderProjectIcon = (variant: "row" | "slim", dimWhenSlim: boolean) => {
     const dim = dimWhenSlim && !isSelected && !hovered;
+    const size = variant === "row" ? typography.rowIconSize : typography.slimIconSize;
+    const displayName = row.projectDisplayName || row.title;
+    if (HAS_NATIVE_PROJECT_ICON) {
+      return (
+        <View style={dim ? dimmedIconStyle : solidIconStyle}>
+          <ProjectIcon project={row.project} size={size} displayName={displayName} />
+        </View>
+      );
+    }
     const boxStyle =
-      size === 18
-        ? projectIcon
-          ? iconTransparent18Style
-          : styles.iconFallback18
-        : projectIcon
-          ? dim
-            ? iconTransparent16DimStyle
-            : iconTransparent16Style
-          : dim
-            ? styles.iconFallback16Dim
-            : styles.iconFallback16;
+      variant === "row"
+        ? styles.iconFallbackRow
+        : dim
+          ? styles.iconFallbackSlimDim
+          : styles.iconFallbackSlim;
     return (
       <View style={boxStyle}>
-        {projectIcon?.kind === "svg" ? (
-          <Icon
-            key={projectIcon.rev}
-            icon={getCachedSvgIconProp(projectIcon)}
-            size={size - 2}
-            color={colors.foreground}
-          />
-        ) : projectIcon?.kind === "image" ? (
-          <Image
-            key={projectIcon.rev}
-            source={getCachedImageSource(projectIcon)}
-            style={size === 18 ? iconImage18Style : iconImage16Style}
-            resizeMode="contain"
-          />
-        ) : (
-          <Text numberOfLines={1} style={size === 18 ? styles.iconInitials18 : styles.iconInitials16}>
-            {projectInitials(row.projectDisplayName || row.title)}
-          </Text>
-        )}
+        <Text
+          numberOfLines={1}
+          style={variant === "row" ? styles.iconInitialsRow : styles.iconInitialsSlim}
+        >
+          {projectInitials(displayName)}
+        </Text>
       </View>
     );
   };
@@ -486,6 +505,8 @@ export const WorkspaceRow = memo(function WorkspaceRow({
       ) : section === "hidden" ? (
         cardDisplay.showStatusBadge && effectiveIndicator === "running" ? (
           <Text style={styles.slimRunningText}>Working</Text>
+        ) : cardDisplay.showStatusBadge && effectiveIndicator === "waiting" ? (
+          <Text style={styles.slimRunningText}>Waiting</Text>
         ) : cardDisplay.showStatusBadge && effectiveIndicator === "needs_input" ? (
           <Text style={styles.slimWarningText}>Input</Text>
         ) : cardDisplay.showRelativeAge && (row.lastPromptAt ?? state.hiddenAt) ? (
@@ -521,13 +542,13 @@ export const WorkspaceRow = memo(function WorkspaceRow({
 
         <View pointerEvents="box-none" style={slimRowLineStyle}>
           <View pointerEvents="none" style={slimPressAreaStyle}>
-            {cardDisplay.showProjectIcon ? renderProjectIcon(16, true) : null}
+            {cardDisplay.showProjectIcon ? renderProjectIcon("slim", true) : null}
             <Text
               numberOfLines={1}
               style={{
                 color: isSelected || hovered ? colors.foreground : colors.foregroundMuted,
-                fontSize: 13,
-                lineHeight: 19,
+                fontSize: typography.slimTitleSize,
+                lineHeight: typography.slimTitleLineHeight,
                 fontWeight: isSelected ? "500" : "400",
                 opacity: isRegeneratingTitle ? 0.55 : 1,
                 flex: 1,
@@ -631,15 +652,17 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   } | null = cardDisplay.showStatusBadge
     ? effectiveIndicator === "running"
       ? { label: "Working", textStyle: styles.statusRunningText, showDuration: true }
-      : effectiveIndicator === "needs_input"
-        ? { label: "Input", textStyle: styles.statusWarningText }
-        : effectiveIndicator === "failed"
-          ? { label: "Failed", textStyle: styles.statusDangerText }
-          : isWoke
-            ? { label: "Woke", textStyle: styles.statusWarningText }
-            : effectiveIndicator === "attention"
-              ? { label: "Done", textStyle: styles.statusSuccessText }
-              : null
+      : effectiveIndicator === "waiting"
+        ? { label: "Waiting", textStyle: styles.statusRunningText, showDuration: true }
+        : effectiveIndicator === "needs_input"
+          ? { label: "Input", textStyle: styles.statusWarningText }
+          : effectiveIndicator === "failed"
+            ? { label: "Failed", textStyle: styles.statusDangerText }
+            : isWoke
+              ? { label: "Woke", textStyle: styles.statusWarningText }
+              : effectiveIndicator === "attention"
+                ? { label: "Done", textStyle: styles.statusSuccessText }
+                : null
     : null;
 
   const restingAgeIso = cardDisplay.showRelativeAge
@@ -781,7 +804,11 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   const hasLeadingVisual = cardDisplay.showProjectIcon || dotColor !== null;
   const hasMetaRow = metaNodes.length > 0;
   const isSingleLine = !hasMetaRow && !woke;
-  const leadingWidthOffset = cardDisplay.showProjectIcon ? 26 : dotColor !== null ? 16 : 0;
+  const leadingWidthOffset = cardDisplay.showProjectIcon
+    ? typography.rowIconSize + 8
+    : dotColor !== null
+      ? 16
+      : 0;
   const hasTrailingInfo =
     section === "pinned" || hasDiffStat || (showAgeOnTitleLine && Boolean(restingAgeIso));
 
@@ -826,33 +853,74 @@ export const WorkspaceRow = memo(function WorkspaceRow({
         <View pointerEvents="none" style={titlePressAreaStyle}>
           {hasLeadingVisual ? (
             cardDisplay.showProjectIcon ? (
-              <View style={projectIconSlotStyle}>
-                {renderProjectIcon(18, false)}
+              <View
+                style={[
+                  projectIconSlotStyle,
+                  { width: typography.rowIconSize, height: typography.rowIconSize },
+                ]}
+              >
+                {renderProjectIcon("row", false)}
                 {dotColor ? (
-                  <View
-                    style={{
-                      position: "absolute",
-                      right: -2,
-                      bottom: -2,
-                      width: 8,
-                      height: 8,
-                      borderRadius: 4,
-                      backgroundColor: dotColor,
-                      borderWidth: 1.5,
-                      borderColor: rowBgColor,
-                    }}
-                  />
+                  isWaitingIndicator ? (
+                    <View
+                      style={{
+                        position: "absolute",
+                        right: -2,
+                        bottom: -2,
+                        width: 9,
+                        height: 9,
+                        borderRadius: 4.5,
+                        backgroundColor: rowBgColor,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <View
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: 3,
+                          borderWidth: 1.5,
+                          borderColor: dotColor,
+                        }}
+                      />
+                    </View>
+                  ) : (
+                    <View
+                      style={{
+                        position: "absolute",
+                        right: -2,
+                        bottom: -2,
+                        width: 8,
+                        height: 8,
+                        borderRadius: 4,
+                        backgroundColor: dotColor,
+                        borderWidth: 1.5,
+                        borderColor: rowBgColor,
+                      }}
+                    />
+                  )
                 ) : null}
               </View>
             ) : dotColor ? (
               <View style={standaloneDotSlotStyle}>
                 <View
-                  style={{
-                    width: 7,
-                    height: 7,
-                    borderRadius: 4,
-                    backgroundColor: dotColor,
-                  }}
+                  style={
+                    isWaitingIndicator
+                      ? {
+                          width: 7,
+                          height: 7,
+                          borderRadius: 3.5,
+                          borderWidth: 1.5,
+                          borderColor: dotColor,
+                        }
+                      : {
+                          width: 7,
+                          height: 7,
+                          borderRadius: 4,
+                          backgroundColor: dotColor,
+                        }
+                  }
                 />
               </View>
             ) : null
@@ -862,8 +930,8 @@ export const WorkspaceRow = memo(function WorkspaceRow({
             numberOfLines={1}
             style={{
               color: colors.foreground,
-              fontSize: 13.5,
-              lineHeight: 20,
+              fontSize: typography.titleSize,
+              lineHeight: typography.titleLineHeight,
               fontWeight: isSelected || isWoke || effectiveIndicator === "attention" ? "500" : "400",
               opacity: isRegeneratingTitle ? 0.55 : shouldRecede && !hovered ? 0.76 : 1,
               flex: 1,

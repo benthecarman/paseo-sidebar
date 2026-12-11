@@ -1,3 +1,4 @@
+import type { WorkspaceIndicator } from "@getpaseo/plugin";
 import type {
   SettledReason,
   WorkspacePrSummary,
@@ -10,7 +11,7 @@ const DAY_MS = 24 * 60 * 60_000;
 
 export interface AutoSettleWorkspaceInput {
   readonly id: string;
-  readonly status: "needs_input" | "failed" | "running" | "attention" | "done";
+  readonly status: WorkspaceIndicator;
   readonly background?: boolean;
   readonly archivingAt?: string | null;
   readonly createdAt?: string | null;
@@ -36,7 +37,7 @@ function parseMs(iso: string | null | undefined): number {
 /**
  * Pure auto-settle evaluator with safety guards:
  * - Never auto-settles when disabled, already settled, background/archiving,
- *   running, needs_input, or failed.
+ *   running, waiting, needs_input, or failed.
  * - Never re-settles immediately after manual un-settle or a user prompt newer than the PR close/merge.
  * - Inactivity auto-settle never settles an actively snoozed workspace.
  */
@@ -59,6 +60,7 @@ export function evaluateAutoSettleCandidate(input: {
   if (state.settled || state.hidden || state.autoSettleDisabled) return no;
   if (
     workspace.status === "running" ||
+    workspace.status === "waiting" ||
     workspace.status === "needs_input" ||
     workspace.status === "failed"
   ) {

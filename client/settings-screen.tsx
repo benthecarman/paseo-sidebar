@@ -1,6 +1,7 @@
 import {
   useRpc,
   useSettings,
+  type PluginSidebarViewController,
   type PluginSurfaceProps,
   type SettingsState,
 } from "@getpaseo/plugin/client";
@@ -12,9 +13,10 @@ import {
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
+  useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
 import { normalizeGitHubHost } from "../shared/github-url";
 import { checkGitHubAuthRpc } from "../shared/rpc";
@@ -23,7 +25,10 @@ import {
   sidebarLayoutSettings,
   type CardDisplaySettings,
 } from "../shared/settings";
+import { resolveSidebarTypography } from "../shared/typography";
 import { CardDisplayPreview } from "./card-preview";
+
+export const INBOX_SIDEBAR_VIEW_ID = "inbox";
 
 type ReadyHostSettings = Extract<SettingsState<typeof sidebarHostSettings.schema>, { status: "ready" }>;
 type ReadyLayoutSettings = Extract<
@@ -55,17 +60,98 @@ const ARCHIVE_AFTER_DAYS_OPTIONS = [
   { label: "30 days", value: "30" },
 ] as const;
 
-export function InboxSidebarSettingsScreen({ theme }: PluginSurfaceProps) {
+const noopSubscribe = () => () => {};
+const alwaysFalse = () => false;
+
+function useIsSidebarViewActive(
+  sidebarView: PluginSidebarViewController | undefined,
+  viewId: string,
+): boolean {
+  const subscribe = useCallback(
+    (listener: () => void) => (sidebarView ? sidebarView.subscribe(listener) : noopSubscribe()),
+    [sidebarView],
+  );
+  const getSnapshot = useCallback(
+    () => (sidebarView ? sidebarView.isActive(viewId) : alwaysFalse()),
+    [sidebarView, viewId],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+function SidebarViewActivationSection({
+  sidebarView,
+}: {
+  readonly sidebarView: PluginSidebarViewController;
+}) {
+  const toast = useToast();
+  const isActive = useIsSidebarViewActive(sidebarView, INBOX_SIDEBAR_VIEW_ID);
+  const [switching, setSwitching] = useState(false);
+
+  const handleToggle = useCallback(
+    async (enable: boolean) => {
+      setSwitching(true);
+      try {
+        if (enable) {
+          await sidebarView.select(INBOX_SIDEBAR_VIEW_ID);
+        } else {
+          await sidebarView.selectDefault();
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setSwitching(false);
+      }
+    },
+    [sidebarView, toast],
+  );
+
+  return (
+    <SettingsSection title="Sidebar view">
+      <SettingsCard>
+        <SettingsSwitch
+          label="Use Better Sidebar"
+          hint="Switch this device between Better Sidebar and Paseo's default sidebar view."
+          value={isActive}
+          disabled={switching}
+          onValueChange={(next) => {
+            void handleToggle(next);
+          }}
+        />
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
+
+export function createInboxSidebarSettingsScreen(
+  sidebarView?: PluginSidebarViewController,
+) {
+  return function BoundInboxSidebarSettingsScreen(props: PluginSurfaceProps) {
+    return <InboxSidebarSettingsScreen {...props} sidebarView={sidebarView} />;
+  };
+}
+
+export function InboxSidebarSettingsScreen({
+  theme,
+  sidebarView,
+}: PluginSurfaceProps & {
+  readonly sidebarView?: PluginSidebarViewController;
+}) {
   const settings = useSettings(sidebarHostSettings);
   const layoutSettings = useSettings(sidebarLayoutSettings);
   const textStyle = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
 
   if (settings.status === "loading" && layoutSettings.status === "loading") {
-    return <Text style={textStyle}>Loading Better Sidebar settings…</Text>;
+    return (
+      <View style={{ gap: 16 }}>
+        {sidebarView ? <SidebarViewActivationSection sidebarView={sidebarView} /> : null}
+        <Text style={textStyle}>Loading Better Sidebar settings…</Text>
+      </View>
+    );
   }
   if (settings.status !== "ready") {
     return (
       <View style={{ gap: 16 }}>
+        {sidebarView ? <SidebarViewActivationSection sidebarView={sidebarView} /> : null}
         {layoutSettings.status === "ready" ? (
           <CardDisplaySettingsSection layoutSettings={layoutSettings} theme={theme} />
         ) : null}
@@ -87,6 +173,7 @@ export function InboxSidebarSettingsScreen({ theme }: PluginSurfaceProps) {
     <ReadySettingsForm
       settings={settings}
       layoutSettings={layoutSettings.status === "ready" ? layoutSettings : null}
+      sidebarView={sidebarView}
       theme={theme}
     />
   );
@@ -144,14 +231,14 @@ function CardDisplaySettingsSection({
         />
         <SettingsSwitch
           label="Status label"
-          hint="Show Working, Done, Input, Failed, and Woke status in the subtitle line."
+          hint="Show Working, Waiting, Done, Input, Failed, and Woke status in the subtitle line."
           value={card.showStatusBadge}
           disabled={layoutSettings.saving}
           onValueChange={(showStatusBadge) => saveCardPatch({ showStatusBadge })}
         />
         <SettingsSwitch
           label="Working elapsed duration"
-          hint="Show live elapsed time next to Working (e.g. Working 3m)."
+          hint="Show live elapsed time next to Working and Waiting (e.g. Working 3m)."
           value={card.showWorkingDuration}
           disabled={layoutSettings.saving || !card.showStatusBadge}
           onValueChange={(showWorkingDuration) => saveCardPatch({ showWorkingDuration })}
@@ -193,7 +280,7 @@ function CardDisplaySettingsSection({
         />
         <SettingsSwitch
           label="Recede background rows"
-          hint="Dim unselected Working and already-read rows so rows needing attention stand out."
+          hint="Dim unselected Working, Waiting, and already-read rows so rows needing attention stand out."
           value={card.recedeWorkingRows}
           disabled={layoutSettings.saving}
           onValueChange={(recedeWorkingRows) => saveCardPatch({ recedeWorkingRows })}
@@ -206,10 +293,12 @@ function CardDisplaySettingsSection({
 function ReadySettingsForm({
   settings,
   layoutSettings,
+  sidebarView,
   theme,
 }: {
   readonly settings: ReadyHostSettings;
   readonly layoutSettings: ReadyLayoutSettings | null;
+  readonly sidebarView?: PluginSidebarViewController;
   readonly theme: PluginSurfaceProps["theme"];
 }) {
   const checkAuth = useRpc(checkGitHubAuthRpc);
@@ -254,10 +343,12 @@ function ReadySettingsForm({
   }, [savePatch, actorsDraft]);
 
   const { colors } = theme;
+  const typography = resolveSidebarTypography(theme.fontSize);
   const values = settings.values;
 
   return (
     <View style={{ gap: 16 }}>
+      {sidebarView ? <SidebarViewActivationSection sidebarView={sidebarView} /> : null}
       {layoutSettings ? (
         <CardDisplaySettingsSection layoutSettings={layoutSettings} theme={theme} />
       ) : null}
@@ -432,6 +523,13 @@ function ReadySettingsForm({
             disabled={settings.saving}
             onValueChange={(wakeOnAgentAttention) => savePatch({ wakeOnAgentAttention })}
           />
+          <SettingsSwitch
+            label="Notify when snoozed workspace wakes"
+            hint="Send a Paseo notification when a time- or GitHub-snoozed workspace wakes up."
+            value={values.notifyOnSnoozeWake}
+            disabled={settings.saving}
+            onValueChange={(notifyOnSnoozeWake) => savePatch({ notifyOnSnoozeWake })}
+          />
         </SettingsCard>
       </SettingsSection>
 
@@ -464,7 +562,9 @@ function ReadySettingsForm({
 
       {settings.saveError ? (
         <SettingsRow label="Save error">
-          <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{settings.saveError}</Text>
+          <Text style={{ color: colors.statusDanger, fontSize: typography.bodySize }}>
+            {settings.saveError}
+          </Text>
         </SettingsRow>
       ) : null}
     </View>

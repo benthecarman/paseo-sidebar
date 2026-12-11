@@ -14,11 +14,9 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   DEFAULT_SIDEBAR_STATE,
-  ICON_META_KEY,
   SNOOZE_META_KEY,
   STATE_META_KEY,
   parseSidebarStateValue,
-  parseWorkspaceProjectIconValue,
   parseWorkspaceSnoozeValue,
   readSidebarState,
   readWorkspacePr,
@@ -39,7 +37,7 @@ import {
   type CardDisplaySettings,
   type SidebarHostValues,
 } from "../shared/settings";
-import { reportWorkspaceProjectIcon } from "./icon-store";
+import { resolveSidebarTypography, sameThemeFontSizes } from "../shared/typography";
 import { LinkGitHubModal } from "./link-github-modal";
 import { SnoozeModal, type SnoozeModalInitialMode } from "./snooze-modal";
 import {
@@ -72,11 +70,6 @@ const EMPTY_REFS: readonly WorkspaceRef[] = Object.freeze([]);
 
 const selectSidebarStateRaw = (ws: PluginWorkspaceSnapshot) => ws.metadata?.[STATE_META_KEY] ?? null;
 const selectSnoozeRaw = (ws: PluginWorkspaceSnapshot) => ws.metadata?.[SNOOZE_META_KEY] ?? null;
-const selectProjectIconRaw = (ws: PluginWorkspaceSnapshot) => ({
-  hostId: ws.hostId,
-  projectId: ws.projectId,
-  raw: ws.metadata?.[ICON_META_KEY] ?? null,
-});
 
 function sameThemeColors(a: PluginTheme["colors"], b: PluginTheme["colors"]): boolean {
   return (
@@ -96,12 +89,15 @@ function sameThemeColors(a: PluginTheme["colors"], b: PluginTheme["colors"]): bo
 }
 
 /**
- * Paseo's `toPluginTheme(theme)` allocates a fresh `{ colors }` object on every SidebarView render.
- * Stabilizing by color values lets `React.memo(WorkspaceRow)` skip unrelated rows when selection changes.
+ * Paseo's `toPluginTheme(theme)` allocates a fresh `{ colors, fontSize }` object on every SidebarView render.
+ * Stabilizing by color and fontSize values lets `React.memo(WorkspaceRow)` skip unrelated rows when selection changes.
  */
 function useStableTheme(theme: PluginTheme): PluginTheme {
   const ref = useRef<PluginTheme>(theme);
-  if (!sameThemeColors(ref.current.colors, theme.colors)) {
+  if (
+    !sameThemeColors(ref.current.colors, theme.colors) ||
+    !sameThemeFontSizes(ref.current.fontSize, theme.fontSize)
+  ) {
     ref.current = theme;
   }
   return ref.current;
@@ -190,7 +186,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     let settled: readonly WorkspaceRef[] = EMPTY_REFS;
     let hidden: readonly WorkspaceRef[] = EMPTY_REFS;
     let timedSnoozes: readonly WorkspaceRef[] = EMPTY_REFS;
-    let iconCarriers: readonly WorkspaceRef[] = EMPTY_REFS;
     let titleErrors: readonly WorkspaceRef[] = EMPTY_REFS;
     for (const group of groups) {
       switch (group.key) {
@@ -212,15 +207,12 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
         case "timed_snooze":
           timedSnoozes = group.items;
           break;
-        case "icon_carrier":
-          iconCarriers = group.items;
-          break;
         case "title_error":
           titleErrors = group.items;
           break;
       }
     }
-    return { pinned, active, snoozed, settled, hidden, timedSnoozes, iconCarriers, titleErrors };
+    return { pinned, active, snoozed, settled, hidden, timedSnoozes, titleErrors };
   }, [groups]);
 
   const soonestTimeSnoozeRef = buckets.timedSnoozes[0] ?? null;
@@ -334,6 +326,10 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   );
 
   const { colors } = stableTheme;
+  const typography = useMemo(
+    () => resolveSidebarTypography(stableTheme.fontSize),
+    [stableTheme.fontSize],
+  );
   const activeWorkspace = view.active.workspace;
   const activeKey = activeWorkspace?.key ?? null;
 
@@ -376,10 +372,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
 
   return (
     <View style={{ flex: 1 }}>
-      {/* Targeted lightweight background observers (only for icon carriers, active workspace, 1 timer, errors) */}
-      {layoutValues.cardDisplay.showProjectIcon && buckets.iconCarriers.length > 0 ? (
-        <ProjectIconBridge refs={buckets.iconCarriers} />
-      ) : null}
+      {/* Targeted lightweight background observers (active workspace, 1 timer, title errors) */}
       {soonestTimeSnoozeRef ? (
         <SnoozeWakeScheduler reference={soonestTimeSnoozeRef} nowMs={nowMs} onWake={setNowMs} />
       ) : null}
@@ -406,7 +399,8 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           <Text
             style={{
               color: colors.foregroundMuted,
-              fontSize: 12,
+              fontSize: typography.bodySize,
+              lineHeight: typography.bodyLineHeight,
               paddingHorizontal: 14,
               paddingVertical: 14,
             }}
@@ -458,7 +452,13 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
                     onPress={() => setSettledLimit((n) => n + SETTLED_PAGE_SIZE)}
                     style={{ paddingHorizontal: 14, paddingVertical: 8 }}
                   >
-                    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                    <Text
+                      style={{
+                        color: colors.foregroundMuted,
+                        fontSize: typography.captionSize,
+                        lineHeight: typography.captionLineHeight,
+                      }}
+                    >
                       Show {Math.min(SETTLED_PAGE_SIZE, remainingSettled)} more ({remainingSettled}{" "}
                       remaining)
                     </Text>
@@ -538,47 +538,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     </View>
   );
 }
-
-/**
- * Observes ONLY the ~1 representative workspace per project carrying a cached icon,
- * pushing updates into the per-project icon store so InboxSidebarView never re-renders.
- */
-const ProjectIconBridge = memo(function ProjectIconBridge({
-  refs,
-}: {
-  readonly refs: ReadonlyArray<WorkspaceRef>;
-}) {
-  return (
-    <>
-      {refs.map((ref) => (
-        <ProjectIconObserver key={ref.key} reference={ref} />
-      ))}
-    </>
-  );
-});
-
-const ProjectIconObserver = memo(function ProjectIconObserver({
-  reference,
-}: {
-  readonly reference: WorkspaceRef;
-}) {
-  const data = useWorkspace(reference, selectProjectIconRaw);
-
-  useEffect(() => {
-    if (!data) {
-      reportWorkspaceProjectIcon(reference.key, null, null);
-      return;
-    }
-    const icon = parseWorkspaceProjectIconValue(data.raw);
-    reportWorkspaceProjectIcon(reference.key, icon ? `${data.hostId}:${data.projectId}` : null, icon);
-  }, [reference.key, data]);
-
-  useEffect(() => {
-    return () => reportWorkspaceProjectIcon(reference.key, null, null);
-  }, [reference.key]);
-
-  return null;
-});
 
 /**
  * Schedules a single setTimeout for the single soonest-expiring time snooze.
@@ -1010,6 +969,7 @@ const ShelfHeader = memo(function ShelfHeader({
 }) {
   const [hovered, setHovered] = useState(false);
   const hoverProps = useMemo(() => webHoverProps(setHovered), []);
+  const typography = useMemo(() => resolveSidebarTypography(theme.fontSize), [theme.fontSize]);
 
   return (
     <Pressable
@@ -1040,7 +1000,8 @@ const ShelfHeader = memo(function ShelfHeader({
       <Text
         style={{
           color: hovered ? theme.colors.foreground : color,
-          fontSize: 11,
+          fontSize: typography.captionSize,
+          lineHeight: typography.captionLineHeight,
           fontWeight: "600",
         }}
       >
@@ -1049,7 +1010,8 @@ const ShelfHeader = memo(function ShelfHeader({
       <Text
         style={{
           color: hovered ? theme.colors.foreground : theme.colors.foregroundMuted,
-          fontSize: 11,
+          fontSize: typography.captionSize,
+          lineHeight: typography.captionLineHeight,
         }}
       >
         {count}

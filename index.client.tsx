@@ -5,7 +5,10 @@ import {
   readWorkspacePr,
   resolveEffectiveGitHubTarget,
 } from "./shared/metadata";
-import { InboxSidebarSettingsScreen } from "./client/settings-screen";
+import {
+  createInboxSidebarSettingsScreen,
+  INBOX_SIDEBAR_VIEW_ID,
+} from "./client/settings-screen";
 import { InboxSidebarView } from "./client/sidebar-view";
 import {
   hideWorkspace,
@@ -20,7 +23,7 @@ import {
 
 export default function contribute(client: PluginClientContext) {
   const removeView = client.addSidebarView({
-    id: "inbox",
+    id: INBOX_SIDEBAR_VIEW_ID,
     title: "Better Sidebar",
     description:
       "Pinned, Active, Snoozed (with GitHub activity wake), Settled, and Hidden shelves.",
@@ -31,8 +34,40 @@ export default function contribute(client: PluginClientContext) {
     id: "settings",
     title: "Better Sidebar",
     icon: "Inbox",
-    Component: InboxSidebarSettingsScreen,
+    Component: createInboxSidebarSettingsScreen(client.sidebarView),
   });
+
+  const removeToggleSidebarAction =
+    client.sidebarView && client.addAction
+      ? client.addAction({
+          id: "toggle-sidebar-view",
+          title: "Toggle Better Sidebar view",
+          icon: "PanelLeft",
+          context: "global",
+          async run() {
+            await client.sidebarView.toggle(INBOX_SIDEBAR_VIEW_ID);
+          },
+        })
+      : null;
+
+  const removeToggleSidebarCmd = client.sidebarView
+    ? removeToggleSidebarAction
+      ? client.addCommandCenterItem({
+          id: "toggle-sidebar-view",
+          action: "toggle-sidebar-view",
+          keywords: ["sidebar", "better sidebar", "inbox", "default", "switch", "view"],
+        })
+      : client.addCommandCenterItem({
+          id: "toggle-sidebar-view",
+          title: "Toggle Better Sidebar view",
+          icon: "PanelLeft",
+          context: "global",
+          keywords: ["sidebar", "better sidebar", "inbox", "default", "switch", "view"],
+          async onSelect() {
+            await client.sidebarView.toggle(INBOX_SIDEBAR_VIEW_ID);
+          },
+        })
+    : null;
 
   const removeSnoozeGitHubCmd = client.addCommandCenterItem({
     id: "snooze-github",
@@ -126,6 +161,8 @@ export default function contribute(client: PluginClientContext) {
     removeToggleSettleCmd();
     removeWakeCmd();
     removeSnoozeGitHubCmd();
+    removeToggleSidebarCmd?.();
+    removeToggleSidebarAction?.();
     removeSettings();
     removeView();
   };

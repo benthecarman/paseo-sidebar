@@ -5,6 +5,7 @@
   "icon": "assets/icon.png",
   "media": ["assets/screenshot.png"],
   "requirements": {
-    "paseo": ">=0.19.2"
+    "paseo": ">=0.19.2",
+    "app": ">=0.21.0"
   }
 }

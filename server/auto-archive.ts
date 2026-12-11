@@ -1,3 +1,4 @@
+import type { WorkspaceIndicator } from "@getpaseo/plugin";
 import { execCommand } from "@getpaseo/plugin/server";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
@@ -15,7 +16,7 @@ export type AutoArchiveReason = "pr_merged" | "inactivity" | "unchanged";
 
 export interface AutoArchiveWorkspaceInput {
   readonly id: string;
-  readonly status: "needs_input" | "failed" | "running" | "attention" | "done";
+  readonly status: WorkspaceIndicator;
   readonly projectKind: "directory" | "git" | "non_git";
   readonly workspaceKind: "directory" | "worktree" | "checkout" | "local_checkout";
   readonly workspaceDirectory: string | null;
@@ -118,6 +119,7 @@ export function isAutoArchiveEligiblePrecheck(input: {
   if (workspace.pinnedAt != null || snooze !== null) return false;
   if (
     workspace.status === "running" ||
+    workspace.status === "waiting" ||
     workspace.status === "needs_input" ||
     workspace.status === "failed"
   ) {

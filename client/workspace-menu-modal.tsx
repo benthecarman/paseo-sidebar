@@ -10,6 +10,7 @@ import type {
 } from "../shared/metadata";
 import type { SidebarSection } from "../shared/sections";
 import { resolveSnoozePresets } from "../shared/snooze";
+import { resolveSidebarTypography } from "../shared/typography";
 import {
   clampMenuPosition,
   openExternal,
@@ -183,6 +184,7 @@ export function WorkspaceMenuModal({
   const backdropContextProps = useMemo(() => webBackdropContextMenuProps(close), [close]);
 
   const { colors } = theme;
+  const typography = resolveSidebarTypography(theme.fontSize);
   const runAndClose = (fn: () => void) => () => {
     onOpenChange(false);
     fn();
@@ -524,7 +526,7 @@ export function WorkspaceMenuModal({
       <Modal.Content>
         {renaming ? (
           <View style={{ gap: 10 }}>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: typography.bodySize }}>
               Rename workspace (leave empty to reset to branch name):
             </Text>
             <TextInput
@@ -545,7 +547,7 @@ export function WorkspaceMenuModal({
                 borderRadius: 6,
                 paddingHorizontal: 10,
                 paddingVertical: 8,
-                fontSize: 13,
+                fontSize: typography.inputSize,
               }}
             />
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
@@ -566,7 +568,9 @@ export function WorkspaceMenuModal({
                   borderColor: colors.border,
                 }}
               >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Cancel</Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: typography.bodySize }}>
+                  Cancel
+                </Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -580,7 +584,13 @@ export function WorkspaceMenuModal({
                   backgroundColor: colors.accent,
                 }}
               >
-                <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
+                <Text
+                  style={{
+                    color: colors.accentForeground,
+                    fontSize: typography.bodySize,
+                    fontWeight: "600",
+                  }}
+                >
                   Save
                 </Text>
               </Pressable>
@@ -625,6 +635,7 @@ function MenuItem({
     [onHoverIn],
   );
   const ink = disabled ? theme.colors.foregroundMuted : (color ?? theme.colors.foreground);
+  const typography = resolveSidebarTypography(theme.fontSize);
 
   return (
     <Pressable
@@ -644,7 +655,15 @@ function MenuItem({
       })}
     >
       <Icon name={icon} size={13} color={ink} />
-      <Text numberOfLines={1} style={{ color: ink, fontSize: 12, lineHeight: 16, flex: 1 }}>
+      <Text
+        numberOfLines={1}
+        style={{
+          color: ink,
+          fontSize: typography.bodySize,
+          lineHeight: typography.bodyLineHeight,
+          flex: 1,
+        }}
+      >
         {label}
       </Text>
       {chevron ? <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} /> : null}
@@ -663,6 +682,7 @@ function SubmenuItem({
 }) {
   const [hovered, setHovered] = useState(false);
   const hoverProps = useMemo(() => webHoverProps(setHovered), []);
+  const typography = resolveSidebarTypography(theme.fontSize);
 
   return (
     <Pressable
@@ -680,7 +700,12 @@ function SubmenuItem({
     >
       <Text
         numberOfLines={1}
-        style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 16, flex: 1 }}
+        style={{
+          color: theme.colors.foreground,
+          fontSize: typography.bodySize,
+          lineHeight: typography.bodyLineHeight,
+          flex: 1,
+        }}
       >
         {label}
       </Text>

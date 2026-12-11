@@ -28,7 +28,7 @@ export default function contribute(server: PluginServerContext) {
 
   const ensureMonitor = (paseo: Parameters<typeof createMonitor>[0]) => {
     if (!monitor) {
-      monitor = createMonitor(paseo, authStore);
+      monitor = createMonitor(paseo, authStore, server.notifications);
       monitor.updateSettings(currentSettings);
     }
     if (!started) {
@@ -117,6 +117,7 @@ export default function contribute(server: PluginServerContext) {
 function createMonitor(
   paseo: ConstructorParameters<typeof WorkspaceMonitor>[0],
   authStore: GitHubAuthStore,
+  notifications?: PluginServerContext["notifications"],
 ): WorkspaceMonitor {
-  return new WorkspaceMonitor(paseo, authStore);
+  return new WorkspaceMonitor(paseo, authStore, { notifications });
 }

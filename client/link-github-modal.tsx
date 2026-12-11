@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { parseGitHubUrl } from "../shared/github-url";
 import type { GitHubTarget } from "../shared/metadata";
+import { resolveSidebarTypography } from "../shared/typography";
 
 export function LinkGitHubModal({
   open,
@@ -69,12 +70,19 @@ export function LinkGitHubModal({
   }, [onSave, onOpenChange]);
 
   const { colors } = theme;
+  const typography = resolveSidebarTypography(theme.fontSize);
 
   return (
     <Modal title={`Link PR or Issue — ${workspaceTitle}`} open={open} onOpenChange={onOpenChange}>
       <Modal.Content>
         <View style={{ gap: 12 }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+          <Text
+            style={{
+              color: colors.foregroundMuted,
+              fontSize: typography.bodySize,
+              lineHeight: typography.bodyLineHeight + 1,
+            }}
+          >
             Paste a GitHub pull request or issue URL to override auto-detection for this workspace.
           </Text>
           <TextInput
@@ -95,11 +103,11 @@ export function LinkGitHubModal({
               borderRadius: 6,
               paddingHorizontal: 10,
               paddingVertical: 8,
-              fontSize: 13,
+              fontSize: typography.inputSize,
             }}
           />
           {error ? (
-            <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text>
+            <Text style={{ color: colors.statusDanger, fontSize: typography.bodySize }}>{error}</Text>
           ) : null}
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
             {currentTarget ? (
@@ -115,7 +123,9 @@ export function LinkGitHubModal({
                   borderColor: colors.border,
                 }}
               >
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Use auto-detect</Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: typography.bodySize }}>
+                  Use auto-detect
+                </Text>
               </Pressable>
             ) : null}
             <Pressable
@@ -129,7 +139,13 @@ export function LinkGitHubModal({
                 backgroundColor: colors.accent,
               }}
             >
-              <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
+              <Text
+                style={{
+                  color: colors.accentForeground,
+                  fontSize: typography.bodySize,
+                  fontWeight: "600",
+                }}
+              >
                 {saving ? "Saving…" : "Save"}
               </Text>
             </Pressable>
