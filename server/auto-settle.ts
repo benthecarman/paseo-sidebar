@@ -91,18 +91,53 @@ export function evaluateAutoSettleCandidate(input: {
 
   // 3. Inactivity (never auto-settle a snoozed workspace for inactivity)
   if (settings.inactivitySettleDays > 0 && !snooze) {
-    const latestActivityMs = Math.max(
-      parseMs(workspace.lastPromptAt),
-      parseMs(workspace.statusEnteredAt),
-      parseMs(workspace.activityAt),
-      parseMs(state.unsettledAt),
-      parseMs(state.woke?.at),
-      parseMs(workspace.createdAt),
-    );
+    const latestActivityMs = computeAutoSettleActivityAtMs(workspace, state);
     if (latestActivityMs > 0 && nowMs - latestActivityMs >= settings.inactivitySettleDays * DAY_MS) {
       return { shouldSettle: true, reason: "inactivity", verifyClosedPrNotMasked: false };
     }
   }
 
   return no;
+}
+
+function computeAutoSettleActivityAtMs(
+  workspace: AutoSettleWorkspaceInput,
+  state: WorkspaceSidebarState,
+): number {
+  return Math.max(
+    parseMs(workspace.lastPromptAt),
+    parseMs(workspace.statusEnteredAt),
+    parseMs(workspace.activityAt),
+    parseMs(state.unsettledAt),
+    parseMs(state.woke?.at),
+    parseMs(workspace.createdAt),
+  );
+}
+
+/**
+ * Compute the epoch timestamp (ms) when a workspace becomes eligible for
+ * inactivity auto-settle, or `null` if it is not a candidate. Used to drive
+ * zero-idle event-driven scheduling instead of fixed-interval polling.
+ */
+export function computeNextInactivitySettleMs(input: {
+  readonly workspace: AutoSettleWorkspaceInput;
+  readonly state: WorkspaceSidebarState;
+  readonly snooze: WorkspaceSnooze | null;
+  readonly settings: Pick<SidebarHostValues, "inactivitySettleDays">;
+}): number | null {
+  const { workspace, state, snooze, settings } = input;
+  if (settings.inactivitySettleDays <= 0) return null;
+  if (workspace.background || workspace.archivingAt != null) return null;
+  if (state.settled || state.hidden || state.autoSettleDisabled || snooze !== null) return null;
+  if (
+    workspace.status === "running" ||
+    workspace.status === "waiting" ||
+    workspace.status === "needs_input" ||
+    workspace.status === "failed"
+  ) {
+    return null;
+  }
+  const latestActivityMs = computeAutoSettleActivityAtMs(workspace, state);
+  if (latestActivityMs <= 0) return null;
+  return latestActivityMs + settings.inactivitySettleDays * DAY_MS;
 }

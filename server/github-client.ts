@@ -707,6 +707,30 @@ interface CheckoutRemotesCacheEntry {
 }
 
 const BRANCH_LOOKUP_CACHE_TTL_MS = 10 * 60_000;
+const MAX_BRANCH_CACHE_ENTRIES = 128;
+
+function setBoundedTimedEntry<T extends { readonly resolvedAtMs: number }>(
+  map: Map<string, T>,
+  key: string,
+  value: T,
+  nowMs: number,
+  ttlMs: number,
+  maxEntries: number,
+): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size <= maxEntries) return;
+  for (const [k, entry] of map) {
+    if (nowMs - entry.resolvedAtMs >= ttlMs) {
+      map.delete(k);
+    }
+  }
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 export class BranchPrResolver {
   private readonly cache = new Map<string, BranchLookupCacheEntry>();
@@ -755,7 +779,14 @@ export class BranchPrResolver {
       primaryOwner,
       allowedOwners,
     };
-    this.remotesCache.set(remotesKey, entry);
+    setBoundedTimedEntry(
+      this.remotesCache,
+      remotesKey,
+      entry,
+      nowMs,
+      BRANCH_LOOKUP_CACHE_TTL_MS,
+      MAX_BRANCH_CACHE_ENTRIES,
+    );
     return entry;
   }
 
@@ -867,7 +898,14 @@ export class BranchPrResolver {
       }
 
       const selected = selectPreferredBranchPr(candidates, { primaryOwner, allowedOwners });
-      this.cache.set(cacheKey, { resolvedAtMs: nowMs, pr: selected });
+      setBoundedTimedEntry(
+        this.cache,
+        cacheKey,
+        { resolvedAtMs: nowMs, pr: selected },
+        nowMs,
+        BRANCH_LOOKUP_CACHE_TTL_MS,
+        MAX_BRANCH_CACHE_ENTRIES,
+      );
       return selected;
     })().finally(() => {
       if (this.inFlight.get(cacheKey) === promise) {

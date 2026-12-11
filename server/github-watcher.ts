@@ -138,6 +138,73 @@ function parseMs(iso: string | null | undefined): number {
 }
 
 /**
+ * Fast-path state transition check from Stage-1 probe or Stage-2 detail:
+ * when an OPEN PR merges/closes or an OPEN issue closes, returns the final
+ * auto-settle or wake outcome immediately without requiring a Stage-2 detail fetch.
+ */
+export function evaluateTargetStateTransition(input: {
+  readonly github: GitHubSnooze;
+  readonly state: WorkspaceSidebarState;
+  readonly currentState: string;
+  readonly updatedAt: string | null;
+  readonly settings: Pick<SidebarHostValues, "settleOnPrMerged" | "settleOnPrClosed">;
+  readonly nowIso: string;
+}): GitHubActivityOutcome | null {
+  const { github, state, currentState, updatedAt, settings, nowIso } = input;
+  const baseline = github.baseline;
+  if (!baseline || baseline.prState !== "OPEN") return null;
+
+  const target: GitHubTarget = github.target;
+  if (target.kind === "pr" && currentState !== "OPEN") {
+    if (currentState === "MERGED") {
+      if (settings.settleOnPrMerged && !state.autoSettleDisabled) {
+        return { kind: "auto_settle", reason: "pr_merged" };
+      }
+      return {
+        kind: "wake",
+        woke: {
+          at: updatedAt ?? nowIso,
+          reason: "github_pr_state",
+          summary: `PR #${target.number} merged`,
+          actor: null,
+          url: target.url,
+        },
+      };
+    }
+    if (currentState === "CLOSED") {
+      if (settings.settleOnPrClosed && !state.autoSettleDisabled) {
+        return { kind: "auto_settle", reason: "pr_closed" };
+      }
+      return {
+        kind: "wake",
+        woke: {
+          at: updatedAt ?? nowIso,
+          reason: "github_pr_state",
+          summary: `PR #${target.number} closed`,
+          actor: null,
+          url: target.url,
+        },
+      };
+    }
+  }
+
+  if (target.kind === "issue" && currentState === "CLOSED") {
+    return {
+      kind: "wake",
+      woke: {
+        at: updatedAt ?? nowIso,
+        reason: "github_pr_state",
+        summary: `Issue #${target.number} closed`,
+        actor: null,
+        url: target.url,
+      },
+    };
+  }
+
+  return null;
+}
+
+/**
  * Pure event-diffing engine: compares fresh Stage-2 PR/Issue detail against the
  * workspace's snooze baseline, applying self + configurable bot filters and
  * returning the highest-signal wake reason (or auto-settle on PR merge/close).
@@ -160,53 +227,16 @@ export function evaluateGitHubActivity(input: {
   const triggers = github.triggers;
   const filterOpts = { selfLogin, selfEmails, settings };
 
-  // 1. PR merged / closed handling (interacts with auto-settle rules)
-  if (target.kind === "pr" && baseline.prState === "OPEN" && detail.state !== "OPEN") {
-    if (detail.state === "MERGED") {
-      if (settings.settleOnPrMerged && !state.autoSettleDisabled) {
-        return { kind: "auto_settle", reason: "pr_merged" };
-      }
-      return {
-        kind: "wake",
-        woke: {
-          at: detail.updatedAt ?? nowIso,
-          reason: "github_pr_state",
-          summary: `PR #${target.number} merged`,
-          actor: null,
-          url: target.url,
-        },
-      };
-    }
-    if (detail.state === "CLOSED") {
-      if (settings.settleOnPrClosed && !state.autoSettleDisabled) {
-        return { kind: "auto_settle", reason: "pr_closed" };
-      }
-      return {
-        kind: "wake",
-        woke: {
-          at: detail.updatedAt ?? nowIso,
-          reason: "github_pr_state",
-          summary: `PR #${target.number} closed`,
-          actor: null,
-          url: target.url,
-        },
-      };
-    }
-  }
-
-  // Issue closed handling
-  if (target.kind === "issue" && baseline.prState === "OPEN" && detail.state === "CLOSED") {
-    return {
-      kind: "wake",
-      woke: {
-        at: detail.updatedAt ?? nowIso,
-        reason: "github_pr_state",
-        summary: `Issue #${target.number} closed`,
-        actor: null,
-        url: target.url,
-      },
-    };
-  }
+  // 1. PR merged / closed and issue closed handling (interacts with auto-settle rules)
+  const stateTransition = evaluateTargetStateTransition({
+    github,
+    state,
+    currentState: detail.state,
+    updatedAt: detail.updatedAt,
+    settings,
+    nowIso,
+  });
+  if (stateTransition) return stateTransition;
 
   const snoozedMs = parseMs(snooze.snoozedAt);
   const reviewFloorMs = Math.max(parseMs(baseline.lastReviewAt), snoozedMs);

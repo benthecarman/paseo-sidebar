@@ -64,10 +64,11 @@ import {
   isTerminalBlockingWorktree,
   parseDefaultBranchFromRemoteHeadRef,
   parsePorcelainV2WorktreeStatus,
+  resolveProjectRootEntries,
   verifyWorktreeDirectorySafety,
   type AutoArchiveWorkspaceInput,
 } from "../server/auto-archive";
-import { evaluateAutoSettleCandidate } from "../server/auto-settle";
+import { computeNextInactivitySettleMs, evaluateAutoSettleCandidate } from "../server/auto-settle";
 import {
   assertAuthMatchesEndpoint,
   buildScopedGhAuthEnv,
@@ -2332,7 +2333,6 @@ describe("Auto-archive settled worktrees (guards & rules)", () => {
       const monitor = new WorkspaceMonitor(
         fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
         new GitHubAuthStore(),
-        { paseoHome: join(root, "paseo-home") },
       );
       monitorRef = monitor;
 
@@ -3242,6 +3242,311 @@ describe("Snooze wake notifications", () => {
       }
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe("Daemon polling, caching, and scheduling optimizations", () => {
+  it("resolves merged GitHub snoozes directly from Stage-1 probe without a Stage-2 detail query", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+    const originalFetch = globalThis.fetch;
+    const queries: string[] = [];
+
+    const prTarget = {
+      kind: "pr" as const,
+      host: "github.com",
+      owner: "org",
+      repo: "repo",
+      number: 77,
+      url: "https://github.com/org/repo/pull/77",
+    };
+
+    const ws = {
+      id: "ws_fast_merge",
+      projectId: "prj_1",
+      projectDisplayName: "demo",
+      projectRootPath: "/tmp/demo",
+      projectKind: "git" as const,
+      workspaceKind: "worktree" as const,
+      workspaceDirectory: "/tmp/demo",
+      name: "ws_fast_merge",
+      title: "Ship optimization",
+      status: "done" as const,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      lastUserMessageAt: null,
+      statusEnteredAt: "2026-12-10T10:00:00.000Z",
+      activityAt: "2026-12-10T10:00:00.000Z",
+      projectCustomIconRevision: null,
+      metadata: {
+        [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, autoSettleDisabled: false },
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: "2026-12-10T11:00:00.000Z",
+          snoozedUntil: null,
+          github: {
+            target: prTarget,
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline: {
+              capturedAt: "2026-12-10T11:00:00.000Z",
+              prState: "OPEN",
+              updatedAt: "2026-12-10T11:00:00.000Z",
+              headSha: "abc123",
+              lastCommentAt: "2026-12-10T11:00:00.000Z",
+              lastReviewAt: "2026-12-10T11:00:00.000Z",
+              checksState: null,
+            },
+            status: "watching",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        } satisfies WorkspaceSnooze,
+      } as Record<string, unknown>,
+    };
+
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+      const q = parsed.query ?? "";
+      queries.push(q);
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { remaining: 4999, resetAt: "2026-12-10T13:00:00.000Z" },
+            t0: {
+              pullRequest: {
+                state: "MERGED",
+                isDraft: false,
+                updatedAt: "2026-12-10T12:00:30.000Z",
+                mergedAt: "2026-12-10T12:00:30.000Z",
+                closedAt: "2026-12-10T12:00:30.000Z",
+                reviewDecision: "APPROVED",
+                headRefOid: "abc123",
+                comments: { totalCount: 0 },
+                reviews: { totalCount: 0 },
+                reviewThreads: { totalCount: 0 },
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch;
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: () => () => {},
+        list: async () => ({
+          entries: [ws],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            ws.metadata = { ...ws.metadata, ...patch };
+          },
+        }),
+      },
+      agents: { list: async () => ({ entries: [] }) },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      new GitHubAuthStore(),
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      githubToken: "ghp_test",
+      pollIntervalSeconds: 60,
+      inactivitySettleDays: 0,
+      settleOnPrMerged: true,
+    });
+
+    try {
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(60_500);
+
+      // Exactly 1 GraphQL call (Stage-1 probe only; zero Stage-2 detail or viewer calls)
+      expect(queries).toHaveLength(1);
+      expect(queries[0]).toContain("t0:");
+      expect(queries[0]).not.toContain("reviewThreads(last:");
+      expect(readWorkspaceSnooze(ws.metadata)).toBeNull();
+      expect(readSidebarState(ws.metadata).settled).toBe(true);
+      expect(readSidebarState(ws.metadata).settledReason).toBe("pr_merged");
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("deduplicates concurrent baseline captures across rapid workspace updates", async () => {
+    const originalFetch = globalThis.fetch;
+    let fetchCount = 0;
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+
+    globalThis.fetch = (async () => {
+      fetchCount += 1;
+      await fetchGate;
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { remaining: 4999, resetAt: "2026-12-10T13:00:00.000Z" },
+            repository: {
+              issue: {
+                state: "OPEN",
+                updatedAt: "2026-12-10T11:00:00.000Z",
+                comments: { nodes: [] },
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch;
+
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    const ws = {
+      id: "ws_dedupe_base",
+      projectId: "prj_1",
+      projectDisplayName: "demo",
+      projectRootPath: "/tmp/demo",
+      projectKind: "git" as const,
+      workspaceKind: "worktree" as const,
+      workspaceDirectory: "/tmp/demo",
+      name: "ws_dedupe_base",
+      title: "Dedupe baseline",
+      status: "done" as const,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      lastUserMessageAt: null,
+      statusEnteredAt: "2026-12-10T10:00:00.000Z",
+      activityAt: "2026-12-10T10:00:00.000Z",
+      projectCustomIconRevision: null,
+      metadata: {
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: "2026-12-10T11:00:00.000Z",
+          snoozedUntil: null,
+          github: {
+            target: {
+              kind: "issue",
+              host: "github.com",
+              owner: "org",
+              repo: "repo",
+              number: 9,
+              url: "https://github.com/org/repo/issues/9",
+            },
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline: null,
+            status: "pending_baseline",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        } satisfies WorkspaceSnooze,
+      } as Record<string, unknown>,
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [ws],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            ws.metadata = { ...ws.metadata, ...patch };
+          },
+        }),
+      },
+      agents: { list: async () => ({ entries: [] }) },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      new GitHubAuthStore(),
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      githubToken: "ghp_test",
+      inactivitySettleDays: 0,
+    });
+
+    try {
+      await monitor.start();
+      // Emit multiple rapid workspace updates while baseline fetch is still in flight
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws } });
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws } });
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws } });
+      releaseFetch();
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(fetchCount).toBe(1);
+      expect(readWorkspaceSnooze(ws.metadata)?.github?.status).toBe("watching");
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("computes exact event-driven inactivity settle deadlines and supports pre-resolved project roots", async () => {
+    const createdAt = "2026-12-01T10:00:00.000Z";
+    const expected3Days = Date.parse(createdAt) + 3 * 24 * 60 * 60_000;
+
+    expect(
+      computeNextInactivitySettleMs({
+        workspace: { id: "1", status: "done", createdAt },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: null,
+        settings: { inactivitySettleDays: 3 },
+      }),
+    ).toBe(expected3Days);
+
+    expect(
+      computeNextInactivitySettleMs({
+        workspace: { id: "1", status: "waiting", createdAt },
+        state: DEFAULT_SIDEBAR_STATE,
+        snooze: null,
+        settings: { inactivitySettleDays: 3 },
+      }),
+    ).toBeNull();
+
+    expect(
+      computeNextInactivitySettleMs({
+        workspace: { id: "1", status: "done", createdAt },
+        state: { ...DEFAULT_SIDEBAR_STATE, settled: true },
+        snooze: null,
+        settings: { inactivitySettleDays: 3 },
+      }),
+    ).toBeNull();
+
+    const tempRoot = await mkdtemp(join(tmpdir(), "paseo-sidebar-roots-"));
+    try {
+      const projDir = join(tempRoot, "proj");
+      const wtDir = join(tempRoot, "wt");
+      await mkdir(projDir, { recursive: true });
+      await mkdir(wtDir, { recursive: true });
+      await writeFile(join(wtDir, ".git"), "gitdir: /tmp/fake\n", "utf8");
+
+      const resolvedRoots = await resolveProjectRootEntries([projDir]);
+      expect((await verifyWorktreeDirectorySafety(wtDir, resolvedRoots)).ok).toBe(true);
+      expect((await verifyWorktreeDirectorySafety(projDir, resolvedRoots)).ok).toBe(false);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
     }
   });
 });

@@ -41,14 +41,16 @@ import {
   isTerminalBlockingWorktree,
   resolveCommitSha,
   resolvePrimaryRemoteName,
+  resolveProjectRootEntries,
   resolveRemoteDefaultBranchName,
   verifyWorktreeDirectorySafety,
   type AutoArchiveReason,
   type AutoArchiveWorkspaceInput,
+  type ResolvedProjectRoot,
   type TerminalEntry,
   type VerifiedPrMergeState,
 } from "./auto-archive";
-import { evaluateAutoSettleCandidate } from "./auto-settle";
+import { computeNextInactivitySettleMs, evaluateAutoSettleCandidate } from "./auto-settle";
 import { GitHubAuthStore } from "./github-auth";
 import {
   BranchPrResolver,
@@ -56,10 +58,13 @@ import {
   fetchTargetDetail,
   probeTargetsBatch,
   type BranchPrCandidate,
+  type GraphQLCallResult,
+  type TargetDetailSnapshot,
 } from "./github-client";
 import {
   buildBaselineFromDetail,
   evaluateGitHubActivity,
+  evaluateTargetStateTransition,
   hasProbeChanged,
   toProbeMemoryState,
   type ProbeMemoryState,
@@ -79,6 +84,9 @@ const AUTO_SETTLE_SWEEP_MS = 5 * 60_000;
 const AUTO_ARCHIVE_SWEEP_MS = 60 * 60_000;
 const MAX_BACKOFF_MS = 15 * 60_000;
 const STARTUP_CONCURRENCY = 4;
+const REPO_BRANCH_CACHE_TTL_MS = 10 * 60_000;
+const DEFAULT_REF_FETCH_COOLDOWN_MS = 2 * 60_000;
+const MAX_REPO_CACHE_ENTRIES = 64;
 
 async function runBounded<T>(
   items: ReadonlyArray<T>,
@@ -133,12 +141,21 @@ export class WorkspaceMonitor {
   private readonly lastTitleRegenHandled = new Map<string, string>();
   private readonly manualPrRefreshSeq = new Map<string, number>();
   private readonly titleRegenInFlight = new Set<string>();
+  private readonly baselineInFlight = new Set<string>();
   private readonly unsettleInFlight = new Set<string>();
   private readonly unsnoozeInFlight = new Set<string>();
   private readonly autoSettleInFlight = new Set<string>();
   private readonly locallySettledIds = new Set<string>();
   private readonly archiveInFlight = new Set<string>();
   private readonly branchResolver = new BranchPrResolver();
+  private readonly repoDefaultBranchCache = new Map<
+    string,
+    {
+      readonly resolvedAtMs: number;
+      readonly info: { readonly remoteName: string; readonly defaultBranch: string } | null;
+    }
+  >();
+  private readonly lastDefaultRefFetchMs = new Map<string, number>();
 
   private settings: SidebarHostValues = DEFAULT_HOST_SETTINGS;
   private disposed = false;
@@ -150,6 +167,7 @@ export class WorkspaceMonitor {
   private timeWakeTimer: TimerHandle | null = null;
   private scheduledTimeWakeTargetMs: number | null = null;
   private autoSettleTimer: TimerHandle | null = null;
+  private scheduledAutoSettleTargetMs: number | null = null;
   private autoArchiveTimer: TimerHandle | null = null;
   private autoArchiveSweepPromise: Promise<void> | null = null;
   private autoArchiveSweepPending = false;
@@ -265,8 +283,11 @@ export class WorkspaceMonitor {
     this.timeWakeTimer = null;
     this.scheduledTimeWakeTargetMs = null;
     this.autoSettleTimer = null;
+    this.scheduledAutoSettleTargetMs = null;
     this.autoArchiveTimer = null;
     this.autoArchiveSweepPending = false;
+    this.repoDefaultBranchCache.clear();
+    this.lastDefaultRefFetchMs.clear();
     this.unsubscribeProjects?.();
     this.unsubscribeProjects = null;
     this.unsubscribeUpdates?.();
@@ -305,6 +326,7 @@ export class WorkspaceMonitor {
     this.branchResolver.clearForWorkspace(workspaceId);
     this.scheduleGitHubPoll();
     this.scheduleTimeWake();
+    this.scheduleAutoSettleSweep();
   }
 
   private onWorkspaceUpsert(workspace: PaseoWorkspace): void {
@@ -433,6 +455,7 @@ export class WorkspaceMonitor {
     if (timeSnoozeChanged) {
       this.scheduleTimeWake();
     }
+    this.scheduleAutoSettleSweep();
   }
 
   private async runStartupSync(): Promise<void> {
@@ -525,6 +548,7 @@ export class WorkspaceMonitor {
     if (this.disposed) return;
     this.scheduleTimeWake();
     await this.runAutoSettleSweep(manualPrOverrides);
+    this.scheduleAutoSettleSweep({ afterSweep: true });
     this.scheduleGitHubPoll();
     if (hasAnyAutoArchiveRule(this.settings)) {
       await this.triggerAutoArchiveSweep();
@@ -977,79 +1001,86 @@ export class WorkspaceMonitor {
   }
 
   private async captureBaselineForWorkspace(workspaceId: string): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || this.baselineInFlight.has(workspaceId)) return;
     const workspace = this.workspaces.get(workspaceId);
     if (!workspace) return;
     const snooze = readWorkspaceSnooze(workspace.metadata);
     if (!snooze?.github || snooze.github.baseline) return;
 
-    const state = readSidebarState(workspace.metadata);
-    const target = snooze.github.target;
-    const matchesManualPr =
-      state.githubTarget?.kind === "pr" &&
-      target.kind === "pr" &&
-      state.githubTarget.url === target.url &&
-      state.githubTarget.number === target.number;
-    const result = await fetchTargetDetail(
-      target,
-      { includeChecks: snooze.github.triggers.checks || matchesManualPr },
-      this.authStore,
-      this.settings,
-    );
+    this.baselineInFlight.add(workspaceId);
+    try {
+      const state = readSidebarState(workspace.metadata);
+      const target = snooze.github.target;
+      const matchesManualPr =
+        state.githubTarget?.kind === "pr" &&
+        target.kind === "pr" &&
+        state.githubTarget.url === target.url &&
+        state.githubTarget.number === target.number;
+      const result = await fetchTargetDetail(
+        target,
+        { includeChecks: snooze.github.triggers.checks || matchesManualPr },
+        this.authStore,
+        this.settings,
+      );
 
-    if (!result.data) {
-      await this.safeSetMetadata(workspaceId, {
+      if (this.disposed) return;
+
+      if (!result.data) {
+        await this.safeSetMetadata(workspaceId, {
+          [SNOOZE_META_KEY]: {
+            ...snooze,
+            github: {
+              ...snooze.github,
+              status: "error",
+              lastError: result.error ?? "Could not fetch GitHub target",
+            },
+          } satisfies WorkspaceSnooze,
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const baseline = buildBaselineFromDetail(result.data, snooze.snoozedAt, nowIso);
+      this.probeMemory.set(workspaceId, {
+        updatedAt: result.data.updatedAt,
+        headSha: result.data.headSha,
+        state: result.data.state,
+        commentsCount: result.data.comments.length,
+        reviewsCount: result.data.reviews.length,
+        reviewThreadsCount: 0,
+        checksState: result.data.checksState,
+      });
+
+      const latestWorkspace = this.workspaces.get(workspaceId) ?? workspace;
+      const latestState = readSidebarState(latestWorkspace.metadata);
+      const patch: Record<string, unknown> = {
         [SNOOZE_META_KEY]: {
           ...snooze,
           github: {
             ...snooze.github,
-            status: "error",
-            lastError: result.error ?? "Could not fetch GitHub target",
+            baseline,
+            status: "watching",
+            lastError: null,
           },
         } satisfies WorkspaceSnooze,
-      });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    const baseline = buildBaselineFromDetail(result.data, snooze.snoozedAt, nowIso);
-    this.probeMemory.set(workspaceId, {
-      updatedAt: result.data.updatedAt,
-      headSha: result.data.headSha,
-      state: result.data.state,
-      commentsCount: result.data.comments.length,
-      reviewsCount: result.data.reviews.length,
-      reviewThreadsCount: 0,
-      checksState: result.data.checksState,
-    });
-
-    const latestWorkspace = this.workspaces.get(workspaceId) ?? workspace;
-    const latestState = readSidebarState(latestWorkspace.metadata);
-    const patch: Record<string, unknown> = {
-      [SNOOZE_META_KEY]: {
-        ...snooze,
-        github: {
-          ...snooze.github,
-          baseline,
-          status: "watching",
-          lastError: null,
-        },
-      } satisfies WorkspaceSnooze,
-    };
-    if (
-      latestState.githubTarget?.kind === "pr" &&
-      target.kind === "pr" &&
-      latestState.githubTarget.url === target.url &&
-      latestState.githubTarget.number === target.number
-    ) {
-      const nextSummary = buildManualPrSummary(latestState.githubTarget, result.data, nowIso);
-      const currentMirrored = readWorkspacePr(latestWorkspace.metadata);
-      if (!prSummariesEqual(currentMirrored, nextSummary)) {
-        patch[PR_META_KEY] = nextSummary;
+      };
+      if (
+        latestState.githubTarget?.kind === "pr" &&
+        target.kind === "pr" &&
+        latestState.githubTarget.url === target.url &&
+        latestState.githubTarget.number === target.number
+      ) {
+        const nextSummary = buildManualPrSummary(latestState.githubTarget, result.data, nowIso);
+        const currentMirrored = readWorkspacePr(latestWorkspace.metadata);
+        if (!prSummariesEqual(currentMirrored, nextSummary)) {
+          patch[PR_META_KEY] = nextSummary;
+        }
       }
-    }
 
-    await this.safeSetMetadata(workspaceId, patch);
+      await this.safeSetMetadata(workspaceId, patch);
+    } finally {
+      this.baselineInFlight.delete(workspaceId);
+    }
   }
 
   private async pollGitHubTargets(): Promise<void> {
@@ -1170,6 +1201,9 @@ export class WorkspaceMonitor {
 
         const snoozeHandledManualPrIds = new Set<string>();
         const activeSnoozeTargetKeyByWs = new Map<string, string>();
+        const stage2WorkspaceIds: string[] = [];
+        const stage2DetailCache = new Map<string, Promise<GraphQLCallResult<TargetDetailSnapshot>>>();
+
         for (const entry of bucket.snoozes) {
           if (this.disposed) return;
           const workspaceId = entry.workspace.id;
@@ -1192,16 +1226,6 @@ export class WorkspaceMonitor {
             continue;
           }
 
-          // Clear transient error status if probe succeeded.
-          if (entry.github.status === "error") {
-            await this.safeSetMetadata(workspaceId, {
-              [SNOOZE_META_KEY]: {
-                ...entry.snooze,
-                github: { ...entry.github, status: "watching", lastError: null },
-              } satisfies WorkspaceSnooze,
-            });
-          }
-
           const previous = this.probeMemory.get(workspaceId);
           const changed = hasProbeChanged(
             probe,
@@ -1211,17 +1235,71 @@ export class WorkspaceMonitor {
           );
           this.probeMemory.set(workspaceId, toProbeMemoryState(probe));
 
-          if (!changed) continue;
+          if (!changed) {
+            // Clear transient error status if probe succeeded with no new delta.
+            if (entry.github.status === "error") {
+              await this.safeSetMetadata(workspaceId, {
+                [SNOOZE_META_KEY]: {
+                  ...entry.snooze,
+                  github: { ...entry.github, status: "watching", lastError: null },
+                } satisfies WorkspaceSnooze,
+              });
+            }
+            continue;
+          }
 
-          if (
-            entry.state.githubTarget?.kind === "pr" &&
-            gitHubTargetKey(entry.state.githubTarget) === targetKey
-          ) {
+          const latestWorkspace = this.workspaces.get(workspaceId) ?? entry.workspace;
+          const latestState = readSidebarState(latestWorkspace.metadata);
+          const matchesManualPr =
+            latestState.githubTarget?.kind === "pr" &&
+            gitHubTargetKey(latestState.githubTarget) === targetKey;
+          if (matchesManualPr) {
             snoozeHandledManualPrIds.add(workspaceId);
           }
 
-          // Stage 2: fetch detail ONLY for this workspace whose probe changed!
-          await this.checkSingleGitHubSnooze(workspaceId, false);
+          // Fast path: PR merge/close and Issue close can be resolved directly from Stage-1 probe
+          // without fetching full comments/reviews/commits in Stage 2.
+          const nowIso = new Date().toISOString();
+          const stateTransition = evaluateTargetStateTransition({
+            github: entry.github,
+            state: latestState,
+            currentState: probe.state,
+            updatedAt: probe.updatedAt,
+            settings: this.settings,
+            nowIso,
+          });
+          if (stateTransition) {
+            let manualPrPatch: Record<string, unknown> | undefined;
+            if (matchesManualPr && latestState.githubTarget) {
+              const nextSummary = buildManualPrSummary(latestState.githubTarget, probe, nowIso);
+              const currentMirrored = readWorkspacePr(latestWorkspace.metadata);
+              if (!prSummariesEqual(currentMirrored, nextSummary)) {
+                manualPrPatch = { [PR_META_KEY]: nextSummary };
+              }
+            }
+            if (stateTransition.kind === "wake") {
+              await this.wakeWorkspace(workspaceId, latestState, stateTransition.woke, manualPrPatch);
+            } else if (stateTransition.kind === "auto_settle") {
+              await this.settleWorkspace(
+                workspaceId,
+                latestState,
+                stateTransition.reason,
+                Boolean(latestWorkspace.pinnedAt),
+                manualPrPatch,
+              );
+            }
+            continue;
+          }
+
+          // Queue Stage-2 detail fetch (which also clears any transient error in one write).
+          stage2WorkspaceIds.push(workspaceId);
+        }
+
+        if (stage2WorkspaceIds.length > 0) {
+          await runBounded(stage2WorkspaceIds, STARTUP_CONCURRENCY, async (workspaceId) => {
+            if (this.disposed) return;
+            await this.checkSingleGitHubSnooze(workspaceId, false, stage2DetailCache);
+          });
         }
 
         for (const entry of bucket.manualPrs) {
@@ -1249,7 +1327,11 @@ export class WorkspaceMonitor {
     }
   }
 
-  private async checkSingleGitHubSnooze(workspaceId: string, clearRequest: boolean): Promise<void> {
+  private async checkSingleGitHubSnooze(
+    workspaceId: string,
+    clearRequest: boolean,
+    detailCache?: Map<string, Promise<GraphQLCallResult<TargetDetailSnapshot>>>,
+  ): Promise<void> {
     if (this.disposed) return;
     const workspace = this.workspaces.get(workspaceId);
     if (!workspace) return;
@@ -1268,12 +1350,30 @@ export class WorkspaceMonitor {
       target.kind === "pr" &&
       state.githubTarget.url === target.url &&
       state.githubTarget.number === target.number;
-    const detailResult = await fetchTargetDetail(
-      target,
-      { includeChecks: snooze.github.triggers.checks || matchesManualPr },
-      this.authStore,
-      this.settings,
-    );
+    const includeChecks = snooze.github.triggers.checks || matchesManualPr;
+    const needGitEmail = target.kind === "pr" && snooze.github.triggers.commits;
+    const emailCwd = needGitEmail ? (workspace.projectRootPath || workspace.workspaceDirectory) : null;
+
+    const fetchDetail = () => {
+      if (!detailCache) {
+        return fetchTargetDetail(target, { includeChecks }, this.authStore, this.settings);
+      }
+      const cacheKey = `${target.host.toLowerCase()}:${gitHubTargetKey(target)}:${includeChecks ? "1" : "0"}`;
+      let promise = detailCache.get(cacheKey);
+      if (!promise) {
+        promise = fetchTargetDetail(target, { includeChecks }, this.authStore, this.settings);
+        detailCache.set(cacheKey, promise);
+      }
+      return promise;
+    };
+
+    const [detailResult, selfLogin, selfEmail] = await Promise.all([
+      fetchDetail(),
+      this.authStore.resolveSelfLogin(target.host, this.settings),
+      emailCwd ? this.authStore.resolveGitEmail(emailCwd) : Promise.resolve(null),
+    ]);
+
+    if (this.disposed) return;
 
     if (!detailResult.data) {
       await this.safeSetMetadata(workspaceId, {
@@ -1290,9 +1390,6 @@ export class WorkspaceMonitor {
       return;
     }
 
-    const selfLogin = await this.authStore.resolveSelfLogin(target.host, this.settings);
-    const cwd = workspace.workspaceDirectory ?? workspace.projectRootPath;
-    const selfEmail = cwd ? await this.authStore.resolveGitEmail(cwd) : null;
     const selfEmails = selfEmail ? new Set([selfEmail]) : undefined;
     const nowIso = new Date().toISOString();
 
@@ -1357,14 +1454,67 @@ export class WorkspaceMonitor {
     }
   }
 
-  private scheduleAutoSettleSweep(): void {
+  private scheduleAutoSettleSweep(options?: { readonly afterSweep?: boolean }): void {
+    if (this.disposed || this.settings.inactivitySettleDays <= 0) {
+      cancelTimer(this.autoSettleTimer);
+      this.autoSettleTimer = null;
+      this.scheduledAutoSettleTargetMs = null;
+      return;
+    }
+
+    let soonestDueMs: number | null = null;
+    for (const workspace of this.workspaces.values()) {
+      if (workspace.background || workspace.archivingAt != null) continue;
+      if (this.locallySettledIds.has(workspace.id)) continue;
+      const dueMs = computeNextInactivitySettleMs({
+        workspace: {
+          id: workspace.id,
+          status: workspace.status,
+          background: workspace.background,
+          archivingAt: workspace.archivingAt,
+          createdAt: workspace.createdAt,
+          lastPromptAt: workspace.lastUserMessageAt,
+          statusEnteredAt: workspace.statusEnteredAt,
+          activityAt: workspace.activityAt,
+        },
+        state: readSidebarState(workspace.metadata),
+        snooze: readWorkspaceSnooze(workspace.metadata),
+        settings: this.settings,
+      });
+      if (dueMs !== null && (soonestDueMs === null || dueMs < soonestDueMs)) {
+        soonestDueMs = dueMs;
+      }
+    }
+
+    if (soonestDueMs === null) {
+      cancelTimer(this.autoSettleTimer);
+      this.autoSettleTimer = null;
+      this.scheduledAutoSettleTargetMs = null;
+      return;
+    }
+
+    const nowMs = Date.now();
+    const targetMs =
+      soonestDueMs <= nowMs
+        ? options?.afterSweep
+          ? nowMs + AUTO_SETTLE_SWEEP_MS
+          : nowMs + 1_000
+        : soonestDueMs;
+
+    if (this.autoSettleTimer !== null && this.scheduledAutoSettleTargetMs === targetMs) {
+      return;
+    }
+
     cancelTimer(this.autoSettleTimer);
-    this.autoSettleTimer = null;
-    if (this.disposed || this.settings.inactivitySettleDays <= 0) return;
+    this.scheduledAutoSettleTargetMs = targetMs;
+    const delayMs = Math.min(MAX_TIMER_SLEEP_MS, Math.max(500, targetMs - nowMs + 250));
     this.autoSettleTimer = scheduleTimer(() => {
       this.autoSettleTimer = null;
-      void this.runAutoSettleSweep().finally(() => this.scheduleAutoSettleSweep());
-    }, AUTO_SETTLE_SWEEP_MS);
+      this.scheduledAutoSettleTargetMs = null;
+      void this.runAutoSettleSweep().finally(() =>
+        this.scheduleAutoSettleSweep({ afterSweep: true }),
+      );
+    }, delayMs);
   }
 
   private async fetchActiveAgentsForAutoSettle(): Promise<
@@ -1773,16 +1923,64 @@ export class WorkspaceMonitor {
     return promise;
   }
 
+  private async getRepoDefaultBranch(
+    repositoryCwd: string,
+    nowMs: number,
+  ): Promise<{ readonly remoteName: string; readonly defaultBranch: string } | null> {
+    const cached = this.repoDefaultBranchCache.get(repositoryCwd);
+    if (cached && nowMs - cached.resolvedAtMs < REPO_BRANCH_CACHE_TTL_MS) {
+      return cached.info;
+    }
+    const remoteName = await resolvePrimaryRemoteName(repositoryCwd);
+    const defaultBranch = remoteName
+      ? await resolveRemoteDefaultBranchName(repositoryCwd, remoteName)
+      : null;
+    const info = remoteName && defaultBranch ? { remoteName, defaultBranch } : null;
+    this.repoDefaultBranchCache.delete(repositoryCwd);
+    this.repoDefaultBranchCache.set(repositoryCwd, { resolvedAtMs: nowMs, info });
+    while (this.repoDefaultBranchCache.size > MAX_REPO_CACHE_ENTRIES) {
+      const oldest = this.repoDefaultBranchCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.repoDefaultBranchCache.delete(oldest);
+    }
+    return info;
+  }
+
+  private async ensureDefaultRefFetched(
+    repositoryCwd: string,
+    remoteName: string,
+    defaultBranch: string,
+    nowMs: number,
+  ): Promise<boolean> {
+    const key = `${repositoryCwd}\0refs/remotes/${remoteName}/${defaultBranch}`;
+    const lastFetched = this.lastDefaultRefFetchMs.get(key);
+    if (lastFetched !== undefined && nowMs - lastFetched < DEFAULT_REF_FETCH_COOLDOWN_MS) {
+      return true;
+    }
+    const fetched = await fetchRemoteTrackingBranch(repositoryCwd, remoteName, defaultBranch);
+    if (!fetched) return false;
+    this.lastDefaultRefFetchMs.delete(key);
+    this.lastDefaultRefFetchMs.set(key, nowMs);
+    while (this.lastDefaultRefFetchMs.size > MAX_REPO_CACHE_ENTRIES) {
+      const oldest = this.lastDefaultRefFetchMs.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastDefaultRefFetchMs.delete(oldest);
+    }
+    return true;
+  }
+
   private async runAutoArchiveSweep(nowMs: number): Promise<void> {
     if (this.disposed || !hasAnyAutoArchiveRule(this.settings)) return;
 
     const snapshotWorkspaces = Array.from(this.workspaces.values());
     const allProjectRoots = this.collectKnownProjectRoots();
-    const repoDefaultBranchCache = new Map<
-      string,
-      { readonly remoteName: string; readonly defaultBranch: string } | null
-    >();
-    const refreshedDefaultRefs = new Map<string, Set<string>>();
+    let resolvedProjectRootsPromise: Promise<ReadonlyArray<ResolvedProjectRoot>> | null = null;
+    const getResolvedProjectRoots = () => {
+      if (!resolvedProjectRootsPromise) {
+        resolvedProjectRootsPromise = resolveProjectRootEntries(allProjectRoots);
+      }
+      return resolvedProjectRootsPromise;
+    };
 
     let activeAgentsPromise: Promise<
       Awaited<ReturnType<WorkspaceMonitor["fetchActiveAgentsForAutoSettle"]>>
@@ -1854,15 +2052,16 @@ export class WorkspaceMonitor {
       const resolvedWorktreePath = path.resolve(worktreePath);
       if (!this.isWorkspaceDirectoryUnique(workspace.id, resolvedWorktreePath)) continue;
 
-      const [activeAgents, liveTerminals] = await Promise.all([
+      const [activeAgents, liveTerminals, resolvedProjectRoots] = await Promise.all([
         getActiveAgents(),
         getLiveTerminals(),
+        getResolvedProjectRoots(),
       ]);
       if (this.disposed || activeAgents === null || liveTerminals === null) return;
       if (this.hasActiveAgentInWorkspace(activeAgents, workspace)) continue;
       if (isTerminalBlockingWorktree(liveTerminals, workspace.id, resolvedWorktreePath)) continue;
 
-      const safety = await verifyWorktreeDirectorySafety(resolvedWorktreePath, allProjectRoots);
+      const safety = await verifyWorktreeDirectorySafety(resolvedWorktreePath, resolvedProjectRoots);
       if (!safety.ok) continue;
 
       const initialGit = await inspectLocalWorktreeGitState(safety.realPath);
@@ -1882,54 +2081,88 @@ export class WorkspaceMonitor {
         reason = "inactivity";
       } else if (settings.archiveSettledUnchanged || settings.archiveSettledOnPrMerged) {
         const repositoryCwd = path.resolve(workspace.projectRootPath ?? safety.realPath);
-        let repoInfo = repoDefaultBranchCache.get(repositoryCwd);
-        if (repoInfo === undefined) {
-          const remoteName = await resolvePrimaryRemoteName(repositoryCwd);
-          const defaultBranch = remoteName
-            ? await resolveRemoteDefaultBranchName(repositoryCwd, remoteName)
-            : null;
-          repoInfo = remoteName && defaultBranch ? { remoteName, defaultBranch } : null;
-          repoDefaultBranchCache.set(repositoryCwd, repoInfo);
-        }
+        const repoInfo = await this.getRepoDefaultBranch(repositoryCwd, nowMs);
         if (!repoInfo) continue;
         const { remoteName, defaultBranch } = repoInfo;
-
         const defaultRef = `refs/remotes/${remoteName}/${defaultBranch}`;
-        let refreshedForRepo = refreshedDefaultRefs.get(repositoryCwd);
-        if (!refreshedForRepo) {
-          refreshedForRepo = new Set<string>();
-          refreshedDefaultRefs.set(repositoryCwd, refreshedForRepo);
-        }
-        if (!refreshedForRepo.has(defaultRef)) {
-          const fetched = await fetchRemoteTrackingBranch(repositoryCwd, remoteName, defaultBranch);
-          if (!fetched) continue;
-          refreshedForRepo.add(defaultRef);
-        }
 
-        const baseSha = await resolveCommitSha(safety.realPath, defaultRef);
-        if (!baseSha) continue;
-        const integrated = await isCommitAncestor(safety.realPath, initialGit.headSha, baseSha);
-        if (integrated === null) continue;
+        const checkIntegrated = async (): Promise<boolean | null> => {
+          const fetched = await this.ensureDefaultRefFetched(
+            repositoryCwd,
+            remoteName,
+            defaultBranch,
+            nowMs,
+          );
+          if (!fetched) return null;
+          const baseSha = await resolveCommitSha(safety.realPath, defaultRef);
+          if (!baseSha) return null;
+          return isCommitAncestor(safety.realPath, initialGit.headSha!, baseSha);
+        };
 
-        if (integrated && settings.archiveSettledUnchanged) {
-          reason = "unchanged";
-        } else if (settings.archiveSettledOnPrMerged) {
+        const prOnlyNotRuntimeMerged =
+          !settings.archiveSettledUnchanged &&
+          settings.archiveSettledOnPrMerged &&
+          workspace.githubRuntime?.pullRequest?.isMerged !== true;
+
+        if (prOnlyNotRuntimeMerged) {
+          // Check PR merge state before running `git fetch`; skip network fetch entirely if not merged
+          // or if exact branch/base/headSha already verifies the merge.
           const prMergeState = await this.resolvePrMergeStateForArchive(
             workspace,
             state,
             safety.realPath,
             expectedBranch,
-            integrated,
+            false,
           );
-          if (
-            isPullRequestVerifiedMerged(prMergeState, {
-              branch: expectedBranch,
-              defaultBranch,
-              headSha: initialGit.headSha,
+          if (prMergeState?.state === "MERGED") {
+            if (
+              isPullRequestVerifiedMerged(prMergeState, {
+                branch: expectedBranch,
+                defaultBranch,
+                headSha: initialGit.headSha,
+                integrated: false,
+              })
+            ) {
+              reason = "pr_merged";
+            } else {
+              const integrated = await checkIntegrated();
+              if (
+                integrated === true &&
+                isPullRequestVerifiedMerged(prMergeState, {
+                  branch: expectedBranch,
+                  defaultBranch,
+                  headSha: initialGit.headSha,
+                  integrated: true,
+                })
+              ) {
+                reason = "pr_merged";
+              }
+            }
+          }
+        } else {
+          const integrated = await checkIntegrated();
+          if (integrated === null) continue;
+
+          if (integrated && settings.archiveSettledUnchanged) {
+            reason = "unchanged";
+          } else if (settings.archiveSettledOnPrMerged) {
+            const prMergeState = await this.resolvePrMergeStateForArchive(
+              workspace,
+              state,
+              safety.realPath,
+              expectedBranch,
               integrated,
-            })
-          ) {
-            reason = "pr_merged";
+            );
+            if (
+              isPullRequestVerifiedMerged(prMergeState, {
+                branch: expectedBranch,
+                defaultBranch,
+                headSha: initialGit.headSha,
+                integrated,
+              })
+            ) {
+              reason = "pr_merged";
+            }
           }
         }
       }
@@ -1986,8 +2219,14 @@ export class WorkspaceMonitor {
       if (!this.isWorkspaceDirectoryUnique(workspace.id, resolvedWorktreePath)) continue;
 
       const latestProjectRoots = this.collectKnownProjectRoots();
+      const rootsUnchanged =
+        latestProjectRoots.length === allProjectRoots.length &&
+        latestProjectRoots.every((root, idx) => root === allProjectRoots[idx]);
+      const latestResolvedRoots = rootsUnchanged
+        ? resolvedProjectRoots
+        : await resolveProjectRootEntries(latestProjectRoots);
       const [latestSafety, latestAgents, latestTerminals, finalGit] = await Promise.all([
-        verifyWorktreeDirectorySafety(resolvedWorktreePath, latestProjectRoots),
+        verifyWorktreeDirectorySafety(resolvedWorktreePath, latestResolvedRoots),
         this.fetchActiveAgentsForAutoSettle(),
         this.fetchLiveTerminalsForAutoArchive(),
         inspectLocalWorktreeGitState(safety.realPath),

@@ -223,13 +223,41 @@ export function parseDefaultBranchFromRemoteHeadRef(
   return branch.length > 0 ? branch : null;
 }
 
+export interface ResolvedProjectRoot {
+  readonly resolved: string;
+  readonly real: string | null;
+}
+
+/**
+ * Resolve each project root path (logical + canonical realpath) once per sweep
+ * so `verifyWorktreeDirectorySafety` avoids O(workspaces × projects) realpath syscalls.
+ */
+export async function resolveProjectRootEntries(
+  projectRoots: ReadonlyArray<string>,
+): Promise<ReadonlyArray<ResolvedProjectRoot>> {
+  const unique = new Set<string>();
+  for (const projectRoot of projectRoots) {
+    if (!projectRoot) continue;
+    unique.add(path.resolve(projectRoot));
+  }
+  return Promise.all(
+    Array.from(unique, async (resolved): Promise<ResolvedProjectRoot> => {
+      try {
+        return { resolved, real: await realpath(resolved) };
+      } catch {
+        return { resolved, real: null };
+      }
+    }),
+  );
+}
+
 /**
  * Verify the on-disk worktree directory is a real, non-symlinked linked git
  * worktree that does not equal or contain any known project root.
  */
 export async function verifyWorktreeDirectorySafety(
   worktreePath: string,
-  projectRoots: ReadonlyArray<string>,
+  projectRoots: ReadonlyArray<string | ResolvedProjectRoot>,
 ): Promise<{ readonly ok: true; readonly realPath: string } | { readonly ok: false }> {
   const resolved = path.resolve(worktreePath);
   let realPath: string;
@@ -251,9 +279,9 @@ export async function verifyWorktreeDirectorySafety(
   }
 
   // Never touch a directory equal to or containing any project root.
-  for (const projectRoot of projectRoots) {
-    if (!projectRoot) continue;
-    const resolvedProject = path.resolve(projectRoot);
+  for (const entry of projectRoots) {
+    if (!entry) continue;
+    const resolvedProject = typeof entry === "string" ? path.resolve(entry) : entry.resolved;
     if (
       resolvedProject === resolved ||
       isPathInside(resolved, resolvedProject) ||
@@ -262,13 +290,18 @@ export async function verifyWorktreeDirectorySafety(
     ) {
       return { ok: false };
     }
-    try {
-      const realProject = await realpath(resolvedProject);
-      if (realProject === realPath || isPathInside(realPath, realProject)) {
-        return { ok: false };
+    let realProject: string | null;
+    if (typeof entry === "string") {
+      try {
+        realProject = await realpath(resolvedProject);
+      } catch {
+        realProject = null;
       }
-    } catch {
-      // Unresolvable project root already checked logically above.
+    } else {
+      realProject = entry.real;
+    }
+    if (realProject && (realProject === realPath || isPathInside(realPath, realProject))) {
+      return { ok: false };
     }
   }
 

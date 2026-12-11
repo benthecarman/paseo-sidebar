@@ -108,6 +108,8 @@ export function assertAuthMatchesEndpoint(
   return endpoint;
 }
 
+const MAX_CACHED_GIT_EMAILS = 128;
+
 export class GitHubAuthStore {
   private readonly ghTokensByHost = new Map<string, string>();
   private readonly ghTokenInFlight = new Map<string, Promise<GitHubAuthResolution>>();
@@ -258,7 +260,11 @@ export class GitHubAuthStore {
 
   async resolveGitEmail(cwd: string): Promise<string | null> {
     if (this.gitEmailsByCwd.has(cwd)) {
-      return this.gitEmailsByCwd.get(cwd) ?? null;
+      const value = this.gitEmailsByCwd.get(cwd) ?? null;
+      // Refresh LRU insertion order.
+      this.gitEmailsByCwd.delete(cwd);
+      this.gitEmailsByCwd.set(cwd, value);
+      return value;
     }
     const inFlight = this.gitEmailInFlight.get(cwd);
     if (inFlight) return inFlight;
@@ -270,10 +276,10 @@ export class GitHubAuthStore {
           timeout: 5_000,
         });
         const email = stdout.trim().toLowerCase() || null;
-        this.gitEmailsByCwd.set(cwd, email);
+        this.setBoundedGitEmail(cwd, email);
         return email;
       } catch {
-        this.gitEmailsByCwd.set(cwd, null);
+        this.setBoundedGitEmail(cwd, null);
         return null;
       }
     })().finally(() => {
@@ -284,6 +290,16 @@ export class GitHubAuthStore {
 
     this.gitEmailInFlight.set(cwd, promise);
     return promise;
+  }
+
+  private setBoundedGitEmail(cwd: string, email: string | null): void {
+    this.gitEmailsByCwd.delete(cwd);
+    this.gitEmailsByCwd.set(cwd, email);
+    while (this.gitEmailsByCwd.size > MAX_CACHED_GIT_EMAILS) {
+      const oldest = this.gitEmailsByCwd.keys().next().value;
+      if (oldest === undefined) break;
+      this.gitEmailsByCwd.delete(oldest);
+    }
   }
 
   async checkAuth(host: string, settings: SidebarHostValues): Promise<GitHubAuthCheckResult> {

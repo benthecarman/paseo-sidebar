@@ -340,6 +340,7 @@ function getRowThemeStyles(theme: PluginTheme): RowThemeStyles {
 }
 
 const HAS_NATIVE_PROJECT_ICON = typeof ProjectIcon === "function";
+const MemoProjectIcon = HAS_NATIVE_PROJECT_ICON ? memo(ProjectIcon) : null;
 const dimmedIconStyle: ViewStyle = { opacity: 0.45, flexShrink: 0 };
 const solidIconStyle: ViewStyle = { flexShrink: 0 };
 
@@ -461,10 +462,10 @@ export const WorkspaceRow = memo(function WorkspaceRow({
     const dim = dimWhenSlim && !isSelected && !hovered;
     const size = variant === "row" ? typography.rowIconSize : typography.slimIconSize;
     const displayName = row.projectDisplayName || row.title;
-    if (HAS_NATIVE_PROJECT_ICON) {
+    if (MemoProjectIcon) {
       return (
         <View style={dim ? dimmedIconStyle : solidIconStyle}>
-          <ProjectIcon project={row.project} size={size} displayName={displayName} />
+          <MemoProjectIcon project={row.project} size={size} displayName={displayName} />
         </View>
       );
     }
