@@ -26,10 +26,33 @@ declare global {
   function clearTimeout(handle: unknown): void;
 }
 
+export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+
 export const runtimeFetch: (url: string, init?: FetchInitLike) => Promise<FetchResponseLike> = (
   url,
   init,
 ) => fetch(url, init);
+
+/**
+ * Wraps `runtimeFetch` with an AbortController timeout so a wedged TCP socket
+ * can never hang the daemon's polling loop indefinitely.
+ */
+export async function runtimeFetchWithTimeout(
+  url: string,
+  init?: FetchInitLike,
+  timeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS,
+): Promise<FetchResponseLike> {
+  if (init?.signal || typeof AbortController === "undefined" || timeoutMs <= 0) {
+    return runtimeFetch(url, init);
+  }
+  const controller = new AbortController();
+  const timer = scheduleTimer(() => controller.abort(), timeoutMs);
+  try {
+    return await runtimeFetch(url, { ...init, signal: controller.signal });
+  } finally {
+    cancelTimer(timer);
+  }
+}
 
 export const scheduleTimer = (handler: () => void, timeoutMs: number): TimerHandle =>
   setTimeout(handler, timeoutMs);

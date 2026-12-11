@@ -76,6 +76,7 @@ import {
 } from "../server/github-auth";
 import {
   extractCheckoutGitHubRemotes,
+  fetchPrMergeInfoBatch,
   fetchTargetDetail,
   probeTargetsBatch,
   selectPreferredBranchPr,
@@ -83,6 +84,7 @@ import {
   type TargetDetailSnapshot,
 } from "../server/github-client";
 import {
+  analyzeProbeDelta,
   buildBaselineFromDetail,
   evaluateGitHubActivity,
   hasProbeChanged,
@@ -3397,11 +3399,11 @@ describe("Daemon polling, caching, and scheduling optimizations", () => {
         JSON.stringify({
           data: {
             rateLimit: { remaining: 4999, resetAt: "2026-12-10T13:00:00.000Z" },
-            repository: {
-              issue: {
+            r0: {
+              t0: {
                 state: "OPEN",
                 updatedAt: "2026-12-10T11:00:00.000Z",
-                comments: { nodes: [] },
+                comments: { totalCount: 0 },
               },
             },
           },
@@ -3547,6 +3549,802 @@ describe("Daemon polling, caching, and scheduling optimizations", () => {
       expect((await verifyWorktreeDirectorySafety(projDir, resolvedRoots)).ok).toBe(false);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("groups same-repo Stage-1 probes, trims unused fields, and skips Stage-2 on CI checks or unchanged threads", async () => {
+    const originalFetch = globalThis.fetch;
+    const queries: string[] = [];
+
+    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+      queries.push(parsed.query ?? "");
+      return new Response(
+        JSON.stringify({
+          data: {
+            r0: {
+              t0: {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T10:00:00.000Z",
+                mergedAt: null,
+                closedAt: null,
+                headRefOid: "sha1",
+                comments: { totalCount: 3 },
+                reviews: { totalCount: 2 },
+                reviewThreads: { totalCount: 5 },
+              },
+              t1: {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T10:00:00.000Z",
+                mergedAt: null,
+                closedAt: null,
+                reviewDecision: "APPROVED",
+                commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+              },
+            },
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-ratelimit-remaining": "4200",
+            "x-ratelimit-reset": "1796950000",
+          },
+        },
+      );
+    }) as typeof globalThis.fetch;
+
+    try {
+      const probeRes = await probeTargetsBatch(
+        "github.com",
+        [
+          {
+            key: "pr:org/repo#1",
+            target: {
+              kind: "pr",
+              host: "github.com",
+              owner: "org",
+              repo: "repo",
+              number: 1,
+              url: "https://github.com/org/repo/pull/1",
+            },
+            includeChecks: false,
+            includeComments: true,
+            includeReviews: true,
+            includeHeadSha: true,
+            includeReviewDecision: false,
+          },
+          {
+            key: "pr:org/repo#2",
+            target: {
+              kind: "pr",
+              host: "github.com",
+              owner: "org",
+              repo: "repo",
+              number: 2,
+              url: "https://github.com/org/repo/pull/2",
+            },
+            includeChecks: true,
+            includeComments: false,
+            includeReviews: false,
+            includeHeadSha: false,
+            includeReviewDecision: true,
+          },
+        ],
+        new GitHubAuthStore(),
+        { ...DEFAULT_HOST_SETTINGS, githubToken: "ghp_test" },
+      );
+
+      expect(queries).toHaveLength(1);
+      // Both PRs share one `r0: repository(owner: "org", name: "repo")` block
+      expect(queries[0]).toContain("r0: repository");
+      expect(queries[0]).not.toContain("r1: repository");
+      expect(queries[0]).toContain("t0: pullRequest(number: 1)");
+      expect(queries[0]).toContain("t1: pullRequest(number: 2)");
+      // Rate limit parsed from HTTP headers even without GraphQL rateLimit in payload
+      expect(probeRes.rateLimit?.remaining).toBe(4200);
+      expect(probeRes.snapshots.get("pr:org/repo#1")?.reviewThreadsCount).toBe(5);
+      expect(probeRes.snapshots.get("pr:org/repo#2")?.checksState).toBe("passed");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // Trigger-aware delta planning narrows Stage-2 queries and short-circuits checks-only
+    const target = {
+      kind: "pr" as const,
+      host: "github.com",
+      owner: "org",
+      repo: "repo",
+      number: 1,
+      url: "https://github.com/org/repo/pull/1",
+    };
+    const baseline = {
+      capturedAt: "2026-12-10T10:00:00.000Z",
+      prState: "OPEN",
+      updatedAt: "2026-12-10T10:00:00.000Z",
+      headSha: "sha1",
+      lastCommentAt: "2026-12-10T10:00:00.000Z",
+      lastReviewAt: "2026-12-10T10:00:00.000Z",
+      checksState: "running" as const,
+    };
+    const prev = {
+      updatedAt: "2026-12-10T10:00:00.000Z",
+      headSha: "sha1",
+      state: "OPEN",
+      commentsCount: 3,
+      reviewsCount: 2,
+      reviewThreadsCount: 5,
+      checksState: "running",
+    };
+    const baseProbe = {
+      target,
+      state: "OPEN",
+      isDraft: false,
+      updatedAt: "2026-12-10T10:00:00.000Z",
+      headSha: "sha1",
+      commentsCount: 3,
+      reviewsCount: 2,
+      reviewThreadsCount: 5,
+      checksState: "running" as const,
+    };
+
+    // CI checks-only change -> checks_only (zero Stage-2 detail query)
+    expect(
+      analyzeProbeDelta(
+        { ...baseProbe, checksState: "passed" },
+        prev,
+        baseline,
+        { comments: true, reviews: true, commits: true, checks: true, prState: false },
+      ),
+    ).toEqual({ kind: "checks_only", checksState: "passed" });
+
+    // Commit-only change -> Stage-2 fetches ONLY commits (skips comments, reviews, reviewThreads)
+    expect(
+      analyzeProbeDelta(
+        { ...baseProbe, headSha: "sha2", updatedAt: "2026-12-10T10:05:00.000Z" },
+        prev,
+        baseline,
+        { comments: true, reviews: true, commits: true, checks: false, prState: false },
+      ),
+    ).toEqual({
+      kind: "detail",
+      includeComments: false,
+      includeReviews: false,
+      includeReviewThreads: false,
+      includeCommits: true,
+    });
+
+    // updatedAt-only bump with comments enabled -> ONLY reviewThreads; with comments disabled -> none
+    expect(
+      analyzeProbeDelta(
+        { ...baseProbe, updatedAt: "2026-12-10T10:05:00.000Z" },
+        prev,
+        baseline,
+        { comments: true, reviews: true, commits: true, checks: false, prState: false },
+      ),
+    ).toEqual({
+      kind: "detail",
+      includeComments: false,
+      includeReviews: false,
+      includeReviewThreads: true,
+      includeCommits: false,
+    });
+    expect(
+      analyzeProbeDelta(
+        { ...baseProbe, updatedAt: "2026-12-10T10:05:00.000Z" },
+        prev,
+        baseline,
+        { comments: false, reviews: true, commits: true, checks: false, prState: false },
+      ),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("captures baselines in a single batched probe with exact thread counts and settles immediately on runtime PR merge", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+
+    const makeSnoozedWs = (id: string, num: number) => ({
+      id,
+      projectId: "prj_1",
+      projectDisplayName: "demo",
+      projectRootPath: "/tmp/demo",
+      projectKind: "git" as const,
+      workspaceKind: "worktree" as const,
+      workspaceDirectory: "/tmp/demo",
+      name: id,
+      title: `PR #${num}`,
+      status: "done" as const,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      lastUserMessageAt: null,
+      statusEnteredAt: "2026-12-10T10:00:00.000Z",
+      activityAt: "2026-12-10T10:00:00.000Z",
+      projectCustomIconRevision: null,
+      githubRuntime: undefined as
+        | {
+            refreshedAt?: string;
+            pullRequest?: { number: number; url: string; state: string; isMerged: boolean };
+          }
+        | undefined,
+      metadata: {
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: "2026-12-10T11:30:00.000Z",
+          snoozedUntil: null,
+          github: {
+            target: {
+              kind: "pr",
+              host: "github.com",
+              owner: "org",
+              repo: "repo",
+              number: num,
+              url: `https://github.com/org/repo/pull/${num}`,
+            },
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline: null,
+            status: "pending_baseline",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        } satisfies WorkspaceSnooze,
+      } as Record<string, unknown>,
+    });
+
+    const ws1 = makeSnoozedWs("ws_b1", 10);
+    const ws2 = makeSnoozedWs("ws_b2", 11);
+    const wsById = new Map([
+      [ws1.id, ws1],
+      [ws2.id, ws2],
+    ]);
+    let workspaceListener: ((update: unknown) => void) | null = null;
+
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { remaining: 4999, resetAt: "2026-12-10T13:00:00.000Z" },
+            r0: {
+              t0: {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T11:00:00.000Z",
+                mergedAt: null,
+                closedAt: null,
+                headRefOid: "sha10",
+                comments: { totalCount: 4 },
+                reviews: { totalCount: 2 },
+                reviewThreads: { totalCount: 7 },
+              },
+              t1: {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T11:00:00.000Z",
+                mergedAt: null,
+                closedAt: null,
+                headRefOid: "sha11",
+                comments: { totalCount: 1 },
+                reviews: { totalCount: 1 },
+                reviewThreads: { totalCount: 3 },
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch;
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [ws1, ws2],
+          subscription: { release: async () => {} },
+        }),
+        ref: (id: string) => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            const target = wsById.get(id)!;
+            target.metadata = { ...target.metadata, ...patch };
+          },
+        }),
+      },
+      agents: { list: async () => ({ entries: [] }) },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      new GitHubAuthStore(),
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      githubToken: "ghp_test",
+      pollIntervalSeconds: 60,
+      inactivitySettleDays: 0,
+      settleOnPrMerged: true,
+    });
+
+    try {
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(50);
+      // Both pending baselines captured in 1 batched Stage-1 GraphQL call!
+      expect(fetchCalls).toBe(1);
+      expect(readWorkspaceSnooze(ws1.metadata)?.github?.status).toBe("watching");
+      expect(readWorkspaceSnooze(ws2.metadata)?.github?.status).toBe("watching");
+
+      // Next poll 60s later: exact reviewThreadsCount (7 & 3) matched probeMemory -> only 1 Stage-1 probe, 0 Stage-2 calls!
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(fetchCalls).toBe(2);
+
+      // Paseo runtime reports PR #10 merged -> settles instantly with 0 additional GitHub API calls!
+      ws1.githubRuntime = {
+        refreshedAt: "2026-12-10T12:01:10.000Z",
+        pullRequest: {
+          number: 10,
+          url: "https://github.com/org/repo/pull/10",
+          state: "MERGED",
+          isMerged: true,
+        },
+      };
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws1 } });
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(fetchCalls).toBe(2);
+      expect(readWorkspaceSnooze(ws1.metadata)).toBeNull();
+      expect(readSidebarState(ws1.metadata).settled).toBe(true);
+      expect(readSidebarState(ws1.metadata).settledReason).toBe("pr_merged");
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("batches Stage-2 detail fetches with piggybacked viewer login, coalesces startup probes, and isolates per-host rate limits", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse("2026-12-10T12:00:00.000Z"));
+    const originalFetch = globalThis.fetch;
+
+    // 1. Verify fetchPrMergeInfoBatch groups same-repo PRs in a single GraphQL request.
+    const mergeBatchQueries: string[] = [];
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+      mergeBatchQueries.push(parsed.query ?? "");
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { remaining: 4990, resetAt: "2026-12-10T13:00:00.000Z" },
+            r0: {
+              m0: { state: "MERGED", headRefName: "feat/a", baseRefName: "main", headRefOid: "shaA" },
+              m1: { state: "OPEN", headRefName: "feat/b", baseRefName: "main", headRefOid: "shaB" },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch;
+
+    const authForBatch = new GitHubAuthStore();
+    const batchSettings = { ...DEFAULT_HOST_SETTINGS, githubToken: "ghp_test" };
+    const mergeBatch = await fetchPrMergeInfoBatch(
+      "github.com",
+      [
+        { key: "pr1", target: { host: "github.com", owner: "org", repo: "repo", number: 1 } },
+        { key: "pr2", target: { host: "github.com", owner: "org", repo: "repo", number: 2 } },
+      ],
+      authForBatch,
+      batchSettings,
+    );
+    expect(mergeBatchQueries).toHaveLength(1);
+    expect(mergeBatchQueries[0]!.match(/repository\(/g)).toHaveLength(1);
+    expect(mergeBatch.snapshots.get("pr1")?.state).toBe("MERGED");
+    expect(mergeBatch.snapshots.get("pr2")?.state).toBe("OPEN");
+
+    // 2. End-to-end WorkspaceMonitor:
+    //    - Startup coalesces pending baseline (ws1) + separate manual PR (wsManual) into 1 Stage-1 call.
+    //    - Runtime-matched manual PR (wsRuntimeManual) makes 0 GitHub API calls.
+    //    - Two snoozed PRs getting comments on the same poll run 1 Stage-1 + 1 repo-grouped Stage-2
+    //      with piggybacked `viewer { login }` (no separate viewer call!).
+    //    - Runtime CI failure wakes snoozed PR immediately with 0 API calls.
+    //    - Per-host rate-limit throttle on github.com does not stall ghe.example.com.
+    const queriesByHost: Array<{ host: string; query: string }> = [];
+    let dotComStage1Count = 0;
+
+    const makeWs = (
+      id: string,
+      metadata: Record<string, unknown>,
+      githubRuntime?: {
+        refreshedAt: string;
+        pullRequest: {
+          number: number;
+          url: string;
+          state: string;
+          isMerged: boolean;
+          checksStatus?: "none" | "pending" | "success" | "failure";
+        };
+      },
+    ) => ({
+      id,
+      projectId: "proj_1",
+      projectKind: "git" as const,
+      workspaceKind: "worktree" as const,
+      projectRootPath: "/tmp/repo",
+      workspaceDirectory: `/tmp/${id}`,
+      name: id,
+      title: id,
+      status: "done" as const,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+      statusEnteredAt: "2026-12-10T11:00:00.000Z",
+      activityAt: "2026-12-10T11:00:00.000Z",
+      githubRuntime,
+      metadata,
+    });
+
+    const pr101 = parseGitHubUrl("https://github.com/org/repo/pull/101")!;
+    const pr102 = parseGitHubUrl("https://github.com/org/repo/pull/102")!;
+    const pr103 = parseGitHubUrl("https://github.com/org/repo/pull/103")!;
+    const pr104 = parseGitHubUrl("https://github.com/org/repo/pull/104")!;
+    const prGhe = parseGitHubUrl("https://ghe.example.com/corp/app/pull/5")!;
+
+    const ws1 = makeWs("ws_101", {
+      [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE },
+      [SNOOZE_META_KEY]: {
+        mode: "github",
+        snoozedAt: "2026-12-10T11:59:00.000Z",
+        snoozedUntil: null,
+        github: {
+          target: pr101,
+          triggers: { ...DEFAULT_GITHUB_TRIGGERS, reviews: false, commits: false, checks: true },
+          baseline: null,
+          status: "pending_baseline",
+          checkRequestedAt: null,
+          lastError: null,
+        },
+      } satisfies WorkspaceSnooze,
+    });
+    const ws2 = makeWs("ws_102", {
+      [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE },
+      [SNOOZE_META_KEY]: {
+        mode: "github",
+        snoozedAt: "2026-12-10T11:59:00.000Z",
+        snoozedUntil: null,
+        github: {
+          target: pr102,
+          triggers: { ...DEFAULT_GITHUB_TRIGGERS, reviews: false, commits: false, checks: true },
+          baseline: {
+            capturedAt: "2026-12-10T11:59:05.000Z",
+            prState: "OPEN",
+            updatedAt: "2026-12-10T11:00:00.000Z",
+            headSha: "sha102",
+            lastCommentAt: "2026-12-10T11:59:00.000Z",
+            lastReviewAt: "2026-12-10T11:59:00.000Z",
+            checksState: "running",
+          },
+          status: "watching",
+          checkRequestedAt: null,
+          lastError: null,
+        },
+      } satisfies WorkspaceSnooze,
+    });
+    const wsManual = makeWs("ws_103", {
+      [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, githubTarget: pr103 },
+    });
+    const wsRuntimeManual = makeWs(
+      "ws_104",
+      {
+        [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, githubTarget: pr104 },
+      },
+      {
+        refreshedAt: "2026-12-10T11:59:30.000Z",
+        pullRequest: {
+          number: 104,
+          url: "https://github.com/org/repo/pull/104",
+          state: "OPEN",
+          isMerged: false,
+          checksStatus: "success",
+        },
+      },
+    );
+    const wsGhe = makeWs("ws_ghe", {
+      [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE },
+      [SNOOZE_META_KEY]: {
+        mode: "github",
+        snoozedAt: "2026-12-10T11:59:00.000Z",
+        snoozedUntil: null,
+        github: {
+          target: prGhe,
+          triggers: { ...DEFAULT_GITHUB_TRIGGERS, reviews: false, commits: false, checks: false },
+          baseline: {
+            capturedAt: "2026-12-10T11:59:05.000Z",
+            prState: "OPEN",
+            updatedAt: "2026-12-10T11:00:00.000Z",
+            headSha: "shaghe",
+            lastCommentAt: "2026-12-10T11:59:00.000Z",
+            lastReviewAt: "2026-12-10T11:59:00.000Z",
+            checksState: null,
+          },
+          status: "watching",
+          checkRequestedAt: null,
+          lastError: null,
+        },
+      } satisfies WorkspaceSnooze,
+    });
+
+    const allWs = [ws1, ws2, wsManual, wsRuntimeManual, wsGhe];
+    const wsById = new Map(allWs.map((w) => [w.id, w]));
+    let workspaceListener: ((update: unknown) => void) | null = null;
+
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      const urlStr = String(url);
+      const host = urlStr.includes("ghe.example.com") ? "ghe.example.com" : "github.com";
+      const query = (JSON.parse(String(init?.body ?? "{}")) as { query?: string }).query ?? "";
+      queriesByHost.push({ host, query });
+
+      if (host === "ghe.example.com") {
+        return new Response(
+          JSON.stringify({
+            data: {
+              rateLimit: { remaining: 4999, resetAt: "2026-12-10T13:00:00.000Z" },
+              r0: {
+                t0: {
+                  state: "OPEN",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T11:00:00.000Z",
+                  mergedAt: null,
+                  closedAt: null,
+                  comments: { totalCount: 0 },
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      // Batched Stage-2 detail query for github.com (contains d0:/d1: aliases & piggybacked viewer)
+      if (query.includes("d0:")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              // Throttle github.com to 4x (240s) via Stage-2 rateLimit feedback!
+              rateLimit: { remaining: 100, resetAt: "2026-12-10T13:00:00.000Z" },
+              viewer: { login: "alice" },
+              r0: {
+                d0: {
+                  state: "OPEN",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T12:00:30.000Z",
+                  mergedAt: null,
+                  closedAt: null,
+                  headRefOid: "sha101",
+                  headRefName: "feat/101",
+                  baseRefName: "main",
+                  reviewDecision: null,
+                  comments: {
+                    nodes: [
+                      {
+                        id: "c_bob",
+                        createdAt: "2026-12-10T12:00:30.000Z",
+                        url: "https://github.com/org/repo/pull/101#issuecomment-1",
+                        author: { __typename: "User", login: "bob" },
+                      },
+                    ],
+                  },
+                },
+                d1: {
+                  state: "OPEN",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T12:00:30.000Z",
+                  mergedAt: null,
+                  closedAt: null,
+                  headRefOid: "sha102",
+                  headRefName: "feat/102",
+                  baseRefName: "main",
+                  reviewDecision: null,
+                  comments: {
+                    nodes: [
+                      {
+                        id: "c_self",
+                        createdAt: "2026-12-10T12:00:30.000Z",
+                        url: "https://github.com/org/repo/pull/102#issuecomment-2",
+                        author: { __typename: "User", login: "alice" },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      dotComStage1Count += 1;
+      // Call 1 (startup): coalesces ws1 (pull/101) + wsManual (pull/103) — never queries pull/104!
+      if (dotComStage1Count === 1) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              rateLimit: { remaining: 4999, resetAt: "2026-12-10T13:00:00.000Z" },
+              r0: {
+                t0: {
+                  state: "OPEN",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T11:00:00.000Z",
+                  mergedAt: null,
+                  closedAt: null,
+                  comments: { totalCount: 0 },
+                  reviewThreads: { totalCount: 0 },
+                  commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] },
+                },
+                t1: {
+                  state: "OPEN",
+                  isDraft: false,
+                  updatedAt: "2026-12-10T11:00:00.000Z",
+                  mergedAt: null,
+                  closedAt: null,
+                  reviewDecision: "REVIEW_REQUIRED",
+                  commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      // Call 2 (60s poll): both ws1 (t0) and ws2 (t1) have new comments; wsManual (t2) unchanged
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { remaining: 4998, resetAt: "2026-12-10T13:00:00.000Z" },
+            r0: {
+              t0: {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T12:00:30.000Z",
+                mergedAt: null,
+                closedAt: null,
+                comments: { totalCount: 1 },
+                reviewThreads: { totalCount: 0 },
+                commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] },
+              },
+              t1: {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T12:00:30.000Z",
+                mergedAt: null,
+                closedAt: null,
+                comments: { totalCount: 1 },
+                reviewThreads: { totalCount: 0 },
+                commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] },
+              },
+              t2: {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T11:00:00.000Z",
+                mergedAt: null,
+                closedAt: null,
+                reviewDecision: "REVIEW_REQUIRED",
+                commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch;
+
+    const authStore = new GitHubAuthStore();
+    vi.spyOn(authStore, "resolveAuthDetailed").mockImplementation(async (host) => ({
+      auth: { host: host.toLowerCase(), token: `tok_${host.toLowerCase()}`, source: "gh" },
+      error: null,
+    }));
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: allWs,
+          subscription: { release: async () => {} },
+        }),
+        ref: (id: string) => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            const target = wsById.get(id)!;
+            target.metadata = { ...target.metadata, ...patch };
+          },
+        }),
+      },
+      agents: { list: async () => ({ entries: [] }) },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      authStore,
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      pollIntervalSeconds: 60,
+      inactivitySettleDays: 0,
+    });
+
+    try {
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Startup coalesced ws1 pending baseline + wsManual into 1 Stage-1 call, skipping wsRuntimeManual (#104)!
+      expect(queriesByHost).toHaveLength(1);
+      expect(queriesByHost[0]!.host).toBe("github.com");
+      expect(queriesByHost[0]!.query).toContain("pullRequest(number: 101)");
+      expect(queriesByHost[0]!.query).toContain("pullRequest(number: 103)");
+      expect(queriesByHost[0]!.query).not.toContain("pullRequest(number: 104)");
+      expect(readWorkspaceSnooze(ws1.metadata)?.github?.status).toBe("watching");
+      expect(parseWorkspacePrValue(wsRuntimeManual.metadata[PR_META_KEY])?.checksState).toBe("passed");
+
+      // Poll #1 at 60s: 1 Stage-1 on github.com + 1 batched Stage-2 on github.com (with viewer { login }) + 1 Stage-1 on ghe.example.com.
+      await vi.advanceTimersByTimeAsync(60_500);
+      const dotComStage2 = queriesByHost.filter((q) => q.host === "github.com" && q.query.includes("d0:"));
+      expect(dotComStage2).toHaveLength(1);
+      expect(dotComStage2[0]!.query).toContain("viewer { login }");
+      expect(dotComStage2[0]!.query.match(/repository\(/g)).toHaveLength(1);
+      expect(authStore.getCachedSelfLogin("github.com")).toBe("alice");
+
+      // ws1 woke on @bob's comment; ws2 ignored @alice's self comment and stayed snoozed.
+      expect(readWorkspaceSnooze(ws1.metadata)).toBeNull();
+      expect(readSidebarState(ws1.metadata).woke?.summary).toContain("@bob");
+      expect(readWorkspaceSnooze(ws2.metadata)?.github?.status).toBe("watching");
+
+      // Poll #2 at +60s: github.com was throttled to 240s by Stage-2 remaining=100 -> SKIPPED!
+      // ghe.example.com is unaffected and polls on schedule!
+      const dotComCountBefore = queriesByHost.filter((q) => q.host === "github.com").length;
+      const gheCountBefore = queriesByHost.filter((q) => q.host === "ghe.example.com").length;
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(queriesByHost.filter((q) => q.host === "github.com").length).toBe(dotComCountBefore);
+      expect(queriesByHost.filter((q) => q.host === "ghe.example.com").length).toBe(gheCountBefore + 1);
+
+      // Runtime CI failure on ws2 wakes immediately with 0 additional API calls!
+      const totalCallsBeforeRuntimeChecks = queriesByHost.length;
+      ws2.githubRuntime = {
+        refreshedAt: "2026-12-10T12:02:10.000Z",
+        pullRequest: {
+          number: 102,
+          url: "https://github.com/org/repo/pull/102",
+          state: "OPEN",
+          isMerged: false,
+          checksStatus: "failure",
+        },
+      };
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws2 } });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(queriesByHost.length).toBe(totalCallsBeforeRuntimeChecks);
+      expect(readWorkspaceSnooze(ws2.metadata)).toBeNull();
+      expect(readSidebarState(ws2.metadata).woke?.reason).toBe("github_checks");
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
     }
   });
 });

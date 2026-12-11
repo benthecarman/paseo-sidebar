@@ -1,7 +1,9 @@
 import type {
+  ChecksState,
   GitHubBaseline,
   GitHubSnooze,
   GitHubTarget,
+  GitHubTriggers,
   WokeInfo,
   WorkspaceSidebarState,
   WorkspaceSnooze,
@@ -92,27 +94,189 @@ export function buildBaselineFromDetail(
   };
 }
 
+/**
+ * Returns true when a Stage-1 probe can initialize a snooze baseline without a
+ * Stage-2 detail query (no activity occurred after `snoozedAt`, so `snoozedAt`
+ * is already an exact floor for comments and reviews).
+ */
+export function canBuildBaselineFromProbe(
+  probe: Pick<TargetProbeSnapshot, "updatedAt">,
+  snoozedAt: string,
+): boolean {
+  if (!probe.updatedAt) return true;
+  const updatedMs = Date.parse(probe.updatedAt);
+  const snoozedMs = Date.parse(snoozedAt);
+  if (Number.isNaN(updatedMs) || Number.isNaN(snoozedMs)) return false;
+  return updatedMs <= snoozedMs;
+}
+
+export function buildBaselineFromProbe(
+  probe: TargetProbeSnapshot,
+  snoozedAt: string,
+  capturedAt: string,
+): GitHubBaseline {
+  return {
+    capturedAt,
+    prState: probe.state,
+    updatedAt: probe.updatedAt,
+    headSha: probe.headSha,
+    lastCommentAt: snoozedAt,
+    lastReviewAt: snoozedAt,
+    checksState: probe.checksState,
+  };
+}
+
+export type ProbeDeltaPlan =
+  | { readonly kind: "none" }
+  | { readonly kind: "checks_only"; readonly checksState: ChecksState | null }
+  | {
+      readonly kind: "detail";
+      readonly includeComments: boolean;
+      readonly includeReviews: boolean;
+      readonly includeReviewThreads: boolean;
+      readonly includeCommits: boolean;
+    };
+
+/**
+ * Trigger-aware Stage-1 delta planner: decides whether a Stage-1 probe can be
+ * skipped, resolved purely from Stage-1 CI check state, or narrowed to only the
+ * Stage-2 GraphQL connections that actually changed.
+ */
+export function analyzeProbeDelta(
+  probe: TargetProbeSnapshot,
+  previous: ProbeMemoryState | undefined,
+  baseline: GitHubBaseline,
+  triggers: GitHubTriggers,
+): ProbeDeltaPlan {
+  const isIssue = probe.target.kind === "issue";
+
+  if (!previous) {
+    const stateChanged = probe.state !== baseline.prState;
+    const headChanged = !isIssue && triggers.commits && probe.headSha !== baseline.headSha;
+    const updatedChanged = Boolean(
+      probe.updatedAt && baseline.updatedAt && probe.updatedAt !== baseline.updatedAt,
+    );
+    const checksChanged = !isIssue && triggers.checks && probe.checksState !== baseline.checksState;
+
+    const needComments = triggers.comments && updatedChanged;
+    const needReviews = !isIssue && triggers.reviews && updatedChanged;
+    const needReviewThreads = !isIssue && triggers.comments && updatedChanged;
+    const needCommits = headChanged;
+
+    if (needComments || needReviews || needReviewThreads || needCommits || stateChanged) {
+      return {
+        kind: "detail",
+        includeComments: needComments,
+        includeReviews: needReviews,
+        includeReviewThreads: needReviewThreads,
+        includeCommits: needCommits,
+      };
+    }
+    if (checksChanged) {
+      return { kind: "checks_only", checksState: probe.checksState };
+    }
+    return { kind: "none" };
+  }
+
+  const stateChanged = probe.state !== previous.state;
+  const commentsChanged = triggers.comments && probe.commentsCount !== previous.commentsCount;
+  const threadsChanged =
+    !isIssue && triggers.comments && probe.reviewThreadsCount !== previous.reviewThreadsCount;
+  const reviewsChanged = !isIssue && triggers.reviews && probe.reviewsCount !== previous.reviewsCount;
+  const commitsChanged = !isIssue && triggers.commits && probe.headSha !== previous.headSha;
+  const checksChanged = !isIssue && triggers.checks && probe.checksState !== previous.checksState;
+  const updatedChanged = probe.updatedAt !== previous.updatedAt;
+
+  // Replies inside an existing PR review thread bump `updatedAt` without changing
+  // `reviewThreads.totalCount`, so fetch only `reviewThreads` when comments are watched.
+  const possibleThreadReply =
+    !isIssue &&
+    triggers.comments &&
+    updatedChanged &&
+    !commentsChanged &&
+    !threadsChanged &&
+    !reviewsChanged &&
+    !commitsChanged &&
+    !stateChanged;
+
+  const includeComments = commentsChanged;
+  const includeReviews = reviewsChanged;
+  const includeReviewThreads = threadsChanged || possibleThreadReply;
+  const includeCommits = commitsChanged;
+
+  if (
+    includeComments ||
+    includeReviews ||
+    includeReviewThreads ||
+    includeCommits ||
+    (stateChanged && triggers.prState)
+  ) {
+    return {
+      kind: "detail",
+      includeComments,
+      includeReviews,
+      includeReviewThreads,
+      includeCommits,
+    };
+  }
+
+  if (checksChanged) {
+    return { kind: "checks_only", checksState: probe.checksState };
+  }
+
+  return { kind: "none" };
+}
+
 export function hasProbeChanged(
   probe: TargetProbeSnapshot,
   previous: ProbeMemoryState | undefined,
   baseline: GitHubBaseline,
   includeChecks: boolean,
+  triggers?: GitHubTriggers,
 ): boolean {
-  if (!previous) {
-    if (probe.state !== baseline.prState) return true;
-    if (probe.headSha !== baseline.headSha) return true;
-    if (probe.updatedAt && baseline.updatedAt && probe.updatedAt !== baseline.updatedAt) return true;
-    if (includeChecks && probe.checksState !== baseline.checksState) return true;
-    return false;
+  const effectiveTriggers: GitHubTriggers = triggers ?? {
+    comments: true,
+    reviews: true,
+    commits: true,
+    checks: includeChecks,
+    prState: true,
+  };
+  return analyzeProbeDelta(probe, previous, baseline, effectiveTriggers).kind !== "none";
+}
+
+/**
+ * Stage-1 fast-path check for CI check state transitions when no comments,
+ * reviews, commits, or PR state changes occurred.
+ */
+export function evaluateProbeChecksTransition(input: {
+  readonly github: GitHubSnooze;
+  readonly probe: TargetProbeSnapshot;
+  readonly nowIso: string;
+}): GitHubActivityOutcome {
+  const { github, probe, nowIso } = input;
+  const baseline = github.baseline;
+  if (
+    !baseline ||
+    !github.triggers.checks ||
+    github.target.kind !== "pr" ||
+    probe.checksState === null ||
+    probe.checksState === baseline.checksState
+  ) {
+    return { kind: "noop" };
   }
-  if (probe.state !== previous.state) return true;
-  if (probe.headSha !== previous.headSha) return true;
-  if (probe.updatedAt !== previous.updatedAt) return true;
-  if (probe.commentsCount !== previous.commentsCount) return true;
-  if (probe.reviewsCount !== previous.reviewsCount) return true;
-  if (probe.reviewThreadsCount !== previous.reviewThreadsCount) return true;
-  if (includeChecks && probe.checksState !== previous.checksState) return true;
-  return false;
+  if (probe.checksState === "failed" || probe.checksState === "passed") {
+    return {
+      kind: "wake",
+      woke: {
+        at: probe.updatedAt ?? nowIso,
+        reason: "github_checks",
+        summary: probe.checksState === "failed" ? "CI checks failed" : "All CI checks passed",
+        actor: null,
+        url: github.target.url,
+      },
+    };
+  }
+  return { kind: "noop" };
 }
 
 export function toProbeMemoryState(probe: TargetProbeSnapshot): ProbeMemoryState {

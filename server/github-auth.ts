@@ -1,7 +1,8 @@
 import { execCommand } from "@getpaseo/plugin/server";
 import { normalizeGitHubHost } from "../shared/github-url";
 import type { SidebarHostValues } from "../shared/settings";
-import { runtimeFetch } from "./runtime-globals";
+import { setBoundedMapEntry } from "./async-utils";
+import { runtimeFetchWithTimeout } from "./runtime-globals";
 
 export interface ResolvedGitHubAuth {
   readonly host: string;
@@ -109,9 +110,14 @@ export function assertAuthMatchesEndpoint(
 }
 
 const MAX_CACHED_GIT_EMAILS = 128;
+const GH_TOKEN_FAILURE_TTL_MS = 60_000;
 
 export class GitHubAuthStore {
   private readonly ghTokensByHost = new Map<string, string>();
+  private readonly ghTokenFailureByHost = new Map<
+    string,
+    { readonly failedAtMs: number; readonly error: string }
+  >();
   private readonly ghTokenInFlight = new Map<string, Promise<GitHubAuthResolution>>();
   private readonly viewerLoginByHost = new Map<string, string>();
   private readonly viewerLoginInFlight = new Map<string, Promise<string | null>>();
@@ -128,15 +134,30 @@ export class GitHubAuthStore {
       this.lastPatHost = trimmedHost;
       this.viewerLoginByHost.clear();
       this.viewerLoginInFlight.clear();
+      this.ghTokenFailureByHost.clear();
     }
   }
 
   invalidateToken(host: string): void {
     const key = normalizeGitHubHost(host) ?? host.toLowerCase();
     this.ghTokensByHost.delete(key);
+    this.ghTokenFailureByHost.delete(key);
     this.ghTokenInFlight.delete(key);
     this.viewerLoginByHost.delete(key);
     this.viewerLoginInFlight.delete(key);
+  }
+
+  getCachedSelfLogin(host: string): string | null {
+    const normalizedHost = normalizeGitHubHost(host);
+    if (!normalizedHost) return null;
+    return this.viewerLoginByHost.get(normalizedHost) ?? null;
+  }
+
+  setCachedSelfLogin(host: string, login: string | null | undefined): void {
+    const normalizedHost = normalizeGitHubHost(host);
+    const trimmed = login?.trim().toLowerCase();
+    if (!normalizedHost || !trimmed) return;
+    this.viewerLoginByHost.set(normalizedHost, trimmed);
   }
 
   async resolveAuthDetailed(
@@ -180,6 +201,14 @@ export class GitHubAuthStore {
       };
     }
 
+    const cachedFailure = this.ghTokenFailureByHost.get(normalizedHost);
+    if (cachedFailure && Date.now() - cachedFailure.failedAtMs < GH_TOKEN_FAILURE_TTL_MS) {
+      return {
+        auth: null,
+        error: cachedFailure.error,
+      };
+    }
+
     const inFlight = this.ghTokenInFlight.get(normalizedHost);
     if (inFlight) {
       return inFlight;
@@ -197,20 +226,25 @@ export class GitHubAuthStore {
         );
         const token = stdout.trim();
         if (!token) {
+          const error = `No GitHub token found for ${normalizedHost}. Run \`gh auth login --hostname ${normalizedHost}\` or configure a PAT.`;
+          this.ghTokenFailureByHost.set(normalizedHost, { failedAtMs: Date.now(), error });
           return {
             auth: null,
-            error: `No GitHub token found for ${normalizedHost}. Run \`gh auth login --hostname ${normalizedHost}\` or configure a PAT.`,
+            error,
           };
         }
+        this.ghTokenFailureByHost.delete(normalizedHost);
         this.ghTokensByHost.set(normalizedHost, token);
         return {
           auth: { host: normalizedHost, token, source: "gh" },
           error: null,
         };
       } catch {
+        const error = `No GitHub token found for ${normalizedHost}. Run \`gh auth login --hostname ${normalizedHost}\` or configure a PAT.`;
+        this.ghTokenFailureByHost.set(normalizedHost, { failedAtMs: Date.now(), error });
         return {
           auth: null,
-          error: `No GitHub token found for ${normalizedHost}. Run \`gh auth login --hostname ${normalizedHost}\` or configure a PAT.`,
+          error,
         };
       }
     })().finally(() => {
@@ -293,13 +327,7 @@ export class GitHubAuthStore {
   }
 
   private setBoundedGitEmail(cwd: string, email: string | null): void {
-    this.gitEmailsByCwd.delete(cwd);
-    this.gitEmailsByCwd.set(cwd, email);
-    while (this.gitEmailsByCwd.size > MAX_CACHED_GIT_EMAILS) {
-      const oldest = this.gitEmailsByCwd.keys().next().value;
-      if (oldest === undefined) break;
-      this.gitEmailsByCwd.delete(oldest);
-    }
+    setBoundedMapEntry(this.gitEmailsByCwd, cwd, email, MAX_CACHED_GIT_EMAILS);
   }
 
   async checkAuth(host: string, settings: SidebarHostValues): Promise<GitHubAuthCheckResult> {
@@ -315,6 +343,8 @@ export class GitHubAuthStore {
       };
     }
 
+    // Explicit user auth check always bypasses any negative `gh auth token` cache.
+    this.ghTokenFailureByHost.delete(normalizedHost);
     const resolved = await this.resolveAuthDetailed(normalizedHost, settings);
     const auth = resolved.auth;
     if (!auth) {
@@ -376,7 +406,7 @@ export class GitHubAuthStore {
   }> {
     try {
       const endpoint = assertAuthMatchesEndpoint(auth, auth.host, settings);
-      const response = await runtimeFetch(endpoint, {
+      const response = await runtimeFetchWithTimeout(endpoint, {
         method: "POST",
         redirect: "error",
         headers: {
