@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { type ComponentRef, useCallback, useEffect, useRef, useState } from "react";
+import { Platform, Pressable, Text, View } from "react-native";
 import { parseGitHubUrl } from "../shared/github-url";
 import type { GitHubTarget } from "../shared/metadata";
 import { resolveSidebarTypography } from "../shared/typography";
@@ -24,6 +24,7 @@ export function LinkGitHubModal({
   const [urlText, setUrlText] = useState(currentTarget?.url ?? "");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
 
   useEffect(() => {
     if (open) {
@@ -32,7 +33,31 @@ export function LinkGitHubModal({
     }
   }, [open, currentTarget?.url]);
 
+  useEffect(() => {
+    if (!open) return;
+    const focusAndSelect = () => {
+      const input = inputRef.current;
+      if (!input) return;
+      input.focus();
+      if (Platform.OS === "web") {
+        (input as unknown as { select?: () => void }).select?.();
+      }
+    };
+    const first = setTimeout(focusAndSelect, 50);
+    const retry = setTimeout(() => {
+      const input = inputRef.current;
+      if (input && !input.isFocused?.()) {
+        focusAndSelect();
+      }
+    }, 180);
+    return () => {
+      clearTimeout(first);
+      clearTimeout(retry);
+    };
+  }, [open]);
+
   const handleSave = useCallback(async () => {
+    if (saving) return;
     const trimmed = urlText.trim();
     if (!trimmed) {
       setSaving(true);
@@ -57,7 +82,7 @@ export function LinkGitHubModal({
     } finally {
       setSaving(false);
     }
-  }, [urlText, onSave, onOpenChange]);
+  }, [saving, urlText, onSave, onOpenChange]);
 
   const handleClear = useCallback(async () => {
     setSaving(true);
@@ -86,6 +111,7 @@ export function LinkGitHubModal({
             Paste a GitHub pull request or issue URL to override auto-detection for this workspace.
           </Text>
           <TextInput
+            ref={inputRef}
             value={urlText}
             onChangeText={(text) => {
               setUrlText(text);
@@ -93,8 +119,14 @@ export function LinkGitHubModal({
             }}
             placeholder="https://github.com/owner/repo/pull/123"
             placeholderTextColor={colors.foregroundMuted}
+            autoFocus
+            selectTextOnFocus
             autoCapitalize="none"
             autoCorrect={false}
+            returnKeyType="done"
+            onSubmitEditing={() => {
+              void handleSave();
+            }}
             style={{
               color: colors.foreground,
               backgroundColor: colors.surface1,
