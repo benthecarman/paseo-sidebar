@@ -2,14 +2,20 @@ import { openExternalUrl } from "@getpaseo/plugin/client";
 import { useEffect } from "react";
 import { Platform } from "react-native";
 import { isSafeHttpsUrl } from "../shared/safe-content";
+import type { HoverDocumentLike, HoverWindowLike } from "./hover-tracker";
 
 // This plugin typechecks without the DOM library. Declare only what this module uses.
 declare const window: {
   readonly innerWidth: number;
   readonly innerHeight: number;
-  addEventListener(type: string, listener: (event: WebKeyEventLike) => void): void;
-  removeEventListener(type: string, listener: (event: WebKeyEventLike) => void): void;
+  readonly onpointermove?: unknown;
+  addEventListener(type: string, listener: (event: WebKeyEventLike) => void, options?: unknown): void;
+  removeEventListener(type: string, listener: (event: WebKeyEventLike) => void, options?: unknown): void;
+  requestAnimationFrame?(callback: () => void): number;
+  cancelAnimationFrame?(handle: number): void;
 };
+
+declare const document: HoverDocumentLike | undefined;
 
 interface WebMouseEventLike {
   readonly clientX?: number;
@@ -35,24 +41,43 @@ export async function openExternal(url: string): Promise<void> {
   await openExternalUrl(trimmed);
 }
 
+function extractMousePoint(event: WebMouseEventLike | null | undefined): MenuAnchorPoint | null {
+  if (!event || typeof event !== "object") return null;
+  const x = typeof event.clientX === "number" ? event.clientX : event.pageX;
+  const y = typeof event.clientY === "number" ? event.clientY : event.pageY;
+  return typeof x === "number" && typeof y === "number" ? { x, y } : null;
+}
+
+export function getWebHoverEnvironment(): {
+  readonly win: HoverWindowLike | null;
+  readonly doc: HoverDocumentLike | null;
+} {
+  if (Platform.OS !== "web") {
+    return { win: null, doc: null };
+  }
+  return {
+    win: typeof window !== "undefined" ? (window as unknown as HoverWindowLike) : null,
+    doc: typeof document !== "undefined" ? document : null,
+  };
+}
+
 /**
  * Web/Electron-only mouse hover & right-click context menu handlers for a row container <View>.
  * Returns empty props on iOS/Android so native platforms stay clean.
  */
 export function webRowContainerProps(handlers: {
-  readonly onHoverChange: (hovered: boolean) => void;
+  readonly onHoverChange: (hovered: boolean, point: MenuAnchorPoint | null) => void;
   readonly onContextMenu: (anchor: MenuAnchorPoint | null) => void;
 }): Record<string, unknown> {
   if (Platform.OS !== "web") return {};
   return {
-    onMouseEnter: () => handlers.onHoverChange(true),
-    onMouseLeave: () => handlers.onHoverChange(false),
+    onMouseEnter: (event?: WebMouseEventLike) =>
+      handlers.onHoverChange(true, extractMousePoint(event)),
+    onMouseLeave: () => handlers.onHoverChange(false, null),
     onContextMenu: (event: WebMouseEventLike) => {
       event.preventDefault();
       event.stopPropagation();
-      const x = typeof event.clientX === "number" ? event.clientX : event.pageX;
-      const y = typeof event.clientY === "number" ? event.clientY : event.pageY;
-      handlers.onContextMenu(typeof x === "number" && typeof y === "number" ? { x, y } : null);
+      handlers.onContextMenu(extractMousePoint(event));
     },
   };
 }
