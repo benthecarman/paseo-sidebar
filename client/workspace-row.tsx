@@ -4,7 +4,17 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon } from "@getpaseo/plugin/client/ui";
-import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type Ref,
+} from "react";
 import { Platform, Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import {
   PR_META_KEY,
@@ -162,6 +172,8 @@ export interface WorkspaceRowCallbacks {
   readonly onUnsettle: (ref: WorkspaceRef, state: WorkspaceSidebarState) => void;
   readonly onUnhide: (ref: WorkspaceRef, state: WorkspaceSidebarState) => void;
   readonly onOpenMenu: (ref: WorkspaceRef, section: SidebarSection, anchor: MenuAnchorPoint | null) => void;
+  readonly onHoverChange?: (key: string, hovered: boolean, point: MenuAnchorPoint | null) => void;
+  readonly onRowNodeChange?: (key: string, node: unknown, mounted: boolean) => void;
 }
 
 const IS_WEB = Platform.OS === "web";
@@ -353,6 +365,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   reference,
   section,
   isSelected,
+  isHovered = false,
   compact,
   theme,
   hostLabel,
@@ -364,6 +377,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   readonly reference: WorkspaceRef;
   readonly section: SidebarSection;
   readonly isSelected: boolean;
+  readonly isHovered?: boolean;
   readonly compact: boolean;
   readonly theme: PluginTheme;
   readonly hostLabel: string | null;
@@ -373,7 +387,8 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   readonly callbacks: WorkspaceRowCallbacks;
 }) {
   const row = useWorkspace(reference, selectRowData);
-  const [hovered, setHovered] = useState(false);
+  const hovered = IS_WEB && !compact && isHovered;
+  const rowNodeRef = useRef<unknown>(null);
 
   const { colors } = theme;
   const styles = getRowThemeStyles(theme);
@@ -422,13 +437,31 @@ export const WorkspaceRow = memo(function WorkspaceRow({
     if (pr?.url) void openExternal(pr.url);
   }, [pr?.url]);
 
+  const setRowNode = useCallback(
+    (node: unknown) => {
+      if (rowNodeRef.current === node) return;
+      if (rowNodeRef.current !== null) {
+        callbacks.onRowNodeChange?.(reference.key, rowNodeRef.current, false);
+      }
+      rowNodeRef.current = node;
+      if (node !== null) {
+        callbacks.onRowNodeChange?.(reference.key, node, true);
+      }
+    },
+    [callbacks, reference.key],
+  );
+
   const webProps = useMemo(
     () =>
       webRowContainerProps({
-        onHoverChange: setHovered,
+        onHoverChange: (nextHovered, point) => {
+          if (!compact) {
+            callbacks.onHoverChange?.(reference.key, nextHovered, point);
+          }
+        },
         onContextMenu: (anchor) => handleOpenMenu(anchor),
       }),
-    [handleOpenMenu],
+    [callbacks, compact, reference.key, handleOpenMenu],
   );
 
   if (!row || !state) return null;
@@ -549,6 +582,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
 
     return (
       <View
+        ref={IS_WEB ? (setRowNode as unknown as Ref<View>) : undefined}
         {...webProps}
         style={{
           position: "relative",
@@ -856,6 +890,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
 
   return (
     <View
+      ref={IS_WEB ? (setRowNode as unknown as Ref<View>) : undefined}
       {...webProps}
       style={{
         position: "relative",
