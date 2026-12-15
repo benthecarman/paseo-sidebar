@@ -10,8 +10,17 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import {
+  type ComponentRef,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import {
   DEFAULT_SIDEBAR_STATE,
   SNOOZE_META_KEY,
@@ -60,9 +69,10 @@ import {
   unsettleWorkspace,
   wakeWorkspace,
 } from "./workspace-actions";
+import { SidebarHoverTracker } from "./hover-tracker";
 import { WorkspaceMenuModal } from "./workspace-menu-modal";
 import { WorkspaceRow, type WorkspaceRowCallbacks } from "./workspace-row";
-import { webHoverProps, type MenuAnchorPoint } from "./web";
+import { getWebHoverEnvironment, webHoverProps, type MenuAnchorPoint } from "./web";
 
 declare function setTimeout(handler: () => void, timeoutMs: number): unknown;
 declare function clearTimeout(handle: unknown): void;
@@ -173,6 +183,12 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     readonly anchor: MenuAnchorPoint | null;
   } | null>(null);
   const [linkTargetRef, setLinkTargetRef] = useState<WorkspaceRef | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const sidebarContainerRef = useRef<ComponentRef<typeof View>>(null);
+  const hoverTrackerRef = useRef<SidebarHoverTracker | null>(null);
+  if (hoverTrackerRef.current === null) {
+    hoverTrackerRef.current = new SidebarHoverTracker(setHoveredKey);
+  }
 
   // Single unified collection query: computes all shelves + auxiliary groups in 1 pass & 1 subscription.
   const sidebarQuery = useMemo(
@@ -369,6 +385,12 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
         void runAction(() => unhideWorkspace(actionDepsRef.current.paseo, ref, state));
       },
       onOpenMenu: (ref, section, anchor) => setMenuTarget({ ref, section, anchor }),
+      onHoverChange: (key, hovered, point) => {
+        hoverTrackerRef.current?.handleRowHoverChange(key, hovered, point);
+      },
+      onRowNodeChange: (key, node, mounted) => {
+        hoverTrackerRef.current?.registerRowNode(key, node, mounted);
+      },
     }),
     [runAction],
   );
@@ -380,6 +402,46 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   );
   const activeWorkspace = view.active.workspace;
   const activeKey = activeWorkspace?.key ?? null;
+  const hasOpenModal = snoozeTarget !== null || menuTarget !== null || linkTargetRef !== null;
+  const prevHasOpenModalRef = useRef(hasOpenModal);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || view.layout.compact) {
+      hoverTrackerRef.current?.clearHover();
+      return;
+    }
+    const tracker = hoverTrackerRef.current;
+    const container = sidebarContainerRef.current;
+    if (!tracker || !container) return;
+    const { win, doc } = getWebHoverEnvironment();
+    return tracker.attach(container, win, doc);
+  }, [view.layout.compact]);
+
+  useLayoutEffect(() => {
+    const modalJustClosed = prevHasOpenModalRef.current && !hasOpenModal;
+    prevHasOpenModalRef.current = hasOpenModal;
+    if (Platform.OS !== "web") return;
+    const tracker = hoverTrackerRef.current;
+    if (!tracker) return;
+    if (view.layout.compact || hasOpenModal) {
+      tracker.clearHover();
+      return;
+    }
+    tracker.syncAtPointer({ force: modalJustClosed });
+    if (modalJustClosed) {
+      tracker.scheduleSyncAtPointer({ force: true });
+    }
+  }, [
+    groups,
+    layoutValues.collapsedShelves,
+    triageShelves,
+    settledLimit,
+    activeRenderLimit,
+    stableCardDisplay,
+    activeKey,
+    view.layout.compact,
+    hasOpenModal,
+  ]);
 
   const activeActionRef = activeKey
     ? (buckets.action.find((ref) => ref.key === activeKey) ?? null)
@@ -424,6 +486,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       reference={ref}
       section={section}
       isSelected={activeKey === ref.key}
+      isHovered={hoveredKey === ref.key}
       compact={view.layout.compact}
       theme={stableTheme}
       hostLabel={showHostLabels ? (hostLabelsById.get(ref.hostId) ?? null) : null}
@@ -435,7 +498,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   );
 
   return (
-    <View style={{ flex: 1 }}>
+    <View ref={sidebarContainerRef} style={{ flex: 1 }}>
       {/* Targeted lightweight background observers (active workspace, 1 timer, title errors) */}
       {soonestTimeSnoozeRef ? (
         <SnoozeWakeScheduler reference={soonestTimeSnoozeRef} nowMs={nowMs} onWake={setNowMs} />

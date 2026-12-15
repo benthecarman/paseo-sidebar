@@ -113,6 +113,13 @@ import {
 } from "../server/title-generator";
 import { isSafeHttpsUrl } from "../shared/safe-content";
 import { reconcileWorkingHolds } from "../shared/working-hold";
+import {
+  SidebarHoverTracker,
+  type HoverDocumentLike,
+  type HoverNodeLike,
+  type HoverTargetElement,
+  type HoverWindowLike,
+} from "../client/hover-tracker";
 
 function makeWorkspace(
   id: string,
@@ -5632,5 +5639,297 @@ describe("Multi-PR / multi-issue GitHub snooze", () => {
       globalThis.fetch = originalFetch;
       vi.useRealTimers();
     }
+  });
+});
+
+describe("Sidebar hover tracking across layout shifts", () => {
+  class FakeElement implements HoverTargetElement {
+    parentElement: FakeElement | null = null;
+    readonly children: FakeElement[] = [];
+    private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+
+    appendChild(child: FakeElement): FakeElement {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+
+    removeChild(child: FakeElement): void {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      if (child.parentElement === this) child.parentElement = null;
+    }
+
+    contains(other: unknown): boolean {
+      let cur = other as HoverNodeLike | null | undefined;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement ?? cur.parentNode ?? null;
+      }
+      return false;
+    }
+
+    addEventListener(type: string, listener: (event: unknown) => void): void {
+      let set = this.listeners.get(type);
+      if (!set) {
+        set = new Set();
+        this.listeners.set(type, set);
+      }
+      set.add(listener);
+    }
+
+    removeEventListener(type: string, listener: (event: unknown) => void): void {
+      this.listeners.get(type)?.delete(listener);
+    }
+
+    dispatch(type: string, event: Record<string, unknown> = {}): void {
+      for (const listener of [...(this.listeners.get(type) ?? [])]) {
+        listener(event);
+      }
+    }
+  }
+
+  function createFakeEnv() {
+    const docEl = new FakeElement();
+    const sidebar = docEl.appendChild(new FakeElement());
+    const editor = docEl.appendChild(new FakeElement());
+    const modal = docEl.appendChild(new FakeElement());
+
+    const winListeners = new Map<string, Set<(event: unknown) => void>>();
+    const rafQueue = new Map<number, () => void>();
+    let nextRafId = 1;
+
+    const win: HoverWindowLike & {
+      dispatch(type: string, event?: Record<string, unknown>): void;
+      flushRaf(): void;
+    } = {
+      onpointermove: null,
+      addEventListener(type, listener) {
+        let set = winListeners.get(type);
+        if (!set) {
+          set = new Set();
+          winListeners.set(type, set);
+        }
+        set.add(listener);
+      },
+      removeEventListener(type, listener) {
+        winListeners.get(type)?.delete(listener);
+      },
+      requestAnimationFrame(cb) {
+        const id = nextRafId++;
+        rafQueue.set(id, cb);
+        return id;
+      },
+      cancelAnimationFrame(id) {
+        rafQueue.delete(id);
+      },
+      dispatch(type, event = {}) {
+        for (const listener of [...(winListeners.get(type) ?? [])]) {
+          listener(event);
+        }
+      },
+      flushRaf() {
+        const entries = [...rafQueue.entries()];
+        rafQueue.clear();
+        for (const [, cb] of entries) cb();
+      },
+    };
+
+    let hitAtPoint: (x: number, y: number) => HoverNodeLike | null = () => null;
+    const elementFromPoint = vi.fn((x: number, y: number) => hitAtPoint(x, y));
+    const doc: HoverDocumentLike = {
+      documentElement: docEl,
+      elementFromPoint,
+    };
+
+    return {
+      docEl,
+      sidebar,
+      editor,
+      modal,
+      win,
+      doc,
+      elementFromPoint,
+      setHitAtPoint(fn: (x: number, y: number) => HoverNodeLike | null) {
+        hitAtPoint = fn;
+      },
+    };
+  }
+
+  it("transfers hover immediately to the next row sliding under a stationary cursor after settle", () => {
+    const env = createFakeEnv();
+    const history: Array<string | null> = [];
+    const tracker = new SidebarHoverTracker((key) => history.push(key));
+    const detach = tracker.attach(env.sidebar, env.win, env.doc);
+
+    const row1 = env.sidebar.appendChild(new FakeElement());
+    const row1SettleBtn = row1.appendChild(new FakeElement());
+    const row2 = env.sidebar.appendChild(new FakeElement());
+    const row2HitTarget = row2.appendChild(new FakeElement());
+    const row3 = env.sidebar.appendChild(new FakeElement());
+    const row3HitTarget = row3.appendChild(new FakeElement());
+    const shelfHeader = env.sidebar.appendChild(new FakeElement());
+
+    tracker.registerRowNode("host:ws1", row1, true);
+    tracker.registerRowNode("host:ws2", row2, true);
+    tracker.registerRowNode("host:ws3", row3, true);
+
+    // Move pointer onto row 1's settle button and click without moving again
+    env.win.dispatch("pointermove", {
+      pointerType: "mouse",
+      clientX: 220,
+      clientY: 110,
+      target: row1SettleBtn,
+    });
+    env.win.dispatch("pointerdown", {
+      pointerType: "mouse",
+      clientX: 220,
+      clientY: 110,
+      target: row1SettleBtn,
+    });
+    expect(tracker.getHoveredKey()).toBe("host:ws1");
+
+    // Row 1 settles and moves to Settled shelf; row 2 slides into (220, 110)
+    const row1InSettled = env.sidebar.appendChild(new FakeElement());
+    tracker.registerRowNode("host:ws1", row1InSettled, true);
+    tracker.registerRowNode("host:ws1", row1, false);
+    env.sidebar.removeChild(row1);
+    env.setHitAtPoint((x, y) => (x === 220 && y === 110 ? row2HitTarget : null));
+
+    tracker.syncAtPointer();
+    expect(tracker.getHoveredKey()).toBe("host:ws2");
+
+    // Click settle on row 2 without moving pointer -> row 3 slides into (220, 110)
+    env.win.dispatch("pointerdown", {
+      pointerType: "mouse",
+      clientX: 220,
+      clientY: 110,
+      target: row2HitTarget,
+    });
+    tracker.registerRowNode("host:ws2", row2, false);
+    env.sidebar.removeChild(row2);
+    env.setHitAtPoint((x, y) => (x === 220 && y === 110 ? row3HitTarget : null));
+
+    tracker.syncAtPointer();
+    expect(tracker.getHoveredKey()).toBe("host:ws3");
+
+    // Settle the last row -> shelf header now occupies (220, 110) -> hover clears cleanly
+    tracker.registerRowNode("host:ws3", row3, false);
+    env.sidebar.removeChild(row3);
+    env.setHitAtPoint((x, y) => (x === 220 && y === 110 ? shelfHeader : null));
+
+    tracker.syncAtPointer();
+    expect(tracker.getHoveredKey()).toBeNull();
+    expect(history).toEqual(["host:ws1", "host:ws2", "host:ws3", null]);
+
+    detach();
+  });
+
+  it("clears hover on sidebar/window exit, touch input, and skips hit-testing when pointer is outside", () => {
+    const env = createFakeEnv();
+    const tracker = new SidebarHoverTracker(() => {});
+    const detach = tracker.attach(env.sidebar, env.win, env.doc);
+
+    const row1 = env.sidebar.appendChild(new FakeElement());
+    tracker.registerRowNode("host:ws1", row1, true);
+    env.setHitAtPoint(() => row1);
+
+    // Pointer moves outside sidebar into editor -> hover clears and layout sync skips elementFromPoint
+    env.win.dispatch("pointermove", {
+      pointerType: "mouse",
+      clientX: 700,
+      clientY: 200,
+      target: env.editor,
+    });
+    expect(tracker.getHoveredKey()).toBeNull();
+    tracker.syncAtPointer();
+    expect(env.elementFromPoint).not.toHaveBeenCalled();
+
+    // Pointer enters row 1, then leaves the window directly from sidebar (relatedTarget === null)
+    env.win.dispatch("pointermove", {
+      pointerType: "mouse",
+      clientX: 120,
+      clientY: 80,
+      target: row1,
+    });
+    expect(tracker.getHoveredKey()).toBe("host:ws1");
+    env.sidebar.dispatch("mouseleave", { relatedTarget: null });
+    expect(tracker.getHoveredKey()).toBeNull();
+    tracker.syncAtPointer({ force: true });
+    expect(tracker.getHoveredKey()).toBeNull();
+    expect(env.elementFromPoint).not.toHaveBeenCalled();
+
+    // Touch input clears pointer and never leaves sticky hover
+    tracker.handleRowHoverChange("host:ws1", true, { x: 120, y: 80 });
+    expect(tracker.getHoveredKey()).toBe("host:ws1");
+    env.win.dispatch("pointerdown", {
+      pointerType: "touch",
+      clientX: 120,
+      clientY: 80,
+      target: row1,
+    });
+    expect(tracker.getHoveredKey()).toBeNull();
+    tracker.syncAtPointer({ force: true });
+    expect(tracker.getHoveredKey()).toBeNull();
+
+    // Window blur clears hover and pointer
+    env.win.dispatch("pointermove", {
+      pointerType: "mouse",
+      clientX: 120,
+      clientY: 80,
+      target: row1,
+    });
+    expect(tracker.getHoveredKey()).toBe("host:ws1");
+    env.win.dispatch("blur");
+    expect(tracker.getHoveredKey()).toBeNull();
+    tracker.syncAtPointer({ force: true });
+    expect(tracker.getHoveredKey()).toBeNull();
+
+    detach();
+  });
+
+  it("re-syncs hover on scroll and after closing a modal at the live pointer coordinates", () => {
+    const env = createFakeEnv();
+    const tracker = new SidebarHoverTracker(() => {});
+    const detach = tracker.attach(env.sidebar, env.win, env.doc);
+
+    const row1 = env.sidebar.appendChild(new FakeElement());
+    const row2 = env.sidebar.appendChild(new FakeElement());
+    tracker.registerRowNode("host:ws1", row1, true);
+    tracker.registerRowNode("host:ws2", row2, true);
+
+    env.win.dispatch("pointermove", {
+      pointerType: "mouse",
+      clientX: 150,
+      clientY: 120,
+      target: row1,
+    });
+    expect(tracker.getHoveredKey()).toBe("host:ws1");
+
+    // Scrolling coalesces via rAF and updates hover to the scrolled-in row
+    env.setHitAtPoint((x, y) => (x === 150 && y === 120 ? row2 : null));
+    env.sidebar.dispatch("scroll");
+    env.sidebar.dispatch("scroll");
+    expect(tracker.getHoveredKey()).toBe("host:ws1");
+    env.win.flushRaf();
+    expect(tracker.getHoveredKey()).toBe("host:ws2");
+    expect(env.elementFromPoint).toHaveBeenCalledTimes(1);
+
+    // Modal opens over sidebar and pointer moves to a button at (180, 260) inside the modal
+    tracker.clearHover();
+    env.win.dispatch("pointermove", {
+      pointerType: "mouse",
+      clientX: 180,
+      clientY: 260,
+      target: env.modal,
+    });
+    expect(tracker.getHoveredKey()).toBeNull();
+
+    // Modal closes -> forced sync checks (180, 260), not the stale pre-modal (150, 120)
+    env.setHitAtPoint((x, y) => (x === 180 && y === 260 ? row1 : null));
+    tracker.syncAtPointer({ force: true });
+    expect(tracker.getHoveredKey()).toBe("host:ws1");
+
+    detach();
   });
 });
