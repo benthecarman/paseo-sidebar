@@ -174,6 +174,40 @@ export function isPullRequestVerifiedMerged(
 }
 
 /**
+ * Whether every assigned pull request is merged AND at least one of them
+ * proves this worktree's HEAD was merged (by git ancestry or exact
+ * branch/base/HEAD SHA match). Fails closed if any PR is missing or not MERGED.
+ */
+export function areAllPullRequestsVerifiedMerged(
+  pullRequests: ReadonlyArray<VerifiedPrMergeState | null>,
+  worktree: {
+    readonly branch: string;
+    readonly defaultBranch: string;
+    readonly headSha: string;
+    readonly integrated: boolean;
+  },
+): boolean {
+  if (pullRequests.length === 0) return false;
+  if (!pullRequests.every((pr) => pr?.state === "MERGED")) return false;
+  return pullRequests.some((pr) => isPullRequestVerifiedMerged(pr, worktree));
+}
+
+/**
+ * Whether every assigned pull request is confirmed MERGED or CLOSED (none OPEN
+ * or missing). Prevents `archiveSettledUnchanged` from archiving a multi-PR
+ * worktree after one of its PRs is regular-merged into the default branch while
+ * another assigned PR is still open.
+ */
+export function areAllPullRequestsFinished(
+  pullRequests: ReadonlyArray<VerifiedPrMergeState | null>,
+): boolean {
+  return (
+    pullRequests.length > 0 &&
+    pullRequests.every((pr) => pr?.state === "MERGED" || pr?.state === "CLOSED")
+  );
+}
+
+/**
  * True when `target` is strictly inside `root` (not equal, not outside).
  */
 export function isPathInside(root: string, target: string): boolean {

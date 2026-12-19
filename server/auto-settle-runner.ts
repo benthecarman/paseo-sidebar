@@ -1,16 +1,28 @@
 import { parseGitHubUrl } from "../shared/github-url";
 import {
+  gitHubTargetIdentity,
   PR_META_KEY,
   readSidebarState,
   readWorkspacePr,
   readWorkspaceSnooze,
+  resolveEffectiveGitHubTargets,
+  type GitHubTarget,
   type WokeInfo,
   type WorkspacePrSummary,
   type WorkspaceSnooze,
 } from "../shared/metadata";
+import type { SidebarHostValues } from "../shared/settings";
 import { isTimerElapsed, nextSnoozeWakeMs } from "../shared/snooze";
-import { computeNextInactivitySettleMs, evaluateAutoSettleCandidate } from "./auto-settle";
+import { gitHubTargetKey, setBoundedMapEntry } from "./async-utils";
+import {
+  computeNextInactivitySettleMs,
+  evaluateAutoSettleCandidate,
+  isAssignedTargetStateAllowed,
+  needsMultiTargetAutoSettleCheck,
+  type AutoSettleWorkspaceInput,
+} from "./auto-settle";
 import type { BranchPrCandidate } from "./branch-pr-resolver";
+import { probeTargetsBatch, type ProbeTargetItem } from "./github-client";
 import {
   MAX_TIMER_SLEEP_MS,
   type MonitorRuntimeContext,
@@ -21,6 +33,23 @@ import { normalizeRuntimePrSummary } from "./pr-sync";
 import { cancelTimer, logError, scheduleTimer, type TimerHandle } from "./runtime-globals";
 
 const AUTO_SETTLE_SWEEP_MS = 5 * 60_000;
+const MULTI_TARGET_STATE_TTL_MS = 2 * 60_000;
+const MULTI_TARGET_ERROR_TTL_MS = 60_000;
+const MAX_TARGET_STATE_CACHE_ENTRIES = 256;
+
+function toAutoSettleWorkspaceInput(workspace: PaseoWorkspace): AutoSettleWorkspaceInput {
+  return {
+    id: workspace.id,
+    status: workspace.status,
+    background: workspace.background,
+    archivingAt: workspace.archivingAt,
+    createdAt: workspace.createdAt,
+    lastPromptAt: workspace.lastUserMessageAt,
+    statusEnteredAt: workspace.statusEnteredAt,
+    activityAt: workspace.activityAt,
+    prRefreshedAt: workspace.githubRuntime?.refreshedAt ?? null,
+  };
+}
 
 export function hasActiveAgentInWorkspace(
   activeAgents: PaseoActiveAgentEntries,
@@ -62,6 +91,10 @@ function candidateToPrSummary(
  */
 export class AutoSettleRunner {
   private readonly autoSettleInFlight = new Set<string>();
+  private readonly targetStateCache = new Map<
+    string,
+    { readonly state: string | null; readonly resolvedAtMs: number }
+  >();
   private timeWakeTimer: TimerHandle | null = null;
   private scheduledTimeWakeTargetMs: number | null = null;
   private autoSettleTimer: TimerHandle | null = null;
@@ -76,6 +109,7 @@ export class AutoSettleRunner {
     this.scheduledTimeWakeTargetMs = null;
     this.autoSettleTimer = null;
     this.scheduledAutoSettleTargetMs = null;
+    this.targetStateCache.clear();
   }
 
   async findOpenPrGuard(
@@ -207,16 +241,7 @@ export class AutoSettleRunner {
       if (workspace.background || workspace.archivingAt != null) continue;
       if (this.ctx.isLocallySettled(workspace.id)) continue;
       const dueMs = computeNextInactivitySettleMs({
-        workspace: {
-          id: workspace.id,
-          status: workspace.status,
-          background: workspace.background,
-          archivingAt: workspace.archivingAt,
-          createdAt: workspace.createdAt,
-          lastPromptAt: workspace.lastUserMessageAt,
-          statusEnteredAt: workspace.statusEnteredAt,
-          activityAt: workspace.activityAt,
-        },
+        workspace: toAutoSettleWorkspaceInput(workspace),
         state: readSidebarState(workspace.metadata),
         snooze: readWorkspaceSnooze(workspace.metadata),
         settings,
@@ -257,6 +282,123 @@ export class AutoSettleRunner {
     }, delayMs);
   }
 
+  private getCachedTargetState(
+    id: string,
+    nowMs: number,
+  ): { readonly hit: true; readonly state: string | null } | { readonly hit: false } {
+    const cached = this.targetStateCache.get(id);
+    if (!cached) return { hit: false };
+    if (cached.state === "MERGED") return { hit: true, state: cached.state };
+    const ttl = cached.state === null ? MULTI_TARGET_ERROR_TTL_MS : MULTI_TARGET_STATE_TTL_MS;
+    if (nowMs - cached.resolvedAtMs < ttl) return { hit: true, state: cached.state };
+    return { hit: false };
+  }
+
+  private collectUncachedTargetsForCheck(
+    targets: ReadonlyArray<GitHubTarget>,
+    pr: WorkspacePrSummary | null,
+    nowMs: number,
+    settings: Pick<SidebarHostValues, "settleOnPrMerged" | "settleOnPrClosed">,
+  ): {
+    readonly statesByIdentity: Map<string, string>;
+    readonly uncached: GitHubTarget[];
+    readonly blockedByCache: boolean;
+  } {
+    const statesByIdentity = new Map<string, string>();
+    const uncached: GitHubTarget[] = [];
+    const parsedPr = pr?.url ? parseGitHubUrl(pr.url) : null;
+    const prIdentity = parsedPr ? gitHubTargetIdentity(parsedPr) : null;
+    const prState = pr ? (pr.isMerged ? "MERGED" : pr.state.toUpperCase()) : null;
+
+    for (const target of targets) {
+      const id = gitHubTargetIdentity(target);
+      if (prIdentity && id === prIdentity && prState) {
+        statesByIdentity.set(id, prState);
+        if (prState === "MERGED") {
+          setBoundedMapEntry(
+            this.targetStateCache,
+            id,
+            { state: prState, resolvedAtMs: nowMs },
+            MAX_TARGET_STATE_CACHE_ENTRIES,
+          );
+        }
+        if (!isAssignedTargetStateAllowed(target, prState, settings)) {
+          return { statesByIdentity, uncached: [], blockedByCache: true };
+        }
+        continue;
+      }
+
+      const cached = this.getCachedTargetState(id, nowMs);
+      if (cached.hit) {
+        if (cached.state !== null) statesByIdentity.set(id, cached.state);
+        if (!isAssignedTargetStateAllowed(target, cached.state, settings)) {
+          return { statesByIdentity, uncached: [], blockedByCache: true };
+        }
+        continue;
+      }
+
+      uncached.push(target);
+    }
+
+    return { statesByIdentity, uncached, blockedByCache: false };
+  }
+
+  private async fetchAndCacheTargetStates(
+    targets: ReadonlyArray<GitHubTarget>,
+    nowMs: number,
+  ): Promise<void> {
+    if (targets.length === 0 || this.ctx.isDisposed()) return;
+    const byHost = new Map<string, Map<string, { readonly item: ProbeTargetItem; readonly id: string }>>();
+    for (const target of targets) {
+      const id = gitHubTargetIdentity(target);
+      const host = target.host.toLowerCase();
+      const key = gitHubTargetKey(target);
+      let hostMap = byHost.get(host);
+      if (!hostMap) {
+        hostMap = new Map();
+        byHost.set(host, hostMap);
+      }
+      if (!hostMap.has(key)) {
+        hostMap.set(key, {
+          id,
+          item: {
+            key,
+            target,
+            includeChecks: false,
+            includeComments: false,
+            includeReviews: false,
+            includeHeadSha: false,
+            includeReviewDecision: false,
+          },
+        });
+      }
+    }
+
+    const settings = this.ctx.getSettings();
+    await Promise.all(
+      Array.from(byHost.entries(), async ([host, entries]) => {
+        if (this.ctx.isDisposed()) return;
+        const probeResult = await probeTargetsBatch(
+          host,
+          Array.from(entries.values(), (entry) => entry.item),
+          this.ctx.authStore,
+          settings,
+        );
+        this.ctx.applyRateLimit(host, probeResult);
+        for (const [key, entry] of entries) {
+          const snapshot = probeResult.snapshots.get(key);
+          const normalizedState = snapshot ? snapshot.state.toUpperCase() : null;
+          setBoundedMapEntry(
+            this.targetStateCache,
+            entry.id,
+            { state: normalizedState, resolvedAtMs: nowMs },
+            MAX_TARGET_STATE_CACHE_ENTRIES,
+          );
+        }
+      }),
+    );
+  }
+
   async runAutoSettleSweep(prOverrides?: ReadonlyMap<string, WorkspacePrSummary>): Promise<void> {
     if (this.ctx.isDisposed()) return;
     let activeAgentsPromise: Promise<PaseoActiveAgentEntries | null> | null = null;
@@ -266,6 +408,46 @@ export class AutoSettleRunner {
       }
       return activeAgentsPromise;
     };
+
+    // Batch uncached sibling target probes across all multi-target workspaces in one call per host.
+    const settings = this.ctx.getSettings();
+    const nowMs = Date.now();
+    const sweepTargetsToProbe: GitHubTarget[] = [];
+    for (const workspace of this.ctx.workspaces.values()) {
+      if (workspace.background || workspace.archivingAt != null) continue;
+      if (this.autoSettleInFlight.has(workspace.id) || this.ctx.isLocallySettled(workspace.id)) {
+        continue;
+      }
+      const state = readSidebarState(workspace.metadata);
+      const snooze = readWorkspaceSnooze(workspace.metadata);
+      const overridePr = prOverrides?.get(workspace.id);
+      const pr =
+        overridePr !== undefined
+          ? overridePr
+          : (readWorkspacePr(workspace.metadata) ??
+            normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest));
+      const assignedTargets = resolveEffectiveGitHubTargets(state, pr);
+      if (
+        !needsMultiTargetAutoSettleCheck({
+          workspace: toAutoSettleWorkspaceInput(workspace),
+          state,
+          snooze,
+          pr,
+          settings,
+          assignedTargets,
+        })
+      ) {
+        continue;
+      }
+      const collected = this.collectUncachedTargetsForCheck(assignedTargets, pr, nowMs, settings);
+      if (!collected.blockedByCache && collected.uncached.length > 0) {
+        sweepTargetsToProbe.push(...collected.uncached);
+      }
+    }
+    if (sweepTargetsToProbe.length > 0) {
+      await this.fetchAndCacheTargetStates(sweepTargetsToProbe, nowMs);
+      if (this.ctx.isDisposed()) return;
+    }
 
     for (const workspace of this.ctx.workspaces.values()) {
       if (this.ctx.isDisposed()) return;
@@ -294,34 +476,98 @@ export class AutoSettleRunner {
         : (readWorkspacePr(workspace.metadata) ??
           normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest));
 
-    const decision = evaluateAutoSettleCandidate({
-      workspace: {
-        id: workspace.id,
-        status: workspace.status,
-        background: workspace.background,
-        archivingAt: workspace.archivingAt,
-        createdAt: workspace.createdAt,
-        lastPromptAt: workspace.lastUserMessageAt,
-        statusEnteredAt: workspace.statusEnteredAt,
-        activityAt: workspace.activityAt,
-        prRefreshedAt: workspace.githubRuntime?.refreshedAt ?? null,
-      },
+    const settings = this.ctx.getSettings();
+    const nowMs = Date.now();
+    const wsInput = toAutoSettleWorkspaceInput(workspace);
+    const assignedTargets = resolveEffectiveGitHubTargets(state, pr);
+
+    let decision = evaluateAutoSettleCandidate({
+      workspace: wsInput,
       state,
       snooze,
       pr,
-      settings: this.ctx.getSettings(),
-      nowMs: Date.now(),
+      settings,
+      nowMs,
+      assignedTargets,
     });
 
-    if (!decision.shouldSettle || !decision.reason) return;
+    const needsMultiTargetCheck =
+      !decision.shouldSettle &&
+      needsMultiTargetAutoSettleCheck({
+        workspace: wsInput,
+        state,
+        snooze,
+        pr,
+        settings,
+        assignedTargets,
+      });
+
+    if (!decision.shouldSettle && !needsMultiTargetCheck) return;
 
     this.autoSettleInFlight.add(workspace.id);
     try {
+      let effectiveWorkspace = workspace;
+      let effectiveState = state;
+      let effectivePr = pr;
+
+      if (needsMultiTargetCheck) {
+        const collected = this.collectUncachedTargetsForCheck(
+          assignedTargets,
+          pr,
+          nowMs,
+          settings,
+        );
+        if (collected.blockedByCache) return;
+
+        if (collected.uncached.length > 0) {
+          await this.fetchAndCacheTargetStates(collected.uncached, nowMs);
+          if (this.ctx.isDisposed() || this.ctx.isLocallySettled(workspace.id)) return;
+          const latestWorkspace = this.ctx.workspaces.get(workspace.id);
+          if (!latestWorkspace || latestWorkspace.background || latestWorkspace.archivingAt != null) {
+            return;
+          }
+          effectiveWorkspace = latestWorkspace;
+          effectiveState = readSidebarState(latestWorkspace.metadata);
+          effectivePr =
+            overridePr !== undefined
+              ? overridePr
+              : (readWorkspacePr(latestWorkspace.metadata) ??
+                normalizeRuntimePrSummary(latestWorkspace.githubRuntime?.pullRequest));
+        }
+
+        const effectiveSettings = this.ctx.getSettings();
+        const effectiveTargets =
+          effectiveWorkspace === workspace
+            ? assignedTargets
+            : resolveEffectiveGitHubTargets(effectiveState, effectivePr);
+        const latestCollected = this.collectUncachedTargetsForCheck(
+          effectiveTargets,
+          effectivePr,
+          nowMs,
+          effectiveSettings,
+        );
+        if (latestCollected.blockedByCache || latestCollected.uncached.length > 0) return;
+
+        decision = evaluateAutoSettleCandidate({
+          workspace: toAutoSettleWorkspaceInput(effectiveWorkspace),
+          state: effectiveState,
+          snooze: readWorkspaceSnooze(effectiveWorkspace.metadata),
+          pr: effectivePr,
+          settings: effectiveSettings,
+          nowMs: Date.now(),
+          assignedTargets: effectiveTargets,
+          assignedTargetStates: latestCollected.statesByIdentity,
+        });
+        if (!decision.shouldSettle || !decision.reason) return;
+      }
+
+      if (!decision.reason) return;
+
       // Safeguard against #11644 before settling on a closed PR.
-      if (decision.verifyClosedPrNotMasked && pr && !state.githubTarget) {
-        const openReplacement = await this.findOpenPrGuard(workspace, pr);
+      if (decision.verifyClosedPrNotMasked && effectivePr && !effectiveState.githubTarget) {
+        const openReplacement = await this.findOpenPrGuard(effectiveWorkspace, effectivePr);
         if (openReplacement) {
-          await this.ctx.safeSetMetadata(workspace.id, { [PR_META_KEY]: openReplacement });
+          await this.ctx.safeSetMetadata(effectiveWorkspace.id, { [PR_META_KEY]: openReplacement });
           return;
         }
       }
@@ -330,13 +576,13 @@ export class AutoSettleRunner {
         ? await getActiveAgents()
         : await this.fetchActiveAgents();
       if (activeAgents === null) return;
-      if (hasActiveAgentInWorkspace(activeAgents, workspace)) return;
+      if (hasActiveAgentInWorkspace(activeAgents, effectiveWorkspace)) return;
 
       await this.ctx.settleWorkspace(
-        workspace.id,
-        state,
+        effectiveWorkspace.id,
+        effectiveState,
         decision.reason,
-        Boolean(workspace.pinnedAt),
+        Boolean(effectiveWorkspace.pinnedAt),
       );
     } finally {
       this.autoSettleInFlight.delete(workspace.id);

@@ -26,6 +26,7 @@ import {
   DEFAULT_GITHUB_TRIGGERS,
   DEFAULT_SIDEBAR_STATE,
   getGitHubSnoozeWatches,
+  gitHubTargetIdentity,
   ICON_META_KEY,
   nextBabysitOverride,
   parseSidebarStateValue,
@@ -82,6 +83,8 @@ import {
 } from "../shared/snooze";
 import { resolveSidebarTypography, sameThemeFontSizes } from "../shared/typography";
 import {
+  areAllPullRequestsFinished,
+  areAllPullRequestsVerifiedMerged,
   computeAutoArchiveActivityAtMs,
   hasDisallowedIgnoredEntries,
   isAutoArchiveEligiblePrecheck,
@@ -94,7 +97,12 @@ import {
   verifyWorktreeDirectorySafety,
   type AutoArchiveWorkspaceInput,
 } from "../server/auto-archive";
-import { computeNextInactivitySettleMs, evaluateAutoSettleCandidate } from "../server/auto-settle";
+import {
+  canAutoSettleAssignedTargets,
+  computeNextInactivitySettleMs,
+  evaluateAutoSettleCandidate,
+  needsMultiTargetAutoSettleCheck,
+} from "../server/auto-settle";
 import {
   assertAuthMatchesEndpoint,
   buildScopedGhAuthEnv,
@@ -7002,5 +7010,614 @@ describe("PR babysit", () => {
         babysitByDefault: false,
       }),
     ).toBeNull();
+  });
+});
+
+describe("Multi-PR auto-settle & auto-archive guards", () => {
+  it("requires every assigned PR to be verified merged (and none open/closed/missing) before archiving", () => {
+    const worktreeSquash = {
+      branch: "feat/part-1",
+      defaultBranch: "main",
+      headSha: "sha-1",
+      integrated: false,
+    };
+    const worktreeMerged = {
+      branch: "feat/part-1",
+      defaultBranch: "main",
+      headSha: "sha-1",
+      integrated: true,
+    };
+    const pr1Merged = {
+      state: "MERGED" as const,
+      headRefName: "feat/part-1",
+      baseRefName: "main",
+      headRefOid: "sha-1",
+    };
+    const pr2Open = {
+      state: "OPEN" as const,
+      headRefName: "feat/part-2",
+      baseRefName: "main",
+      headRefOid: "sha-2",
+    };
+    const pr2Closed = {
+      state: "CLOSED" as const,
+      headRefName: "feat/part-2",
+      baseRefName: "main",
+      headRefOid: "sha-2",
+    };
+    const pr2MergedOtherRepo = {
+      state: "MERGED" as const,
+      headRefName: "feat/part-2",
+      baseRefName: "main",
+      headRefOid: "sha-2",
+    };
+
+    expect(areAllPullRequestsVerifiedMerged([], worktreeMerged)).toBe(false);
+    // 1 merged + 1 open -> must NOT archive (neither squash nor regular merge)
+    expect(areAllPullRequestsVerifiedMerged([pr1Merged, pr2Open], worktreeSquash)).toBe(false);
+    expect(areAllPullRequestsVerifiedMerged([pr1Merged, pr2Open], worktreeMerged)).toBe(false);
+    // 1 merged + 1 closed (unmerged) -> must NOT archive on pr_merged
+    expect(areAllPullRequestsVerifiedMerged([pr1Merged, pr2Closed], worktreeMerged)).toBe(false);
+    // 1 merged + 1 missing/failed lookup -> fail closed
+    expect(areAllPullRequestsVerifiedMerged([pr1Merged, null], worktreeMerged)).toBe(false);
+    // Both merged, worktree matches pr1 (squash) or is integrated -> allowed!
+    expect(areAllPullRequestsVerifiedMerged([pr1Merged, pr2MergedOtherRepo], worktreeSquash)).toBe(
+      true,
+    );
+    expect(areAllPullRequestsVerifiedMerged([pr1Merged, pr2MergedOtherRepo], worktreeMerged)).toBe(
+      true,
+    );
+    // Both merged, but worktree has unpushed commit (neither integrated nor matching any headSha) -> blocked!
+    expect(
+      areAllPullRequestsVerifiedMerged([pr1Merged, pr2MergedOtherRepo], {
+        ...worktreeSquash,
+        headSha: "sha-unpushed",
+      }),
+    ).toBe(false);
+
+    // areAllPullRequestsFinished blocks OPEN and null, allows MERGED/CLOSED
+    expect(areAllPullRequestsFinished([])).toBe(false);
+    expect(areAllPullRequestsFinished([pr1Merged, pr2Open])).toBe(false);
+    expect(areAllPullRequestsFinished([pr1Merged, null])).toBe(false);
+    expect(areAllPullRequestsFinished([pr1Merged, pr2Closed])).toBe(true);
+    expect(areAllPullRequestsFinished([pr1Merged, pr2MergedOtherRepo])).toBe(true);
+  });
+
+  it("blocks unsnoozed multi-PR auto-settle unless all assigned targets are confirmed closed/merged", () => {
+    const pr1 = parseGitHubUrl("https://github.com/org/repo/pull/601")!;
+    const pr2 = parseGitHubUrl("https://github.com/org/repo/pull/602")!;
+    const mergedPr1: WorkspacePrSummary = {
+      number: 601,
+      url: pr1.url,
+      state: "MERGED",
+      isDraft: false,
+      isMerged: true,
+      checksState: "passed",
+      reviewDecision: "approved",
+      repoOwner: "org",
+      repoName: "repo",
+      isManualOverride: false,
+    };
+    const multiState: WorkspaceSidebarState = {
+      ...DEFAULT_SIDEBAR_STATE,
+      githubTargets: [pr1, pr2],
+    };
+    const ws = {
+      id: "ws-multi",
+      status: "done" as const,
+      prRefreshedAt: "2026-12-10T15:00:00.000Z",
+    };
+    const nowMs = Date.parse("2026-12-10T15:05:00.000Z");
+
+    // Without sibling target states -> fails closed (does not settle), flags need for check
+    expect(
+      evaluateAutoSettleCandidate({
+        workspace: ws,
+        state: multiState,
+        snooze: null,
+        pr: mergedPr1,
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+      }).shouldSettle,
+    ).toBe(false);
+    expect(
+      needsMultiTargetAutoSettleCheck({
+        workspace: ws,
+        state: multiState,
+        snooze: null,
+        pr: mergedPr1,
+        settings: DEFAULT_HOST_SETTINGS,
+      }),
+    ).toBe(true);
+
+    // Sibling PR #602 still OPEN -> does NOT settle
+    expect(
+      evaluateAutoSettleCandidate({
+        workspace: ws,
+        state: multiState,
+        snooze: null,
+        pr: mergedPr1,
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+        assignedTargetStates: new Map([
+          [gitHubTargetIdentity(pr1), "MERGED"],
+          [gitHubTargetIdentity(pr2), "OPEN"],
+        ]),
+      }).shouldSettle,
+    ).toBe(false);
+
+    // Sibling PR #602 CLOSED while settleOnPrClosed=false -> does NOT settle
+    expect(
+      canAutoSettleAssignedTargets(
+        [pr1, pr2],
+        new Map([
+          [gitHubTargetIdentity(pr1), "MERGED"],
+          [gitHubTargetIdentity(pr2), "CLOSED"],
+        ]),
+        { settleOnPrMerged: true, settleOnPrClosed: false },
+      ),
+    ).toBe(false);
+
+    // Both PR #601 and PR #602 MERGED -> settles!
+    expect(
+      evaluateAutoSettleCandidate({
+        workspace: ws,
+        state: multiState,
+        snooze: null,
+        pr: mergedPr1,
+        settings: DEFAULT_HOST_SETTINGS,
+        nowMs,
+        assignedTargetStates: new Map([
+          [gitHubTargetIdentity(pr1), "MERGED"],
+          [gitHubTargetIdentity(pr2), "MERGED"],
+        ]),
+      }),
+    ).toEqual({ shouldSettle: true, reason: "pr_merged", verifyClosedPrNotMasked: false });
+  });
+
+  it("requires all assigned PRs to be merged before auto-archiving a settled multi-PR worktree", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-auto-archive-multi-pr-"));
+    const originalFetch = globalThis.fetch;
+    try {
+      const fixture = await createGitWorktreeFixture(root);
+
+      // 1. Regular-merged branch PR #701 + sibling PR #702 (initially OPEN, later MERGED)
+      const wtPartialRegular = await fixture.addWorktree("wt-partial-regular", "feat/multi-reg");
+      await writeFile(join(wtPartialRegular, "reg.txt"), "ok\n", "utf8");
+      await runGit(wtPartialRegular, ["add", "."]);
+      await runGit(wtPartialRegular, ["commit", "-m", "Multi regular feature"]);
+      const regHeadSha = await runGit(wtPartialRegular, ["rev-parse", "HEAD"]);
+      await runGit(fixture.mainRepo, [
+        "merge",
+        "--no-ff",
+        "feat/multi-reg",
+        "-m",
+        "Merge feat/multi-reg",
+      ]);
+      await runGit(fixture.mainRepo, ["push", "origin", "main"]);
+
+      // 2. Squash-merged branch PR #703 + sibling PR #704 (OPEN)
+      const wtPartialSquash = await fixture.addWorktree("wt-partial-squash", "feat/multi-squash");
+      await writeFile(join(wtPartialSquash, "sq.txt"), "sq\n", "utf8");
+      await runGit(wtPartialSquash, ["add", "."]);
+      await runGit(wtPartialSquash, ["commit", "-m", "Multi squash feature"]);
+      const squashHeadSha = await runGit(wtPartialSquash, ["rev-parse", "HEAD"]);
+
+      // 3. Regular-merged branch PR #705 + sibling PR #706 (CLOSED unmerged)
+      const wtSiblingClosed = await fixture.addWorktree("wt-sibling-closed", "feat/multi-closed");
+      await writeFile(join(wtSiblingClosed, "cl.txt"), "cl\n", "utf8");
+      await runGit(wtSiblingClosed, ["add", "."]);
+      await runGit(wtSiblingClosed, ["commit", "-m", "Multi closed sibling"]);
+      const closedBranchHeadSha = await runGit(wtSiblingClosed, ["rev-parse", "HEAD"]);
+      await runGit(fixture.mainRepo, [
+        "merge",
+        "--no-ff",
+        "feat/multi-closed",
+        "-m",
+        "Merge feat/multi-closed",
+      ]);
+      await runGit(fixture.mainRepo, ["push", "origin", "main"]);
+
+      // 4. Both PRs merged (squash PR #707 + cross-repo PR #708)
+      const wtAllMerged = await fixture.addWorktree("wt-all-merged", "feat/multi-all");
+      await writeFile(join(wtAllMerged, "all.txt"), "all\n", "utf8");
+      await runGit(wtAllMerged, ["add", "."]);
+      await runGit(wtAllMerged, ["commit", "-m", "Multi all merged"]);
+      const allMergedHeadSha = await runGit(wtAllMerged, ["rev-parse", "HEAD"]);
+
+      const prStates: Record<number, Record<string, unknown>> = {
+        701: { state: "MERGED", headRefName: "feat/multi-reg", baseRefName: "main", headRefOid: regHeadSha },
+        702: { state: "OPEN", headRefName: "feat/other-2", baseRefName: "main", headRefOid: "sha-702" },
+        703: { state: "MERGED", headRefName: "feat/multi-squash", baseRefName: "main", headRefOid: squashHeadSha },
+        704: { state: "OPEN", headRefName: "feat/other-4", baseRefName: "main", headRefOid: "sha-704" },
+        705: { state: "MERGED", headRefName: "feat/multi-closed", baseRefName: "main", headRefOid: closedBranchHeadSha },
+        706: { state: "CLOSED", headRefName: "feat/other-6", baseRefName: "main", headRefOid: "sha-706" },
+        707: { state: "MERGED", headRefName: "feat/multi-all", baseRefName: "main", headRefOid: allMergedHeadSha },
+        708: { state: "MERGED", headRefName: "feat/other-8", baseRefName: "main", headRefOid: "sha-708" },
+      };
+
+      globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+        const q = body.query ?? "";
+        const data: Record<string, unknown> = {};
+        for (const block of q.split(/\n  (?=r\d+: repository)/).slice(1)) {
+          const repoAlias = /^(r\d+):/.exec(block)![1]!;
+          const repoNode: Record<string, unknown> = {};
+          for (const m of block.matchAll(/(m\d+): pullRequest\(number: (\d+)\)/g)) {
+            repoNode[m[1]!] = prStates[Number(m[2])] ?? null;
+          }
+          data[repoAlias] = repoNode;
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: async () => ({ data }),
+        } as unknown as Response;
+      }) as unknown as typeof fetch;
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const recentIso = new Date(nowMs - 60 * 60_000).toISOString();
+
+      const makeMultiWs = (
+        id: string,
+        wtDir: string,
+        branch: string,
+        primaryPrNum: number,
+        siblingPrUrl: string,
+      ) => {
+        const primaryTarget = parseGitHubUrl(`https://github.com/org/repo/pull/${primaryPrNum}`)!;
+        const siblingTarget = parseGitHubUrl(siblingPrUrl)!;
+        return {
+          id,
+          projectId: "prj_1",
+          projectDisplayName: "demo",
+          projectRootPath: fixture.mainRepo,
+          projectKind: "git" as const,
+          workspaceKind: "worktree" as const,
+          workspaceDirectory: wtDir,
+          name: id,
+          title: id,
+          status: "done" as const,
+          background: false,
+          archivingAt: null,
+          pinnedAt: null,
+          createdAt: recentIso,
+          lastUserMessageAt: recentIso,
+          statusEnteredAt: recentIso,
+          activityAt: recentIso,
+          projectCustomIconRevision: null,
+          scripts: [],
+          gitRuntime: {
+            currentBranch: branch,
+            remoteUrl: "https://github.com/org/repo.git",
+            isPaseoOwnedWorktree: true,
+          },
+          githubRuntime: {
+            featuresEnabled: true,
+            pullRequest: {
+              number: primaryPrNum,
+              url: primaryTarget.url,
+              title: `PR #${primaryPrNum}`,
+              state: "MERGED",
+              baseRefName: "main",
+              headRefName: branch,
+              isMerged: true,
+            },
+            refreshedAt: recentIso,
+          },
+          metadata: {
+            [STATE_META_KEY]: {
+              ...DEFAULT_SIDEBAR_STATE,
+              settled: true,
+              settledAt: recentIso,
+              settledReason: "manual",
+              githubTargets: [primaryTarget, siblingTarget],
+            },
+          },
+        };
+      };
+
+      const entries = [
+        makeMultiWs(
+          "ws_partial_regular",
+          wtPartialRegular,
+          "feat/multi-reg",
+          701,
+          "https://github.com/org/other/pull/702",
+        ),
+        makeMultiWs(
+          "ws_partial_squash",
+          wtPartialSquash,
+          "feat/multi-squash",
+          703,
+          "https://github.com/org/other/pull/704",
+        ),
+        makeMultiWs(
+          "ws_sibling_closed",
+          wtSiblingClosed,
+          "feat/multi-closed",
+          705,
+          "https://github.com/org/other/pull/706",
+        ),
+        makeMultiWs(
+          "ws_all_merged",
+          wtAllMerged,
+          "feat/multi-all",
+          707,
+          "https://github.com/org/other/pull/708",
+        ),
+      ];
+
+      const archivedIds: string[] = [];
+      let monitorRef: WorkspaceMonitor | null = null;
+      const fakePaseo = {
+        workspaces: {
+          subscribe: () => () => {},
+          list: async () => ({
+            entries,
+            subscription: { release: async () => {} },
+          }),
+          ref: (id: string) => ({
+            setMetadata: async () => {},
+            setPinned: async () => ({ pinnedAt: null }),
+            archive: async () => {
+              archivedIds.push(id);
+              monitorRef?.onWorkspaceArchived(id);
+              return { requestId: "req", workspaceId: id, archivedAt: nowIso, error: null };
+            },
+          }),
+        },
+        agents: { list: async () => ({ entries: [] }) },
+        terminals: { list: async () => ({ requestId: "req", entries: [] }) },
+        projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+      };
+
+      const monitor = new WorkspaceMonitor(
+        fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+        new GitHubAuthStore(),
+      );
+      monitorRef = monitor;
+      await monitor.start();
+
+      // Enable archiveSettledOnPrMerged only: only ws_all_merged should archive (NOT partial open, NOT closed sibling)
+      monitor.updateSettings({
+        ...DEFAULT_HOST_SETTINGS,
+        githubToken: "ghp_test_token",
+        inactivitySettleDays: 0,
+        archiveSettledOnPrMerged: true,
+        archiveSettledAfterDays: 0,
+        archiveSettledUnchanged: false,
+      });
+      await monitor.triggerAutoArchiveSweep(nowMs);
+      expect(archivedIds).toEqual(["ws_all_merged"]);
+
+      // Even with archiveSettledUnchanged enabled, ws_partial_regular must NOT archive while PR #702 is still OPEN
+      monitor.updateSettings({
+        ...DEFAULT_HOST_SETTINGS,
+        githubToken: "ghp_test_token",
+        inactivitySettleDays: 0,
+        archiveSettledOnPrMerged: true,
+        archiveSettledAfterDays: 0,
+        archiveSettledUnchanged: true,
+      });
+      await monitor.triggerAutoArchiveSweep(nowMs);
+      expect(archivedIds).not.toContain("ws_partial_regular");
+      expect(archivedIds).not.toContain("ws_partial_squash");
+
+      // Once sibling PR #702 merges too, ws_partial_regular archives on the next sweep!
+      prStates[702] = {
+        state: "MERGED",
+        headRefName: "feat/other-2",
+        baseRefName: "main",
+        headRefOid: "sha-702",
+      };
+      await monitor.triggerAutoArchiveSweep(nowMs + 1_000);
+      expect(archivedIds).toContain("ws_partial_regular");
+      expect(archivedIds).not.toContain("ws_partial_squash");
+
+      await monitor.stop();
+    } finally {
+      globalThis.fetch = originalFetch;
+      await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
+  it("does not settle or archive an unsnoozed multi-PR workspace after waking from partial merge until all PRs merge", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-multi-pr-lifecycle-"));
+    const originalFetch = globalThis.fetch;
+    try {
+      const fixture = await createGitWorktreeFixture(root);
+      const wt = await fixture.addWorktree("wt-lifecycle", "feat/lifecycle");
+      await writeFile(join(wt, "life.txt"), "ok\n", "utf8");
+      await runGit(wt, ["add", "."]);
+      await runGit(wt, ["commit", "-m", "Lifecycle feature"]);
+      const headSha = await runGit(wt, ["rev-parse", "HEAD"]);
+      await runGit(fixture.mainRepo, [
+        "merge",
+        "--no-ff",
+        "feat/lifecycle",
+        "-m",
+        "Merge feat/lifecycle",
+      ]);
+      await runGit(fixture.mainRepo, ["push", "origin", "main"]);
+
+      const pr1 = parseGitHubUrl("https://github.com/org/repo/pull/801")!;
+      const pr2 = parseGitHubUrl("https://github.com/org/other/pull/802")!;
+      let pr2State: "OPEN" | "MERGED" = "OPEN";
+
+      globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+        const q = body.query ?? "";
+        const data: Record<string, unknown> = {
+          rateLimit: { remaining: 4900, resetAt: "2026-12-10T13:00:00.000Z" },
+        };
+        for (const block of q.split(/\n  (?=r\d+: repository)/).slice(1)) {
+          const repoAlias = /^(r\d+):/.exec(block)![1]!;
+          const repoNode: Record<string, unknown> = {};
+          for (const m of block.matchAll(/([tm]\d+): pullRequest\(number: (\d+)\)/g)) {
+            const num = Number(m[2]);
+            const state = num === 801 ? "MERGED" : pr2State;
+            repoNode[m[1]!] = {
+              state,
+              isDraft: false,
+              updatedAt: "2026-12-10T12:05:00.000Z",
+              headRefName: num === 801 ? "feat/lifecycle" : "feat/other",
+              baseRefName: "main",
+              headRefOid: num === 801 ? headSha : "sha-802",
+              comments: { totalCount: 0 },
+              reviews: { totalCount: 0 },
+              reviewThreads: { totalCount: 0 },
+            };
+          }
+          data[repoAlias] = repoNode;
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: async () => ({ data }),
+        } as unknown as Response;
+      }) as unknown as typeof fetch;
+
+      const t0 = Date.now() - 10 * 60_000;
+      const t1 = t0 + 60_000;
+      const t2 = t0 + 2 * 60_000;
+
+      // Workspace woke from PR #801 merging, user clicked it (woke: null), PR #802 still OPEN
+      const ws: Record<string, unknown> = {
+        id: "ws_lifecycle",
+        projectId: "prj_1",
+        projectDisplayName: "demo",
+        projectRootPath: fixture.mainRepo,
+        projectKind: "git" as const,
+        workspaceKind: "worktree" as const,
+        workspaceDirectory: wt,
+        name: "ws_lifecycle",
+        title: "Multi-PR lifecycle",
+        status: "done" as const,
+        background: false,
+        archivingAt: null,
+        pinnedAt: null,
+        createdAt: new Date(t0).toISOString(),
+        lastUserMessageAt: new Date(t0).toISOString(),
+        statusEnteredAt: new Date(t0).toISOString(),
+        activityAt: new Date(t0).toISOString(),
+        projectCustomIconRevision: null,
+        scripts: [],
+        gitRuntime: {
+          currentBranch: "feat/lifecycle",
+          remoteUrl: "https://github.com/org/repo.git",
+          isPaseoOwnedWorktree: true,
+        },
+        githubRuntime: {
+          featuresEnabled: true,
+          pullRequest: {
+            number: 801,
+            url: pr1.url,
+            title: "PR #801",
+            state: "MERGED",
+            baseRefName: "main",
+            headRefName: "feat/lifecycle",
+            isMerged: true,
+          },
+          refreshedAt: new Date(t2).toISOString(),
+        },
+        metadata: {
+          [STATE_META_KEY]: {
+            ...DEFAULT_SIDEBAR_STATE,
+            unsettledAt: new Date(t1).toISOString(),
+            woke: null,
+            githubTargets: [pr1, pr2],
+          },
+        } as Record<string, unknown>,
+      };
+
+      const archivedIds: string[] = [];
+      let workspaceListener: ((update: unknown) => void) | null = null;
+      let monitorRef: WorkspaceMonitor | null = null;
+      const fakePaseo = {
+        workspaces: {
+          subscribe: (cb: (update: unknown) => void) => {
+            workspaceListener = cb;
+            return () => {
+              workspaceListener = null;
+            };
+          },
+          list: async () => ({
+            entries: [{ ...ws, metadata: { ...(ws.metadata as Record<string, unknown>) } }],
+            subscription: { release: async () => {} },
+          }),
+          ref: (id: string) => ({
+            setMetadata: async (patch: Record<string, unknown>) => {
+              ws.metadata = { ...(ws.metadata as Record<string, unknown>), ...patch };
+              workspaceListener?.({
+                kind: "upsert",
+                workspace: { ...ws, metadata: { ...(ws.metadata as Record<string, unknown>) } },
+              });
+            },
+            setPinned: async () => ({ pinnedAt: null }),
+            archive: async () => {
+              archivedIds.push(id);
+              monitorRef?.onWorkspaceArchived(id);
+              return { requestId: "req", workspaceId: id, archivedAt: new Date().toISOString(), error: null };
+            },
+          }),
+        },
+        agents: { list: async () => ({ entries: [] }) },
+        terminals: { list: async () => ({ requestId: "req", entries: [] }) },
+        projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+      };
+
+      const monitor = new WorkspaceMonitor(
+        fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+        new GitHubAuthStore(),
+      );
+      monitorRef = monitor;
+      monitor.updateSettings({
+        ...DEFAULT_HOST_SETTINGS,
+        githubToken: "ghp_test_token",
+        settleOnPrMerged: true,
+        inactivitySettleDays: 0,
+        archiveSettledOnPrMerged: true,
+        archiveSettledUnchanged: true,
+      });
+
+      await monitor.start();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      // PR #801 is merged and woke was cleared, but PR #802 is OPEN -> must NOT settle or archive!
+      expect(readSidebarState(ws.metadata as Record<string, unknown>).settled).toBe(false);
+      expect(archivedIds).toEqual([]);
+
+      // Even if PR #802 merges now and we trigger a fresh evaluation after cache expiry, it settles and archives
+      pr2State = "MERGED";
+      // Advance Date.now past the 2-minute sibling state cache TTL
+      const origDateNow = Date.now;
+      Date.now = () => origDateNow() + 3 * 60_000;
+      try {
+        ws.githubRuntime = {
+          ...(ws.githubRuntime as Record<string, unknown>),
+          refreshedAt: new Date(Date.now()).toISOString(),
+        };
+        workspaceListener?.({
+          kind: "upsert",
+          workspace: { ...ws, metadata: { ...(ws.metadata as Record<string, unknown>) } },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await monitor.triggerAutoArchiveSweep(Date.now());
+      } finally {
+        Date.now = origDateNow;
+      }
+
+      expect(readSidebarState(ws.metadata as Record<string, unknown>).settled).toBe(true);
+      expect(archivedIds).toEqual(["ws_lifecycle"]);
+
+      await monitor.stop();
+    } finally {
+      globalThis.fetch = originalFetch;
+      await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
   });
 });

@@ -753,12 +753,36 @@ export class WorkspaceMonitor {
     await this.safeSetMetadata(workspace.id, { [PR_META_KEY]: nextPr });
   }
 
+  private resolvePreservedMultiTargets(
+    workspace: PaseoWorkspace | undefined,
+    state: WorkspaceSidebarState,
+  ): NonNullable<WorkspaceSidebarState["githubTargets"]> | null {
+    if (state.githubTargets && state.githubTargets.length > 0) return null;
+    const snooze = workspace ? readWorkspaceSnooze(workspace.metadata) : null;
+    if (!snooze?.github) return null;
+    const watches = getGitHubSnoozeWatches(snooze.github);
+    return watches.length > 1 ? watches.map((watch) => watch.target) : null;
+  }
+
   private async clearSnoozeOnResume(workspaceId: string): Promise<void> {
     if (this.disposed || this.unsnoozeInFlight.has(workspaceId)) return;
     this.unsnoozeInFlight.add(workspaceId);
     try {
       this.githubPoller.clearSnoozeTracking(workspaceId);
-      await this.safeSetMetadata(workspaceId, { [SNOOZE_META_KEY]: null });
+      const workspace = this.workspaces.get(workspaceId);
+      const state = workspace ? readSidebarState(workspace.metadata) : null;
+      const preservedTargets = state ? this.resolvePreservedMultiTargets(workspace, state) : null;
+      await this.safeSetMetadata(workspaceId, {
+        [SNOOZE_META_KEY]: null,
+        ...(state && preservedTargets
+          ? {
+              [STATE_META_KEY]: {
+                ...state,
+                githubTargets: preservedTargets,
+              } satisfies WorkspaceSidebarState,
+            }
+          : {}),
+      });
     } finally {
       this.unsnoozeInFlight.delete(workspaceId);
     }
@@ -772,8 +796,10 @@ export class WorkspaceMonitor {
   ): Promise<void> {
     this.githubPoller.clearSnoozeTracking(workspaceId);
     const workspace = this.workspaces.get(workspaceId);
+    const preservedTargets = this.resolvePreservedMultiTargets(workspace, state);
     const nextState: WorkspaceSidebarState = {
       ...state,
+      ...(preservedTargets ? { githubTargets: preservedTargets } : {}),
       settled: false,
       settledAt: null,
       settledReason: null,
@@ -872,8 +898,11 @@ export class WorkspaceMonitor {
         logError(`Failed to unpin workspace ${workspaceId} on auto-settle`, error);
       }
     }
+    const workspace = this.workspaces.get(workspaceId);
+    const preservedTargets = this.resolvePreservedMultiTargets(workspace, state);
     const nextState: WorkspaceSidebarState = {
       ...state,
+      ...(preservedTargets ? { githubTargets: preservedTargets } : {}),
       settled: true,
       settledAt: new Date().toISOString(),
       settledReason: reason,

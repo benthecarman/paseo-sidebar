@@ -1,6 +1,7 @@
 import path from "node:path";
 import { parseGitHubRemoteUrl, parseGitHubUrl } from "../shared/github-url";
 import {
+  dedupeGitHubTargets,
   readSidebarState,
   readWorkspacePr,
   readWorkspaceSnooze,
@@ -10,6 +11,8 @@ import {
 import type { SidebarHostValues } from "../shared/settings";
 import { prMergeCacheKey, setBoundedMapEntry } from "./async-utils";
 import {
+  areAllPullRequestsFinished,
+  areAllPullRequestsVerifiedMerged,
   computeAutoArchiveActivityAtMs,
   fetchRemoteTrackingBranch,
   hasAnyAutoArchiveRule,
@@ -17,7 +20,6 @@ import {
   isAutoArchiveEligiblePrecheck,
   isAutoArchiveInactivityEligible,
   isCommitAncestor,
-  isPullRequestVerifiedMerged,
   isTerminalBlockingWorktree,
   resolveCommitSha,
   resolvePrimaryRemoteName,
@@ -92,19 +94,47 @@ function isRuleEnabledForReason(reason: AutoArchiveReason, settings: SidebarHost
   }
 }
 
-function extractDirectArchivePrTarget(
+function hasExplicitGitHubTargets(state: WorkspaceSidebarState): boolean {
+  return Boolean(state.githubTarget || (state.githubTargets && state.githubTargets.length > 0));
+}
+
+function extractAssignedArchivePrTargets(
   workspace: PaseoWorkspace,
   state: WorkspaceSidebarState,
-): DirectPrTarget | null {
-  if (state.githubTarget) {
-    return state.githubTarget.kind === "pr" ? state.githubTarget : null;
+): GitHubTarget[] {
+  if (hasExplicitGitHubTargets(state)) {
+    const explicit: GitHubTarget[] = [];
+    if (state.githubTargets) {
+      for (const target of state.githubTargets) {
+        if (target.kind === "pr") explicit.push(target);
+      }
+    }
+    if (state.githubTarget?.kind === "pr") {
+      explicit.push(state.githubTarget);
+    }
+    return dedupeGitHubTargets(explicit);
   }
   const runtimeUrl = workspace.githubRuntime?.pullRequest?.url;
   if (runtimeUrl) {
     const parsed = parseGitHubUrl(runtimeUrl);
-    if (parsed && parsed.kind === "pr") return parsed;
+    if (parsed && parsed.kind === "pr") return [parsed];
   }
-  return null;
+  return [];
+}
+
+function getRuntimePrMergeKey(workspace: PaseoWorkspace): string | null {
+  const runtimeUrl = workspace.githubRuntime?.pullRequest?.url;
+  if (!runtimeUrl) return null;
+  const parsed = parseGitHubUrl(runtimeUrl);
+  return parsed && parsed.kind === "pr" ? prMergeCacheKey(parsed) : null;
+}
+
+function buildArchiveTargetSignature(
+  explicit: boolean,
+  targets: ReadonlyArray<DirectPrTarget>,
+): string {
+  const keys = targets.map((target) => prMergeCacheKey(target)).sort();
+  return `${explicit ? "explicit" : "auto"}:${keys.join(",")}`;
 }
 
 /**
@@ -141,6 +171,7 @@ export class AutoArchiveRunner {
     this.repoDefaultBranchCache.clear();
     this.lastDefaultRefFetchMs.clear();
     this.mergedPrInfoCache.clear();
+    this.branchLookupCache.clear();
   }
 
   scheduleSweep(): void {
@@ -274,7 +305,53 @@ export class AutoArchiveRunner {
     return true;
   }
 
-  private async resolvePrMergeState(
+  private async resolveDirectTargetMergeState(
+    target: DirectPrTarget,
+    workspace: PaseoWorkspace,
+    state: WorkspaceSidebarState,
+    branch: string,
+    integrated: boolean,
+    runtimePrKey: string | null,
+    prefetch?: {
+      readonly mergeInfo: ReadonlyMap<string, PrMergeInfo>;
+      /** Keys the batch asked for; a miss there means it failed or the PR is gone. */
+      readonly attemptedKeys: ReadonlySet<string>;
+    },
+  ): Promise<VerifiedPrMergeState | null> {
+    const cached = this.getCachedMergedPrInfo(target);
+    if (cached) return cached;
+
+    const key = prMergeCacheKey(target);
+    const runtimePr = workspace.githubRuntime?.pullRequest ?? null;
+    if (
+      !state.githubTarget &&
+      runtimePr &&
+      runtimePr.isMerged &&
+      integrated &&
+      runtimePr.headRefName === branch &&
+      runtimePrKey === key
+    ) {
+      return {
+        state: "MERGED",
+        headRefName: runtimePr.headRefName,
+        baseRefName: runtimePr.baseRefName,
+        headRefOid: null,
+      };
+    }
+
+    const prefetched = prefetch?.mergeInfo.get(key);
+    if (prefetched) {
+      this.setCachedMergedPrInfo(target, prefetched);
+      return prefetched;
+    }
+    // Don't retry one request per workspace when the batch just failed.
+    if (prefetch?.attemptedKeys.has(key)) return null;
+    const fresh = await fetchPrMergeInfo(target, this.ctx.authStore, this.ctx.getSettings());
+    if (fresh) this.setCachedMergedPrInfo(target, fresh);
+    return fresh;
+  }
+
+  private async resolvePrMergeStates(
     workspace: PaseoWorkspace,
     state: WorkspaceSidebarState,
     worktreePath: string,
@@ -286,53 +363,54 @@ export class AutoArchiveRunner {
       /** Keys the batch asked for; a miss there means it failed or the PR is gone. */
       readonly attemptedKeys: ReadonlySet<string>;
     },
-  ): Promise<VerifiedPrMergeState | null> {
+    precomputedTargets?: ReadonlyArray<DirectPrTarget>,
+  ): Promise<ReadonlyArray<VerifiedPrMergeState | null>> {
     const settings = this.ctx.getSettings();
-    if (state.githubTarget) {
-      if (state.githubTarget.kind !== "pr") return null;
-      const cached = this.getCachedMergedPrInfo(state.githubTarget);
-      if (cached) return cached;
-      const key = prMergeCacheKey(state.githubTarget);
-      const prefetched = prefetch?.mergeInfo.get(key);
-      if (prefetched) {
-        this.setCachedMergedPrInfo(state.githubTarget, prefetched);
-        return prefetched;
-      }
-      // Don't retry one request per workspace when the batch just failed.
-      if (prefetch?.attemptedKeys.has(key)) return null;
-      const fresh = await fetchPrMergeInfo(state.githubTarget, this.ctx.authStore, settings);
-      if (fresh) this.setCachedMergedPrInfo(state.githubTarget, fresh);
-      return fresh;
+    const runtimePr = workspace.githubRuntime?.pullRequest ?? null;
+    const runtimePrKey = getRuntimePrMergeKey(workspace);
+
+    if (hasExplicitGitHubTargets(state)) {
+      const targets = precomputedTargets ?? extractAssignedArchivePrTargets(workspace, state);
+      if (targets.length === 0) return [];
+      return Promise.all(
+        targets.map((target) =>
+          this.resolveDirectTargetMergeState(
+            target,
+            workspace,
+            state,
+            branch,
+            integrated,
+            runtimePrKey,
+            prefetch,
+          ),
+        ),
+      );
     }
 
-    const runtimePr = workspace.githubRuntime?.pullRequest ?? null;
     if (runtimePr && runtimePr.isMerged && integrated && runtimePr.headRefName === branch) {
-      return {
-        state: "MERGED",
-        headRefName: runtimePr.headRefName,
-        baseRefName: runtimePr.baseRefName,
-        headRefOid: null,
-      };
+      return [
+        {
+          state: "MERGED",
+          headRefName: runtimePr.headRefName,
+          baseRefName: runtimePr.baseRefName,
+          headRefOid: null,
+        },
+      ];
     }
 
     if (runtimePr?.url) {
       const parsed = parseGitHubUrl(runtimePr.url);
       if (parsed && parsed.kind === "pr") {
-        const cached = this.getCachedMergedPrInfo(parsed);
-        if (cached) return cached;
-        const key = prMergeCacheKey(parsed);
-        const prefetched = prefetch?.mergeInfo.get(key);
-        if (prefetched) {
-          this.setCachedMergedPrInfo(parsed, prefetched);
-          return prefetched;
-        }
-        if (!prefetch?.attemptedKeys.has(key)) {
-          const fresh = await fetchPrMergeInfo(parsed, this.ctx.authStore, settings);
-          if (fresh) {
-            this.setCachedMergedPrInfo(parsed, fresh);
-            return fresh;
-          }
-        }
+        const resolved = await this.resolveDirectTargetMergeState(
+          parsed,
+          workspace,
+          state,
+          branch,
+          integrated,
+          runtimePrKey,
+          prefetch,
+        );
+        if (resolved) return [resolved];
       }
     }
 
@@ -346,7 +424,7 @@ export class AutoArchiveRunner {
     const baseOwner =
       parsedFromPr?.owner ?? mirroredPr?.repoOwner ?? parsedFromRemote?.owner ?? null;
     const baseRepo = parsedFromPr?.repo ?? mirroredPr?.repoName ?? parsedFromRemote?.repo ?? null;
-    if (!host || !baseOwner || !baseRepo) return null;
+    if (!host || !baseOwner || !baseRepo) return [];
 
     // Every sweep (hourly, plus each settle) would otherwise search GitHub for
     // this branch's PRs again. Reuse the answer until the branch gets a new
@@ -359,7 +437,7 @@ export class AutoArchiveRunner {
       (cachedLookup.info?.state === "MERGED" ||
         nowMs - cachedLookup.resolvedAtMs < BRANCH_LOOKUP_TTL_MS)
     ) {
-      return cachedLookup.info;
+      return cachedLookup.info ? [cachedLookup.info] : [];
     }
 
     const lookup = await this.ctx.branchResolver.lookupPreferredPr({
@@ -375,7 +453,7 @@ export class AutoArchiveRunner {
       authStore: this.ctx.authStore,
       settings,
     });
-    if (lookup.failed) return null;
+    if (lookup.failed) return [];
     const preferred = lookup.pr;
     const result: PrMergeInfo | null = preferred
       ? {
@@ -397,7 +475,31 @@ export class AutoArchiveRunner {
         result,
       );
     }
-    return result;
+    return result ? [result] : [];
+  }
+
+  private async resolvePrMergeState(
+    workspace: PaseoWorkspace,
+    state: WorkspaceSidebarState,
+    worktreePath: string,
+    branch: string,
+    integrated: boolean,
+    headSha: string,
+    prefetch?: {
+      readonly mergeInfo: ReadonlyMap<string, PrMergeInfo>;
+      readonly attemptedKeys: ReadonlySet<string>;
+    },
+  ): Promise<VerifiedPrMergeState | null> {
+    const states = await this.resolvePrMergeStates(
+      workspace,
+      state,
+      worktreePath,
+      branch,
+      integrated,
+      headSha,
+      prefetch,
+    );
+    return states.length === 1 ? (states[0] ?? null) : null;
   }
 
   private async runSweep(nowMs: number): Promise<void> {
@@ -439,6 +541,7 @@ export class AutoArchiveRunner {
       readonly expectedBranch: string;
       readonly headSha: string;
       readonly resolvedProjectRoots: ReadonlyArray<ResolvedProjectRoot>;
+      readonly verifiedTargetSignature: string | null;
     };
 
     type PendingPrArchiveCandidate = {
@@ -455,7 +558,9 @@ export class AutoArchiveRunner {
       readonly defaultBranch: string;
       readonly integrated: boolean | null;
       readonly prOnlyNotRuntimeMerged: boolean;
-      readonly directTarget: DirectPrTarget | null;
+      readonly directTargets: ReadonlyArray<DirectPrTarget>;
+      readonly allowUnchangedArchive: boolean;
+      readonly targetSignature: string;
     };
 
     const readyToArchive: ReadyArchiveCandidate[] = [];
@@ -487,14 +592,20 @@ export class AutoArchiveRunner {
         nowMs,
       });
 
+      const explicitTargets = hasExplicitGitHubTargets(state);
+      const directTargets = extractAssignedArchivePrTargets(workspace, state);
+      const hasMultiAssignedPrs = directTargets.length > 1;
+      const targetSignature = buildArchiveTargetSignature(explicitTargets, directTargets);
+
       if (!inactivityEligible) {
         if (!settings.archiveSettledUnchanged && !settings.archiveSettledOnPrMerged) continue;
         if (!settings.archiveSettledUnchanged && settings.archiveSettledOnPrMerged) {
           const hasPrLookupSource =
-            state.githubTarget?.kind === "pr" ||
-            Boolean(workspace.githubRuntime?.pullRequest) ||
-            Boolean(readWorkspacePr(workspace.metadata)) ||
-            Boolean(workspace.gitRuntime?.remoteUrl);
+            directTargets.length > 0 ||
+            (!explicitTargets &&
+              (Boolean(workspace.githubRuntime?.pullRequest) ||
+                Boolean(readWorkspacePr(workspace.metadata)) ||
+                Boolean(workspace.gitRuntime?.remoteUrl)));
           if (!hasPrLookupSource) continue;
         }
       }
@@ -538,6 +649,7 @@ export class AutoArchiveRunner {
           expectedBranch,
           headSha: initialGit.headSha,
           resolvedProjectRoots,
+          verifiedTargetSignature: null,
         });
         continue;
       }
@@ -552,7 +664,7 @@ export class AutoArchiveRunner {
         const prOnlyNotRuntimeMerged =
           !settings.archiveSettledUnchanged &&
           settings.archiveSettledOnPrMerged &&
-          workspace.githubRuntime?.pullRequest?.isMerged !== true;
+          (hasMultiAssignedPrs || workspace.githubRuntime?.pullRequest?.isMerged !== true);
 
         if (prOnlyNotRuntimeMerged) {
           pendingPrChecks.push({
@@ -569,7 +681,9 @@ export class AutoArchiveRunner {
             defaultBranch,
             integrated: null,
             prOnlyNotRuntimeMerged: true,
-            directTarget: extractDirectArchivePrTarget(workspace, state),
+            directTargets,
+            allowUnchangedArchive: false,
+            targetSignature,
           });
         } else {
           const fetched = await this.ensureDefaultRefFetched(
@@ -583,7 +697,7 @@ export class AutoArchiveRunner {
           if (!baseSha) continue;
           const integrated = await isCommitAncestor(safety.realPath, initialGit.headSha, baseSha);
 
-          if (integrated && settings.archiveSettledUnchanged) {
+          if (integrated && settings.archiveSettledUnchanged && !hasMultiAssignedPrs) {
             readyToArchive.push({
               workspace,
               reason: "unchanged",
@@ -593,8 +707,12 @@ export class AutoArchiveRunner {
               expectedBranch,
               headSha: initialGit.headSha,
               resolvedProjectRoots,
+              verifiedTargetSignature: targetSignature,
             });
-          } else if (settings.archiveSettledOnPrMerged) {
+          } else if (
+            settings.archiveSettledOnPrMerged ||
+            (integrated && settings.archiveSettledUnchanged && hasMultiAssignedPrs)
+          ) {
             pendingPrChecks.push({
               workspace,
               state,
@@ -609,7 +727,9 @@ export class AutoArchiveRunner {
               defaultBranch,
               integrated,
               prOnlyNotRuntimeMerged: false,
-              directTarget: extractDirectArchivePrTarget(workspace, state),
+              directTargets,
+              allowUnchangedArchive: Boolean(integrated && settings.archiveSettledUnchanged),
+              targetSignature,
             });
           }
         }
@@ -620,28 +740,29 @@ export class AutoArchiveRunner {
     if (pendingPrChecks.length > 0 && !this.ctx.isDisposed()) {
       const batchByHost = new Map<string, Map<string, PrMergeInfoBatchItem>>();
       for (const candidate of pendingPrChecks) {
-        const directTarget = candidate.directTarget;
-        if (!directTarget) continue;
-        if (this.getCachedMergedPrInfo(directTarget)) continue;
+        if (candidate.directTargets.length === 0) continue;
         const runtimePr = candidate.workspace.githubRuntime?.pullRequest ?? null;
-        if (
+        const runtimePrKey =
           !candidate.state.githubTarget &&
           runtimePr &&
           runtimePr.isMerged &&
           candidate.integrated === true &&
           runtimePr.headRefName === candidate.expectedBranch
-        ) {
-          continue;
-        }
-        const host = directTarget.host.toLowerCase();
-        const key = prMergeCacheKey(directTarget);
-        let hostMap = batchByHost.get(host);
-        if (!hostMap) {
-          hostMap = new Map();
-          batchByHost.set(host, hostMap);
-        }
-        if (!hostMap.has(key)) {
-          hostMap.set(key, { key, target: directTarget });
+            ? getRuntimePrMergeKey(candidate.workspace)
+            : null;
+        for (const directTarget of candidate.directTargets) {
+          if (this.getCachedMergedPrInfo(directTarget)) continue;
+          const key = prMergeCacheKey(directTarget);
+          if (runtimePrKey === key) continue;
+          const host = directTarget.host.toLowerCase();
+          let hostMap = batchByHost.get(host);
+          if (!hostMap) {
+            hostMap = new Map();
+            batchByHost.set(host, hostMap);
+          }
+          if (!hostMap.has(key)) {
+            hostMap.set(key, { key, target: directTarget });
+          }
         }
       }
 
@@ -670,87 +791,66 @@ export class AutoArchiveRunner {
 
       for (const candidate of pendingPrChecks) {
         if (this.ctx.isDisposed()) return;
-        let verified = false;
-        if (candidate.prOnlyNotRuntimeMerged) {
-          const prMergeState = await this.resolvePrMergeState(
-            candidate.workspace,
-            candidate.state,
-            candidate.safetyRealPath,
-            candidate.expectedBranch,
-            false,
-            candidate.headSha,
-            { mergeInfo: prefetchedMergeInfo, attemptedKeys },
-          );
-          if (prMergeState?.state === "MERGED") {
-            if (
-              isPullRequestVerifiedMerged(prMergeState, {
-                branch: candidate.expectedBranch,
-                defaultBranch: candidate.defaultBranch,
-                headSha: candidate.headSha,
-                integrated: false,
-              })
-            ) {
-              verified = true;
-            } else {
-              const fetched = await this.ensureDefaultRefFetched(
-                candidate.repositoryCwd,
-                candidate.remoteName,
-                candidate.defaultBranch,
-                nowMs,
-              );
-              if (fetched) {
-                const defaultRef = `refs/remotes/${candidate.remoteName}/${candidate.defaultBranch}`;
-                const baseSha = await resolveCommitSha(candidate.safetyRealPath, defaultRef);
-                const integrated = baseSha
-                  ? await isCommitAncestor(candidate.safetyRealPath, candidate.headSha, baseSha)
-                  : false;
-                if (
-                  integrated &&
-                  isPullRequestVerifiedMerged(prMergeState, {
-                    branch: candidate.expectedBranch,
-                    defaultBranch: candidate.defaultBranch,
-                    headSha: candidate.headSha,
-                    integrated: true,
-                  })
-                ) {
-                  verified = true;
-                }
+        const integrated = candidate.integrated === true;
+        const prMergeStates = await this.resolvePrMergeStates(
+          candidate.workspace,
+          candidate.state,
+          candidate.safetyRealPath,
+          candidate.expectedBranch,
+          integrated,
+          candidate.headSha,
+          { mergeInfo: prefetchedMergeInfo, attemptedKeys },
+          candidate.directTargets,
+        );
+
+        let archiveReason: AutoArchiveReason | null = null;
+        const allMerged =
+          prMergeStates.length > 0 && prMergeStates.every((state) => state?.state === "MERGED");
+        if (this.ctx.getSettings().archiveSettledOnPrMerged && allMerged) {
+          const worktree = {
+            branch: candidate.expectedBranch,
+            defaultBranch: candidate.defaultBranch,
+            headSha: candidate.headSha,
+            integrated,
+          };
+          if (areAllPullRequestsVerifiedMerged(prMergeStates, worktree)) {
+            archiveReason = "pr_merged";
+          } else if (candidate.prOnlyNotRuntimeMerged) {
+            const fetched = await this.ensureDefaultRefFetched(
+              candidate.repositoryCwd,
+              candidate.remoteName,
+              candidate.defaultBranch,
+              nowMs,
+            );
+            if (fetched) {
+              const defaultRef = `refs/remotes/${candidate.remoteName}/${candidate.defaultBranch}`;
+              const baseSha = await resolveCommitSha(candidate.safetyRealPath, defaultRef);
+              const ancestor = baseSha
+                ? await isCommitAncestor(candidate.safetyRealPath, candidate.headSha, baseSha)
+                : false;
+              if (
+                ancestor &&
+                areAllPullRequestsVerifiedMerged(prMergeStates, { ...worktree, integrated: true })
+              ) {
+                archiveReason = "pr_merged";
               }
             }
           }
-        } else {
-          const integrated = candidate.integrated === true;
-          const prMergeState = await this.resolvePrMergeState(
-            candidate.workspace,
-            candidate.state,
-            candidate.safetyRealPath,
-            candidate.expectedBranch,
-            integrated,
-            candidate.headSha,
-            { mergeInfo: prefetchedMergeInfo, attemptedKeys },
-          );
-          if (
-            isPullRequestVerifiedMerged(prMergeState, {
-              branch: candidate.expectedBranch,
-              defaultBranch: candidate.defaultBranch,
-              headSha: candidate.headSha,
-              integrated,
-            })
-          ) {
-            verified = true;
-          }
+        } else if (candidate.allowUnchangedArchive && areAllPullRequestsFinished(prMergeStates)) {
+          archiveReason = "unchanged";
         }
 
-        if (verified) {
+        if (archiveReason) {
           readyToArchive.push({
             workspace: candidate.workspace,
-            reason: "pr_merged",
+            reason: archiveReason,
             activityAtMs: candidate.activityAtMs,
             resolvedWorktreePath: candidate.resolvedWorktreePath,
             safetyRealPath: candidate.safetyRealPath,
             expectedBranch: candidate.expectedBranch,
             headSha: candidate.headSha,
             resolvedProjectRoots: candidate.resolvedProjectRoots,
+            verifiedTargetSignature: candidate.targetSignature,
           });
         }
       }
@@ -767,6 +867,7 @@ export class AutoArchiveRunner {
         expectedBranch,
         headSha,
         resolvedProjectRoots,
+        verifiedTargetSignature,
       } = candidate;
 
       if (this.ctx.isDisposed() || this.archiveInFlight.has(workspace.id)) continue;
@@ -786,6 +887,15 @@ export class AutoArchiveRunner {
       }
 
       const latestState = readSidebarState(latestWorkspace.metadata);
+      if (
+        verifiedTargetSignature !== null &&
+        buildArchiveTargetSignature(
+          hasExplicitGitHubTargets(latestState),
+          extractAssignedArchivePrTargets(latestWorkspace, latestState),
+        ) !== verifiedTargetSignature
+      ) {
+        continue;
+      }
       const latestSnooze = readWorkspaceSnooze(latestWorkspace.metadata);
       const latestInput = toAutoArchiveWorkspaceInput(latestWorkspace);
       if (
