@@ -25,6 +25,7 @@ import {
   compactMetadataPatch,
   DEFAULT_GITHUB_TRIGGERS,
   DEFAULT_SIDEBAR_STATE,
+  getBabysitCursorForTarget,
   getGitHubSnoozeWatches,
   gitHubTargetIdentity,
   ICON_META_KEY,
@@ -70,6 +71,7 @@ import {
   initBabysitStateFromProbe,
   planBabysitDetailFetch,
   resolveBabysitPrTarget,
+  resolveBabysitPrTargets,
 } from "../server/pr-babysitter";
 import {
   BABYSIT_PROMPT_GRACE_MS,
@@ -7526,6 +7528,331 @@ describe("PR babysit", () => {
         ws,
       )?.id,
     ).toBe("root-live");
+  });
+
+  it("babysits every watched open PR in a multi-PR GitHub snooze without unsnoozing on secondary PR reviews", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+
+    const pr1 = parseGitHubUrl("https://github.com/org/repo-a/pull/101")!;
+    const pr2 = parseGitHubUrl("https://github.com/org/repo-b/pull/202")!;
+    const ws = {
+      id: "ws-multi-babysit",
+      name: "ws-multi-babysit",
+      title: "Multi-PR babysit",
+      projectId: "proj-1",
+      projectKind: "git" as const,
+      projectRootPath: "/tmp/repo-a",
+      workspaceDirectory: "/tmp/repo-a",
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      status: "done" as const,
+      statusEnteredAt: "2026-12-10T11:00:00.000Z",
+      lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+      activityAt: "2026-12-10T11:00:00.000Z",
+      githubRuntime: {
+        refreshedAt: "2026-12-10T11:55:00.000Z",
+        pullRequest: {
+          number: 101,
+          url: pr1.url,
+          title: "Primary PR",
+          state: "OPEN",
+          baseRefName: "main",
+          headRefName: "feat/a",
+          isMerged: false,
+          isDraft: false,
+          mergeable: "MERGEABLE" as const,
+          repoOwner: "org",
+          repoName: "repo-a",
+        },
+      },
+      metadata: {
+        [STATE_META_KEY]: {
+          ...DEFAULT_SIDEBAR_STATE,
+          babysit: true,
+          githubTargets: [pr1, pr2],
+        },
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: "2026-12-10T12:00:00.000Z",
+          snoozedUntil: null,
+          github: {
+            target: pr1,
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline: null,
+            targets: [
+              { target: pr1, baseline: null },
+              { target: pr2, baseline: null },
+            ],
+            status: "pending_baseline",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        } satisfies WorkspaceSnooze,
+      } as Record<string, unknown>,
+    };
+
+    expect(
+      resolveBabysitPrTargets(
+        ws as unknown as Parameters<typeof resolveBabysitPrTargets>[0],
+        readSidebarState(ws.metadata),
+        readWorkspaceSnooze(ws.metadata),
+        null,
+        { babysitByDefault: false },
+      ).map((t) => t.number),
+    ).toEqual([101, 202]);
+
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    const sentMessages: string[] = [];
+    let phase: "init" | "pr2_review" | "both_reviews" = "init";
+
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const query = (JSON.parse(String(init?.body ?? "{}")) as { query?: string }).query ?? "";
+      if (query.includes("d0:")) {
+        const data: Record<string, unknown> = {
+          rateLimit: { remaining: 4990, resetAt: "2026-12-10T13:00:00.000Z" },
+          viewer: { login: "alice" },
+        };
+        const pr1Detail = {
+          state: "OPEN",
+          isDraft: false,
+          updatedAt: "2026-12-10T12:05:00.000Z",
+          mergedAt: null,
+          closedAt: null,
+          headRefOid: "sha-101",
+          baseRefName: "main",
+          mergeable: "MERGEABLE",
+          mergeStateStatus: "CLEAN",
+          reviewDecision: "pending",
+          comments: { nodes: [] },
+          reviews: {
+            nodes:
+              phase === "both_reviews"
+                ? [
+                    {
+                      id: "rev-101",
+                      state: "COMMENTED",
+                      body: "Primary PR feedback.",
+                      submittedAt: "2026-12-10T12:05:00.000Z",
+                      url: "https://github.com/org/repo-a/pull/101#pullrequestreview-1",
+                      author: { __typename: "User", login: "reviewer" },
+                      comments: { nodes: [] },
+                    },
+                  ]
+                : [],
+          },
+          reviewThreads: { nodes: [] },
+        };
+        const pr2Detail = {
+          state: "OPEN",
+          isDraft: false,
+          updatedAt:
+            phase === "both_reviews" ? "2026-12-10T12:05:10.000Z" : "2026-12-10T12:02:00.000Z",
+          mergedAt: null,
+          closedAt: null,
+          headRefOid: "sha-202",
+          baseRefName: "main",
+          mergeable: "MERGEABLE",
+          mergeStateStatus: "CLEAN",
+          reviewDecision: "pending",
+          comments: { nodes: [] },
+          reviews: {
+            nodes: [
+              {
+                id: "rev-202-1",
+                state: "COMMENTED",
+                body: "Secondary PR review feedback.",
+                submittedAt: "2026-12-10T12:02:00.000Z",
+                url: "https://github.com/org/repo-b/pull/202#pullrequestreview-1",
+                author: { __typename: "User", login: "reviewer" },
+                comments: { nodes: [] },
+              },
+              ...(phase === "both_reviews"
+                ? [
+                    {
+                      id: "rev-202-2",
+                      state: "COMMENTED",
+                      body: "Secondary PR follow-up feedback.",
+                      submittedAt: "2026-12-10T12:05:10.000Z",
+                      url: "https://github.com/org/repo-b/pull/202#pullrequestreview-2",
+                      author: { __typename: "User", login: "reviewer" },
+                      comments: { nodes: [] },
+                    },
+                  ]
+                : []),
+            ],
+          },
+          reviewThreads: { nodes: [] },
+        };
+        if (query.includes('name: "repo-a"') && query.includes('name: "repo-b"')) {
+          data.r0 = { d0: pr1Detail };
+          data.r1 = { d1: pr2Detail };
+        } else if (query.includes('name: "repo-b"')) {
+          data.r0 = { d0: pr2Detail };
+        } else {
+          data.r0 = { d0: pr1Detail };
+        }
+        return new Response(JSON.stringify({ data }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+
+      const pr1Probe = {
+        state: "OPEN",
+        isDraft: false,
+        updatedAt:
+          phase === "both_reviews" ? "2026-12-10T12:05:00.000Z" : "2026-12-10T11:55:00.000Z",
+        mergedAt: null,
+        closedAt: null,
+        headRefOid: "sha-101",
+        baseRefName: "main",
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        comments: { totalCount: 0 },
+        reviews: { totalCount: phase === "both_reviews" ? 1 : 0 },
+        reviewThreads: { totalCount: 0 },
+      };
+      const pr2Probe = {
+        state: "OPEN",
+        isDraft: false,
+        updatedAt:
+          phase === "both_reviews"
+            ? "2026-12-10T12:05:10.000Z"
+            : phase === "pr2_review"
+              ? "2026-12-10T12:02:00.000Z"
+              : "2026-12-10T11:55:00.000Z",
+        mergedAt: null,
+        closedAt: null,
+        headRefOid: "sha-202",
+        baseRefName: "main",
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        comments: { totalCount: 0 },
+        reviews: { totalCount: phase === "both_reviews" ? 2 : phase === "pr2_review" ? 1 : 0 },
+        reviewThreads: { totalCount: 0 },
+      };
+
+      const data: Record<string, unknown> = {
+        rateLimit: { remaining: 4995, resetAt: "2026-12-10T13:00:00.000Z" },
+      };
+      if (query.includes('name: "repo-a"') && query.includes('name: "repo-b"')) {
+        data.r0 = { t0: pr1Probe };
+        data.r1 = { t1: pr2Probe };
+      } else if (query.includes('name: "repo-b"')) {
+        data.r0 = { t0: pr2Probe };
+      } else {
+        data.r0 = { t0: pr1Probe };
+      }
+      return new Response(JSON.stringify({ data }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof globalThis.fetch;
+
+    const authStore = new GitHubAuthStore();
+    vi.spyOn(authStore, "resolveAuthDetailed").mockResolvedValue({
+      auth: { host: "github.com", token: "tok", source: "gh" },
+      error: null,
+    });
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [ws],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            ws.metadata = { ...ws.metadata, ...patch };
+            workspaceListener?.({ kind: "upsert", workspace: { ...ws } });
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "agent-multi",
+                workspaceId: "ws-multi-babysit",
+                cwd: "/tmp/repo-a",
+                background: false,
+                archivedAt: null,
+                status: "idle",
+                updatedAt: "2026-12-10T11:50:00.000Z",
+                labels: {},
+              },
+            },
+          ],
+        }),
+        ref: () => ({
+          send: async (text: string) => {
+            sentMessages.push(text);
+            ws.lastUserMessageAt = new Date(Date.now() + 20).toISOString();
+            workspaceListener?.({ kind: "upsert", workspace: { ...ws } });
+          },
+        }),
+      },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      authStore,
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      babysitByDefault: false,
+      pollIntervalSeconds: 60,
+      inactivitySettleDays: 0,
+    });
+
+    try {
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(50);
+
+      const initialBabysit = readWorkspaceBabysit(ws.metadata);
+      expect(getBabysitCursorForTarget(initialBabysit, gitHubTargetIdentity(pr1))).not.toBeNull();
+      expect(getBabysitCursorForTarget(initialBabysit, gitHubTargetIdentity(pr2))).not.toBeNull();
+
+      // Poll 1: Review arrives on SECONDARY PR #202 -> MUST be babysat and MUST STAY SNOOZED!
+      phase = "pr2_review";
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(1);
+      expect(sentMessages[0]).toContain("PR #202 received new review feedback");
+      expect(sentMessages[0]).toContain("Secondary PR review feedback.");
+      expect(readWorkspaceSnooze(ws.metadata)?.github?.status).toBe("watching");
+
+      // Poll 2: Simultaneous reviews on BOTH PR #101 and PR #202 -> BOTH delivered, STAYS SNOOZED!
+      phase = "both_reviews";
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(3);
+      expect(sentMessages.some((m) => m.includes("Primary PR feedback."))).toBe(true);
+      expect(sentMessages.some((m) => m.includes("Secondary PR follow-up feedback."))).toBe(true);
+      expect(readWorkspaceSnooze(ws.metadata)?.github?.status).toBe("watching");
+
+      const finalBabysit = readWorkspaceBabysit(ws.metadata);
+      expect(getBabysitCursorForTarget(finalBabysit, gitHubTargetIdentity(pr1))?.deliveredIds).toEqual(
+        ["rev-101"],
+      );
+      expect(getBabysitCursorForTarget(finalBabysit, gitHubTargetIdentity(pr2))?.deliveredIds).toEqual(
+        ["rev-202-1", "rev-202-2"],
+      );
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
   });
 });
 

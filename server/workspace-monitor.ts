@@ -5,6 +5,7 @@ import type {
 import {
   BABYSIT_META_KEY,
   compactMetadataPatch,
+  getBabysitCursorForTarget,
   getGitHubSnoozeWatches,
   gitHubTargetIdentity,
   hasPendingGitHubBaselines,
@@ -50,7 +51,7 @@ import {
   doesPrSummaryMatchTarget,
   normalizeRuntimePrSummary,
 } from "./pr-sync";
-import { resolveBabysitPrTarget } from "./pr-babysitter";
+import { resolveBabysitPrTargets } from "./pr-babysitter";
 import { logError } from "./runtime-globals";
 import { generateWorkspaceTitle } from "./title-generator";
 
@@ -166,17 +167,17 @@ export class WorkspaceMonitor {
         const state = readSidebarState(workspace.metadata);
         const snooze = readWorkspaceSnooze(workspace.metadata);
         const currentPr = readWorkspacePr(workspace.metadata);
-        const target = resolveBabysitPrTarget(workspace, state, snooze, currentPr, next);
+        const targets = resolveBabysitPrTargets(workspace, state, snooze, currentPr, next);
         const cursor = readWorkspaceBabysit(workspace.metadata);
         const babysitEnabled = resolveEffectiveBabysit(state, next.babysitByDefault);
-        if (!target) {
+        if (targets.length === 0) {
           this.githubPoller.clearBabysitTracking(workspace.id);
           if (cursor !== null && (!babysitEnabled || state.settled || state.hidden)) {
             void this.safeSetMetadata(workspace.id, { [BABYSIT_META_KEY]: null });
           }
         } else if (
           snooze?.github?.status !== "pending_baseline" &&
-          (!cursor || cursor.targetKey !== gitHubTargetIdentity(target))
+          targets.some((target) => !getBabysitCursorForTarget(cursor, gitHubTargetIdentity(target)))
         ) {
           initIds.push(workspace.id);
         }
@@ -466,35 +467,37 @@ export class WorkspaceMonitor {
       void this.githubPoller.refreshManualPrs([workspace]);
     }
 
-    const prevBabysitTarget =
+    const prevBabysitTargets =
       previous && previousState
-        ? resolveBabysitPrTarget(previous, previousState, previousSnooze, previousPr, this.settings)
-        : null;
-    const nextBabysitTarget = resolveBabysitPrTarget(
+        ? resolveBabysitPrTargets(previous, previousState, previousSnooze, previousPr, this.settings)
+        : [];
+    const nextBabysitTargets = resolveBabysitPrTargets(
       workspace,
       state,
       snooze,
       currentPr,
       this.settings,
     );
-    const prevBabysitId = prevBabysitTarget ? gitHubTargetIdentity(prevBabysitTarget) : null;
-    const nextBabysitId = nextBabysitTarget ? gitHubTargetIdentity(nextBabysitTarget) : null;
+    const prevBabysitKey = prevBabysitTargets.map(gitHubTargetIdentity).join("|");
+    const nextBabysitKey = nextBabysitTargets.map(gitHubTargetIdentity).join("|");
     const existingBabysitCursor = readWorkspaceBabysit(workspace.metadata);
     const babysitEnabled = resolveEffectiveBabysit(state, this.settings.babysitByDefault);
 
-    if (!nextBabysitTarget) {
-      if (prevBabysitTarget) {
+    if (nextBabysitTargets.length === 0) {
+      if (prevBabysitTargets.length > 0) {
         this.githubPoller.clearBabysitTracking(workspace.id);
       }
       if (existingBabysitCursor !== null && (!babysitEnabled || state.settled || state.hidden)) {
         void this.safeSetMetadata(workspace.id, { [BABYSIT_META_KEY]: null });
       }
     } else if (!snoozeBaselinePending) {
-      const cursorMatches = existingBabysitCursor?.targetKey === nextBabysitId;
+      const allCursorsPresent = nextBabysitTargets.every((target) =>
+        Boolean(getBabysitCursorForTarget(existingBabysitCursor, gitHubTargetIdentity(target))),
+      );
       const runtimeMergeableBecameConflicting =
         workspace.githubRuntime?.pullRequest?.mergeable === "CONFLICTING" &&
         previous?.githubRuntime?.pullRequest?.mergeable !== "CONFLICTING";
-      if (!cursorMatches || prevBabysitId !== nextBabysitId || runtimeMergeableBecameConflicting) {
+      if (!allCursorsPresent || prevBabysitKey !== nextBabysitKey || runtimeMergeableBecameConflicting) {
         void this.githubPoller.syncBabysitWorkspaces([workspace.id]);
       }
     }
@@ -507,7 +510,7 @@ export class WorkspaceMonitor {
       githubSnoozeChanged ||
       targetChanged ||
       wasManualPrPollable !== isManualPrPollable ||
-      prevBabysitId !== nextBabysitId
+      prevBabysitKey !== nextBabysitKey
     ) {
       this.githubPoller.schedulePoll();
     }
@@ -592,7 +595,7 @@ export class WorkspaceMonitor {
       const isPendingBaseline =
         snooze?.github?.status === "pending_baseline" &&
         hasPendingGitHubBaselines(snooze.github);
-      const babysitTarget = resolveBabysitPrTarget(
+      const babysitTargets = resolveBabysitPrTargets(
         workspace,
         state,
         snooze,
@@ -601,10 +604,12 @@ export class WorkspaceMonitor {
       );
       const existingBabysit = readWorkspaceBabysit(workspace.metadata);
       const babysitEnabled = resolveEffectiveBabysit(state, this.settings.babysitByDefault);
-      if (babysitTarget) {
+      if (babysitTargets.length > 0) {
         if (
           !isPendingBaseline &&
-          (!existingBabysit || existingBabysit.targetKey !== gitHubTargetIdentity(babysitTarget))
+          babysitTargets.some(
+            (target) => !getBabysitCursorForTarget(existingBabysit, gitHubTargetIdentity(target)),
+          )
         ) {
           startupBabysitInitIds.push(workspace.id);
         }

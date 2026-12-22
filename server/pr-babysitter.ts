@@ -71,9 +71,76 @@ function commentEffectiveIso(comment: GitHubCommentEvent): string {
 }
 
 /**
- * Resolves the snoozed PR target to babysit for a workspace, or `null` when
- * babysit is disabled, the workspace is not snoozed on GitHub activity, is
- * settled/hidden/background/archiving, or has no watched open PR.
+ * Resolves all snoozed open PR targets to babysit for a workspace (ordered with
+ * the workspace's primary PR first), or `[]` when babysit is disabled, the
+ * workspace is not snoozed on GitHub activity, is settled/hidden/background/
+ * archiving, or has no watched open PRs.
+ */
+export function resolveBabysitPrTargets(
+  workspace: PaseoWorkspace,
+  state: WorkspaceSidebarState,
+  snooze: WorkspaceSnooze | null,
+  currentPr: WorkspacePrSummary | null,
+  settings: Pick<SidebarHostValues, "babysitByDefault">,
+): GitHubTarget[] {
+  if (workspace.background || workspace.archivingAt != null) return [];
+  if (state.settled || state.hidden) return [];
+  if (!resolveEffectiveBabysit(state, settings.babysitByDefault)) return [];
+  if (
+    !snooze ||
+    (snooze.mode !== "github" && snooze.mode !== "github+time") ||
+    !snooze.github
+  ) {
+    return [];
+  }
+
+  const prWatches = getGitHubSnoozeWatches(snooze.github).filter(
+    (watch) => watch.target.kind === "pr",
+  );
+  if (prWatches.length === 0) return [];
+
+  const effectivePr = currentPr ?? normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest);
+  const workspacePrimaryTarget = resolveEffectiveGitHubTarget(state, effectivePr);
+  const workspacePrimaryId =
+    workspacePrimaryTarget?.kind === "pr" ? gitHubTargetIdentity(workspacePrimaryTarget) : null;
+
+  const openWatches = prWatches.filter((watch) => {
+    if (watch.baseline && watch.baseline.prState !== "OPEN") {
+      return false;
+    }
+    if (
+      effectivePr &&
+      effectivePr.url === watch.target.url &&
+      effectivePr.number === watch.target.number &&
+      (effectivePr.isMerged || effectivePr.state === "MERGED" || effectivePr.state === "CLOSED")
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  if (openWatches.length === 0) return [];
+  if (!workspacePrimaryId) {
+    return openWatches.map((watch) => watch.target);
+  }
+
+  const primaryIndex = openWatches.findIndex(
+    (watch) => gitHubTargetIdentity(watch.target) === workspacePrimaryId,
+  );
+  if (primaryIndex <= 0) {
+    return openWatches.map((watch) => watch.target);
+  }
+
+  const primaryWatch = openWatches[primaryIndex]!;
+  return [
+    primaryWatch.target,
+    ...openWatches.filter((_, idx) => idx !== primaryIndex).map((watch) => watch.target),
+  ];
+}
+
+/**
+ * Resolves the primary snoozed PR target to babysit for a workspace, or `null`
+ * when no open PR target is eligible.
  */
 export function resolveBabysitPrTarget(
   workspace: PaseoWorkspace,
@@ -82,48 +149,7 @@ export function resolveBabysitPrTarget(
   currentPr: WorkspacePrSummary | null,
   settings: Pick<SidebarHostValues, "babysitByDefault">,
 ): GitHubTarget | null {
-  if (workspace.background || workspace.archivingAt != null) return null;
-  if (state.settled || state.hidden) return null;
-  if (!resolveEffectiveBabysit(state, settings.babysitByDefault)) return null;
-  if (
-    !snooze ||
-    (snooze.mode !== "github" && snooze.mode !== "github+time") ||
-    !snooze.github
-  ) {
-    return null;
-  }
-
-  const prWatches = getGitHubSnoozeWatches(snooze.github).filter(
-    (watch) => watch.target.kind === "pr",
-  );
-  if (prWatches.length === 0) return null;
-
-  const effectivePr = currentPr ?? normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest);
-  const workspacePrimaryTarget = resolveEffectiveGitHubTarget(state, effectivePr);
-  const workspacePrimaryId =
-    workspacePrimaryTarget?.kind === "pr" ? gitHubTargetIdentity(workspacePrimaryTarget) : null;
-
-  const chosenWatch =
-    (workspacePrimaryId
-      ? prWatches.find((watch) => gitHubTargetIdentity(watch.target) === workspacePrimaryId)
-      : undefined) ?? prWatches[0]!;
-
-  if (
-    chosenWatch.baseline &&
-    chosenWatch.baseline.prState !== "OPEN"
-  ) {
-    return null;
-  }
-  if (
-    effectivePr &&
-    effectivePr.url === chosenWatch.target.url &&
-    effectivePr.number === chosenWatch.target.number &&
-    (effectivePr.isMerged || effectivePr.state === "MERGED" || effectivePr.state === "CLOSED")
-  ) {
-    return null;
-  }
-
-  return chosenWatch.target;
+  return resolveBabysitPrTargets(workspace, state, snooze, currentPr, settings)[0] ?? null;
 }
 
 export function isPrConflicting(snapshot: {

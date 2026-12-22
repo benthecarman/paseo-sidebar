@@ -2,6 +2,7 @@ import { parseGitHubUrl } from "../shared/github-url";
 import {
   BABYSIT_META_KEY,
   createSingleTargetSnoozeView,
+  getBabysitCursorForTarget,
   getGitHubSnoozeWatches,
   gitHubTargetIdentity,
   hasPendingGitHubBaselines,
@@ -12,6 +13,8 @@ import {
   readWorkspacePr,
   readWorkspaceSnooze,
   SNOOZE_META_KEY,
+  withoutBabysitTargetCursor,
+  withUpdatedBabysitTargetCursor,
   withUpdatedGitHubWatchBaselines,
   type GitHubBaseline,
   type GitHubSnooze,
@@ -61,7 +64,7 @@ import {
   findPrimaryWorkspaceAgent,
   initBabysitStateFromProbe,
   planBabysitDetailFetch,
-  resolveBabysitPrTarget,
+  resolveBabysitPrTargets,
 } from "./pr-babysitter";
 import {
   buildManualPrSummary,
@@ -90,6 +93,7 @@ interface ActiveBabysitEntry {
   readonly state: WorkspaceSidebarState;
   readonly target: GitHubTarget;
   readonly babysitState: WorkspaceBabysitState | null;
+  readonly watchBaseline?: GitHubBaseline | null;
 }
 
 interface Stage2BabysitTask {
@@ -237,6 +241,7 @@ interface PendingBabysitDispatch {
 
 const MAX_PENDING_BABYSIT_DISPATCHES = 10;
 const PENDING_BABYSIT_DISPATCH_TTL_MS = 2 * 60 * 60_000;
+const LOCAL_BABYSIT_OVERLAY_TTL_MS = 5_000;
 
 /**
  * Owns all GitHub snooze polling, Stage-1/Stage-2 batching, baseline capture,
@@ -250,8 +255,17 @@ export class GitHubPoller {
   private readonly baselineInFlight = new Set<string>();
   private readonly babysitInitInFlight = new Set<string>();
   private readonly babysitDeliverInFlight = new Set<string>();
+  private readonly babysitDeliverChains = new Map<string, Promise<unknown>>();
   private readonly babysitSendGraceUntilMs = new Map<string, number>();
   private readonly pendingBabysitDispatches = new Map<string, PendingBabysitDispatch[]>();
+  private readonly localBabysitOverlay = new Map<
+    string,
+    { readonly value: WorkspaceBabysitState | null; readonly atMs: number }
+  >();
+  private readonly localSnoozeOverlay = new Map<
+    string,
+    { readonly value: WorkspaceSnooze; readonly atMs: number }
+  >();
   private readonly hostNextAllowedAtMs = new Map<string, number>();
 
   private githubPollTimer: TimerHandle | null = null;
@@ -276,6 +290,7 @@ export class GitHubPoller {
   clearSnoozeTracking(workspaceId: string): void {
     this.clearProbeMemoryForWorkspace(workspaceId);
     this.pendingBabysitDispatches.delete(workspaceId);
+    this.localSnoozeOverlay.delete(workspaceId);
     this.lastCheckRequestHandled.delete(workspaceId);
   }
 
@@ -283,6 +298,7 @@ export class GitHubPoller {
     this.babysitProbeMemory.delete(workspaceId);
     this.babysitSendGraceUntilMs.delete(workspaceId);
     this.pendingBabysitDispatches.delete(workspaceId);
+    this.localBabysitOverlay.delete(workspaceId);
     const prefix = `${workspaceId}:`;
     for (const key of this.babysitProbeMemory.keys()) {
       if (key.startsWith(prefix)) {
@@ -766,20 +782,21 @@ export class GitHubPoller {
 
       const state = readSidebarState(workspace.metadata);
       const currentPr = readWorkspacePr(workspace.metadata);
-      const babysitTarget = resolveBabysitPrTarget(
-        workspace,
-        state,
-        snooze,
-        currentPr,
-        this.ctx.getSettings(),
+      const babysitTargetIds = new Set(
+        resolveBabysitPrTargets(
+          workspace,
+          state,
+          snooze,
+          currentPr,
+          this.ctx.getSettings(),
+        ).map(gitHubTargetIdentity),
       );
-      const babysitTargetId = babysitTarget ? gitHubTargetIdentity(babysitTarget) : null;
       const triggers = snooze.github.triggers;
       for (const watch of getGitHubSnoozeWatches(snooze.github)) {
         if (watch.baseline !== null) continue;
         const target = watch.target;
         const matchesManualPr = snoozeMatchesManualPr(state, target);
-        const matchesBabysit = babysitTargetId === gitHubTargetIdentity(target);
+        const matchesBabysit = babysitTargetIds.has(gitHubTargetIdentity(target));
 
         const bucket = getBucket(target.host);
         bucket.baselines.push({
@@ -891,8 +908,11 @@ export class GitHubPoller {
     const isMultiTarget = watches.length > 1;
     const settings = this.ctx.getSettings();
     const currentPr = readWorkspacePr(workspace.metadata);
-    const babysitTarget = resolveBabysitPrTarget(workspace, state, snooze, currentPr, settings);
-    const babysitTargetId = babysitTarget ? gitHubTargetIdentity(babysitTarget) : null;
+    const babysitTargetIds = new Set(
+      resolveBabysitPrTargets(workspace, state, snooze, currentPr, settings).map(
+        gitHubTargetIdentity,
+      ),
+    );
     const readyWatches = watches.filter((watch) => watch.baseline !== null);
     if (readyWatches.length === 0) return;
 
@@ -900,7 +920,7 @@ export class GitHubPoller {
       readyWatches.map(async (watch) => {
         const target: GitHubTarget = watch.target;
         const matchesManualPr = snoozeMatchesManualPr(state, target);
-        const matchesBabysit = babysitTargetId === gitHubTargetIdentity(target);
+        const matchesBabysit = babysitTargetIds.has(gitHubTargetIdentity(target));
         const effectiveOptions: TargetDetailFetchOptions = detailOptions ?? {
           includeChecks: snooze.github!.triggers.checks || matchesManualPr,
           includeComments: snooze.github!.triggers.comments || matchesBabysit,
@@ -975,16 +995,17 @@ export class GitHubPoller {
       const item = fetched[idx]!;
       if (item.matchesBabysit && item.detailResult.data && item.detailResult.data.state === "OPEN") {
         const latestWs = this.ctx.workspaces.get(workspaceId) ?? workspace;
-        const latestCursor = readWorkspaceBabysit(latestWs.metadata);
+        const latestStored = readWorkspaceBabysit(latestWs.metadata);
+        const targetId = gitHubTargetIdentity(item.target);
+        const latestCursor = getBabysitCursorForTarget(latestStored, targetId);
         const baseCursor =
-          latestCursor && latestCursor.targetKey === gitHubTargetIdentity(item.target)
-            ? latestCursor
-            : initBabysitStateFromProbe(
-                item.target,
-                { updatedAt: snooze.snoozedAt },
-                snooze.snoozedAt,
-                latestCursor,
-              );
+          latestCursor ??
+          initBabysitStateFromProbe(
+            item.target,
+            { updatedAt: snooze.snoozedAt },
+            snooze.snoozedAt,
+            null,
+          );
         const detail = item.detailResult.data;
         const syntheticProbe: TargetProbeSnapshot = {
           target: item.target,
@@ -1097,18 +1118,32 @@ export class GitHubPoller {
       seenWorkspaceIds.add(workspace.id);
       if (this.ctx.isLocallySettled(workspace.id)) continue;
       const currentPr = readWorkspacePr(workspace.metadata);
-      const target = resolveBabysitPrTarget(
+      const targets = resolveBabysitPrTargets(
         workspace,
         entry.state,
         entry.snooze,
         currentPr,
         settings,
       );
-      if (!target) continue;
+      if (targets.length === 0) continue;
       const rawBabysit = readWorkspaceBabysit(workspace.metadata);
-      const babysitState =
-        rawBabysit && rawBabysit.targetKey === gitHubTargetIdentity(target) ? rawBabysit : null;
-      result.push({ workspace, state: entry.state, target, babysitState });
+      const baselineByTargetId = new Map(
+        getGitHubSnoozeWatches(entry.github).map((watch) => [
+          gitHubTargetIdentity(watch.target),
+          watch.baseline,
+        ]),
+      );
+      for (const target of targets) {
+        const targetId = gitHubTargetIdentity(target);
+        const babysitState = getBabysitCursorForTarget(rawBabysit, targetId);
+        result.push({
+          workspace,
+          state: entry.state,
+          target,
+          babysitState,
+          watchBaseline: baselineByTargetId.get(targetId) ?? null,
+        });
+      }
     }
     return result;
   }
@@ -1158,33 +1193,49 @@ export class GitHubPoller {
       const state = readSidebarState(workspace.metadata);
       const snooze = readWorkspaceSnooze(workspace.metadata);
       const currentPr = readWorkspacePr(workspace.metadata);
-      const target = resolveBabysitPrTarget(workspace, state, snooze, currentPr, settings);
-      if (!target) continue;
+      const targets = resolveBabysitPrTargets(workspace, state, snooze, currentPr, settings);
+      if (targets.length === 0) continue;
 
       this.babysitInitInFlight.add(workspaceId);
       claimedIds.push(workspaceId);
 
       const rawBabysit = readWorkspaceBabysit(workspace.metadata);
-      const babysitState =
-        rawBabysit && rawBabysit.targetKey === gitHubTargetIdentity(target) ? rawBabysit : null;
+      const baselineByTargetId = snooze?.github
+        ? new Map(
+            getGitHubSnoozeWatches(snooze.github).map((watch) => [
+              gitHubTargetIdentity(watch.target),
+              watch.baseline,
+            ]),
+          )
+        : new Map<string, GitHubBaseline | null>();
 
-      const host = target.host.toLowerCase();
-      let bucket = byHost.get(host);
-      if (!bucket) {
-        bucket = { entries: [], probeItems: new Map() };
-        byHost.set(host, bucket);
+      for (const target of targets) {
+        const targetId = gitHubTargetIdentity(target);
+        const babysitState = getBabysitCursorForTarget(rawBabysit, targetId);
+        const host = target.host.toLowerCase();
+        let bucket = byHost.get(host);
+        if (!bucket) {
+          bucket = { entries: [], probeItems: new Map() };
+          byHost.set(host, bucket);
+        }
+        bucket.entries.push({
+          workspace,
+          state,
+          target,
+          babysitState,
+          watchBaseline: baselineByTargetId.get(targetId) ?? null,
+        });
+        upsertProbeItem(bucket.probeItems, {
+          key: gitHubTargetKey(target),
+          target,
+          includeChecks: false,
+          includeComments: true,
+          includeReviews: true,
+          includeHeadSha: true,
+          includeReviewDecision: false,
+          includeMergeable: true,
+        });
       }
-      bucket.entries.push({ workspace, state, target, babysitState });
-      upsertProbeItem(bucket.probeItems, {
-        key: gitHubTargetKey(target),
-        target,
-        includeChecks: false,
-        includeComments: true,
-        includeReviews: true,
-        includeHeadSha: true,
-        includeReviewDecision: false,
-        includeMergeable: true,
-      });
     }
 
     if (byHost.size === 0) return;
@@ -1334,6 +1385,98 @@ export class GitHubPoller {
     };
   }
 
+  private runSerializedBabysitDelivery<T>(
+    workspaceId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.babysitDeliverChains.get(workspaceId) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(fn);
+    const tracked = next.finally(() => {
+      if (this.babysitDeliverChains.get(workspaceId) === tracked) {
+        this.babysitDeliverChains.delete(workspaceId);
+      }
+    });
+    this.babysitDeliverChains.set(workspaceId, tracked);
+    return next;
+  }
+
+  private readLatestBabysitState(workspaceId: string): WorkspaceBabysitState | null {
+    const overlay = this.localBabysitOverlay.get(workspaceId);
+    if (overlay && Date.now() - overlay.atMs <= LOCAL_BABYSIT_OVERLAY_TTL_MS) {
+      return overlay.value;
+    }
+    this.localBabysitOverlay.delete(workspaceId);
+    const latestWs = this.ctx.workspaces.get(workspaceId);
+    return latestWs ? readWorkspaceBabysit(latestWs.metadata) : null;
+  }
+
+  private readLatestSnoozeForBabysit(
+    workspaceId: string,
+    fallback: WorkspaceSnooze | null,
+  ): WorkspaceSnooze | null {
+    const latestWs = this.ctx.workspaces.get(workspaceId);
+    const stored = latestWs ? readWorkspaceSnooze(latestWs.metadata) : null;
+    if (!stored && latestWs) {
+      this.localSnoozeOverlay.delete(workspaceId);
+      return null;
+    }
+    const overlay = this.localSnoozeOverlay.get(workspaceId);
+    if (overlay && Date.now() - overlay.atMs <= LOCAL_BABYSIT_OVERLAY_TTL_MS) {
+      return overlay.value;
+    }
+    this.localSnoozeOverlay.delete(workspaceId);
+    return stored ?? fallback;
+  }
+
+  private async persistBabysitTargetCursor(
+    workspaceId: string,
+    nextCursor: WorkspaceBabysitState,
+    activeTargetIds: ReadonlyArray<string>,
+    extraPatch?: Record<string, unknown>,
+  ): Promise<void> {
+    const existing = this.readLatestBabysitState(workspaceId);
+    const merged = withUpdatedBabysitTargetCursor(existing, nextCursor, activeTargetIds);
+    const ok = await this.ctx.safeSetMetadata(workspaceId, {
+      ...(extraPatch ?? {}),
+      [BABYSIT_META_KEY]: merged,
+    });
+    if (ok) {
+      const nowMs = Date.now();
+      this.localBabysitOverlay.set(workspaceId, { value: merged, atMs: nowMs });
+      if (extraPatch && SNOOZE_META_KEY in extraPatch && extraPatch[SNOOZE_META_KEY]) {
+        this.localSnoozeOverlay.set(workspaceId, {
+          value: extraPatch[SNOOZE_META_KEY] as WorkspaceSnooze,
+          atMs: nowMs,
+        });
+      }
+    }
+  }
+
+  private async removeBabysitTargetCursor(
+    workspaceId: string,
+    removedTarget: GitHubTarget,
+  ): Promise<void> {
+    const latestWs = this.ctx.workspaces.get(workspaceId);
+    if (!latestWs) return;
+    const existing = this.readLatestBabysitState(workspaceId);
+    if (!existing) return;
+    const removedId = gitHubTargetIdentity(removedTarget);
+    const remainingIds = resolveBabysitPrTargets(
+      latestWs,
+      readSidebarState(latestWs.metadata),
+      readWorkspaceSnooze(latestWs.metadata),
+      readWorkspacePr(latestWs.metadata),
+      this.ctx.getSettings(),
+    )
+      .map(gitHubTargetIdentity)
+      .filter((id) => id !== removedId);
+    const nextValue = withoutBabysitTargetCursor(existing, removedId, remainingIds);
+    const ok = await this.ctx.safeSetMetadata(workspaceId, { [BABYSIT_META_KEY]: nextValue });
+    if (ok) {
+      this.localBabysitOverlay.set(workspaceId, { value: nextValue, atMs: Date.now() });
+    }
+  }
+
   private async deliverBabysitEvaluation(
     workspaceId: string,
     target: GitHubTarget,
@@ -1344,99 +1487,108 @@ export class GitHubPoller {
       readonly clearCheckRequest?: boolean;
     },
   ): Promise<"noop" | "delivered" | "retry"> {
-    if (this.ctx.isDisposed()) return "retry";
-    const latestWorkspace = this.ctx.workspaces.get(workspaceId);
-    if (!latestWorkspace || latestWorkspace.background || latestWorkspace.archivingAt != null) {
-      return "noop";
-    }
-    const latestState = readSidebarState(latestWorkspace.metadata);
-    const latestSnooze = readWorkspaceSnooze(latestWorkspace.metadata);
-    const latestPr = readWorkspacePr(latestWorkspace.metadata);
-    const currentTarget = resolveBabysitPrTarget(
-      latestWorkspace,
-      latestState,
-      latestSnooze,
-      latestPr,
-      this.ctx.getSettings(),
-    );
-    if (!currentTarget || gitHubTargetIdentity(currentTarget) !== gitHubTargetIdentity(target)) {
-      return "noop";
-    }
+    return this.runSerializedBabysitDelivery(workspaceId, async () => {
+      if (this.ctx.isDisposed()) return "retry";
+      const latestWorkspace = this.ctx.workspaces.get(workspaceId);
+      if (!latestWorkspace || latestWorkspace.background || latestWorkspace.archivingAt != null) {
+        return "noop";
+      }
+      const latestState = readSidebarState(latestWorkspace.metadata);
+      const latestSnooze = readWorkspaceSnooze(latestWorkspace.metadata);
+      const latestPr = readWorkspacePr(latestWorkspace.metadata);
+      const currentTargets = resolveBabysitPrTargets(
+        latestWorkspace,
+        latestState,
+        latestSnooze,
+        latestPr,
+        this.ctx.getSettings(),
+      );
+      const currentTargetIds = currentTargets.map(gitHubTargetIdentity);
+      const targetId = gitHubTargetIdentity(target);
+      if (!currentTargetIds.includes(targetId)) {
+        return "noop";
+      }
 
-    if (!evaluation.message) {
-      if (evaluation.stateChanged) {
-        await this.ctx.safeSetMetadata(workspaceId, {
-          [BABYSIT_META_KEY]: evaluation.nextState,
+      if (!evaluation.message) {
+        if (evaluation.stateChanged) {
+          await this.persistBabysitTargetCursor(
+            workspaceId,
+            evaluation.nextState,
+            currentTargetIds,
+          );
+        }
+        return "noop";
+      }
+
+      if (this.babysitDeliverInFlight.has(workspaceId)) return "retry";
+      this.babysitDeliverInFlight.add(workspaceId);
+      try {
+        const agents = await getWorkspaceAgents(latestWorkspace);
+        if (this.ctx.isDisposed() || !agents) return "retry";
+        const primaryAgent = findPrimaryWorkspaceAgent(agents, latestWorkspace);
+        if (!primaryAgent) return "retry";
+
+        // Stamp grace window & lastBabysitPromptAt BEFORE sending so neither the
+        // daemon nor clients auto-unsnooze the workspace when lastUserMessageAt moves.
+        const preSendIso = new Date().toISOString();
+        const activeTurnBehavior = this.ctx.getSettings().babysitActiveTurnBehavior;
+        this.babysitSendGraceUntilMs.set(workspaceId, Date.now() + BABYSIT_PROMPT_GRACE_MS);
+        if (latestSnooze) {
+          await this.ctx.safeSetMetadata(workspaceId, {
+            [SNOOZE_META_KEY]: {
+              ...latestSnooze,
+              lastBabysitPromptAt: preSendIso,
+            } satisfies WorkspaceSnooze,
+          });
+        }
+
+        const prevPromptAt =
+          this.ctx.workspaces.get(workspaceId)?.lastUserMessageAt ??
+          latestWorkspace.lastUserMessageAt;
+        await this.ctx.paseo.agents.ref(primaryAgent.id).send(evaluation.message, {
+          activeTurnBehavior,
         });
-      }
-      return "noop";
-    }
+        if (this.ctx.isDisposed()) return "delivered";
 
-    if (this.babysitDeliverInFlight.has(workspaceId)) return "retry";
-    this.babysitDeliverInFlight.add(workspaceId);
-    try {
-      const agents = await getWorkspaceAgents(latestWorkspace);
-      if (this.ctx.isDisposed() || !agents) return "retry";
-      const primaryAgent = findPrimaryWorkspaceAgent(agents, latestWorkspace);
-      if (!primaryAgent) return "retry";
-
-      // Stamp grace window & lastBabysitPromptAt BEFORE sending so neither the
-      // daemon nor clients auto-unsnooze the workspace when lastUserMessageAt moves.
-      const preSendIso = new Date().toISOString();
-      const activeTurnBehavior = this.ctx.getSettings().babysitActiveTurnBehavior;
-      this.babysitSendGraceUntilMs.set(workspaceId, Date.now() + BABYSIT_PROMPT_GRACE_MS);
-      if (latestSnooze) {
-        await this.ctx.safeSetMetadata(workspaceId, {
-          [SNOOZE_META_KEY]: {
-            ...latestSnooze,
-            lastBabysitPromptAt: preSendIso,
-          } satisfies WorkspaceSnooze,
-        });
-      }
-
-      const prevPromptAt =
-        this.ctx.workspaces.get(workspaceId)?.lastUserMessageAt ??
-        latestWorkspace.lastUserMessageAt;
-      await this.ctx.paseo.agents.ref(primaryAgent.id).send(evaluation.message, {
-        activeTurnBehavior,
-      });
-      if (this.ctx.isDisposed()) return "delivered";
-
-      const postSendIso = new Date().toISOString();
-      this.babysitSendGraceUntilMs.set(workspaceId, Date.now() + BABYSIT_PROMPT_GRACE_MS);
-      const postSendWs = this.ctx.workspaces.get(workspaceId) ?? latestWorkspace;
-      if (postSendWs.lastUserMessageAt === prevPromptAt) {
-        // Queued (or still resuming): lastUserMessageAt will advance later when
-        // Paseo records the user_message on the timeline. Remember this dispatch
-        // so WorkspaceMonitor keeps the snooze when that delayed turn starts.
-        this.recordPendingBabysitDispatch(workspaceId, primaryAgent.id, evaluation.message);
-      }
-      const postSendSnooze = readWorkspaceSnooze(postSendWs.metadata) ?? latestSnooze;
-      const effectiveSentIso =
-        postSendWs.lastUserMessageAt &&
-        Date.parse(postSendWs.lastUserMessageAt) > Date.parse(postSendIso)
-          ? postSendWs.lastUserMessageAt
-          : postSendIso;
-      const patch: Record<string, unknown> = {
-        [BABYSIT_META_KEY]: evaluation.nextState,
-      };
-      if (postSendSnooze) {
-        patch[SNOOZE_META_KEY] = this.buildUpdatedSnoozeAfterBabysit(
-          postSendSnooze,
-          target,
+        const postSendIso = new Date().toISOString();
+        this.babysitSendGraceUntilMs.set(workspaceId, Date.now() + BABYSIT_PROMPT_GRACE_MS);
+        const postSendWs = this.ctx.workspaces.get(workspaceId) ?? latestWorkspace;
+        if (postSendWs.lastUserMessageAt === prevPromptAt) {
+          // Queued (or still resuming): lastUserMessageAt will advance later when
+          // Paseo records the user_message on the timeline. Remember this dispatch
+          // so WorkspaceMonitor keeps the snooze when that delayed turn starts.
+          this.recordPendingBabysitDispatch(workspaceId, primaryAgent.id, evaluation.message);
+        }
+        const postSendSnooze = this.readLatestSnoozeForBabysit(workspaceId, latestSnooze);
+        const effectiveSentIso =
+          postSendWs.lastUserMessageAt &&
+          Date.parse(postSendWs.lastUserMessageAt) > Date.parse(postSendIso)
+            ? postSendWs.lastUserMessageAt
+            : postSendIso;
+        const extraPatch: Record<string, unknown> = {};
+        if (postSendSnooze) {
+          extraPatch[SNOOZE_META_KEY] = this.buildUpdatedSnoozeAfterBabysit(
+            postSendSnooze,
+            target,
+            evaluation.nextState,
+            effectiveSentIso,
+            options,
+          );
+        }
+        await this.persistBabysitTargetCursor(
+          workspaceId,
           evaluation.nextState,
-          effectiveSentIso,
-          options,
+          currentTargetIds,
+          extraPatch,
         );
+        return "delivered";
+      } catch (error) {
+        logError(`Failed to deliver PR babysit update for workspace ${workspaceId}`, error);
+        return "retry";
+      } finally {
+        this.babysitDeliverInFlight.delete(workspaceId);
       }
-      await this.ctx.safeSetMetadata(workspaceId, patch);
-      return "delivered";
-    } catch (error) {
-      logError(`Failed to deliver PR babysit update for workspace ${workspaceId}`, error);
-      return "retry";
-    } finally {
-      this.babysitDeliverInFlight.delete(workspaceId);
-    }
+    });
   }
 
   private async applyStage1BabysitOutcome(
@@ -1451,20 +1603,29 @@ export class GitHubPoller {
     if (probe.state !== "OPEN") {
       this.babysitProbeMemory.delete(memKey);
       if (entry.babysitState !== null) {
-        await this.ctx.safeSetMetadata(workspaceId, { [BABYSIT_META_KEY]: null });
+        await this.removeBabysitTargetCursor(workspaceId, entry.target);
       }
       return;
     }
 
     this.babysitProbeMemory.set(memKey, toProbeMemoryState(probe));
     const latestWs = this.ctx.workspaces.get(workspaceId) ?? entry.workspace;
-    const existingCursor = readWorkspaceBabysit(latestWs.metadata);
+    const existingStored = readWorkspaceBabysit(latestWs.metadata);
+    const targetId = gitHubTargetIdentity(entry.target);
+    const existingCursor = getBabysitCursorForTarget(existingStored, targetId);
     const snooze = readWorkspaceSnooze(latestWs.metadata);
     const floorIso = snooze?.snoozedAt ?? nowIso;
     const baseState =
       entry.babysitState ??
       initBabysitStateFromProbe(entry.target, probe, floorIso, existingCursor);
     const isInitial = entry.babysitState === null;
+    const activeTargetIds = resolveBabysitPrTargets(
+      latestWs,
+      readSidebarState(latestWs.metadata),
+      snooze,
+      readWorkspacePr(latestWs.metadata),
+      this.ctx.getSettings(),
+    ).map(gitHubTargetIdentity);
 
     const evaluation = evaluateBabysitUpdate({
       target: entry.target,
@@ -1488,17 +1649,15 @@ export class GitHubPoller {
       // and the conflict notice retries once an agent is available.
       if (delivery === "retry" && isInitial) {
         const storedAfter = readWorkspaceBabysit(this.ctx.workspaces.get(workspaceId)?.metadata);
-        if (storedAfter?.targetKey !== baseState.targetKey) {
-          await this.ctx.safeSetMetadata(workspaceId, { [BABYSIT_META_KEY]: baseState });
+        if (!getBabysitCursorForTarget(storedAfter, baseState.targetKey)) {
+          await this.persistBabysitTargetCursor(workspaceId, baseState, activeTargetIds);
         }
       }
       return;
     }
 
     if (isInitial || evaluation.stateChanged) {
-      await this.ctx.safeSetMetadata(workspaceId, {
-        [BABYSIT_META_KEY]: evaluation.nextState,
-      });
+      await this.persistBabysitTargetCursor(workspaceId, evaluation.nextState, activeTargetIds);
     }
   }
 
@@ -1590,9 +1749,14 @@ export class GitHubPoller {
     }> = [];
 
     const baselineUpdatesByWs = new Map<string, Map<string, GitHubBaseline>>();
-    const babysitInitByWs = new Map<
+    const babysitInitsByWs = new Map<
       string,
-      { readonly target: GitHubTarget; readonly probe: TargetProbeSnapshot; readonly cursor: WorkspaceBabysitState }
+      Array<{
+        readonly target: GitHubTarget;
+        readonly probe: TargetProbeSnapshot;
+        readonly cursor: WorkspaceBabysitState;
+        readonly activeTargetIds: ReadonlyArray<string>;
+      }>
     >();
     const manualPrUpdatesByWs = new Map<string, WorkspacePrSummary>();
     const errorsByWs = new Map<string, string>();
@@ -1616,33 +1780,37 @@ export class GitHubPoller {
         map = new Map();
         baselineUpdatesByWs.set(workspaceId, map);
       }
-      map.set(gitHubTargetIdentity(target), baseline);
+      const targetId = gitHubTargetIdentity(target);
+      map.set(targetId, baseline);
       fallbackSnoozeByWs.set(workspaceId, snooze);
       workspaceByWs.set(workspaceId, workspace);
 
       const latestWorkspace = this.ctx.workspaces.get(workspaceId) ?? workspace;
       const latestState = readSidebarState(latestWorkspace.metadata);
       const latestPr = readWorkspacePr(latestWorkspace.metadata);
-      const babysitTarget = resolveBabysitPrTarget(
+      const babysitTargets = resolveBabysitPrTargets(
         latestWorkspace,
         latestState,
         snooze,
         latestPr,
         this.ctx.getSettings(),
       );
-      if (
-        babysitTarget &&
-        gitHubTargetIdentity(babysitTarget) === gitHubTargetIdentity(target) &&
-        probe.state === "OPEN"
-      ) {
+      const activeTargetIds = babysitTargets.map(gitHubTargetIdentity);
+      if (activeTargetIds.includes(targetId) && probe.state === "OPEN") {
         this.babysitProbeMemory.set(probeMemoryKey(workspaceId, target), toProbeMemoryState(probe));
-        const existingCursor = readWorkspaceBabysit(latestWorkspace.metadata);
+        const existingStored = readWorkspaceBabysit(latestWorkspace.metadata);
+        const existingCursor = getBabysitCursorForTarget(existingStored, targetId);
         const floorIso =
           Date.parse(baseline.lastReviewAt) > Date.parse(baseline.lastCommentAt)
             ? baseline.lastReviewAt
             : baseline.lastCommentAt;
         const initCursor = initBabysitStateFromProbe(target, probe, floorIso, existingCursor);
-        babysitInitByWs.set(workspaceId, { target, probe, cursor: initCursor });
+        let initList = babysitInitsByWs.get(workspaceId);
+        if (!initList) {
+          initList = [];
+          babysitInitsByWs.set(workspaceId, initList);
+        }
+        initList.push({ target, probe, cursor: initCursor, activeTargetIds });
       }
       if (snoozeMatchesManualPr(latestState, target) && latestState.githubTarget) {
         const nextSummary = buildManualPrSummary(
@@ -1685,22 +1853,43 @@ export class GitHubPoller {
           errorMessage ? { status: "error", lastError: errorMessage } : undefined,
         );
         const manualPr = manualPrUpdatesByWs.get(workspaceId);
-        const babysitInit = babysitInitByWs.get(workspaceId);
+        const babysitInits = babysitInitsByWs.get(workspaceId);
+        let mergedBabysit = latestWorkspace
+          ? readWorkspaceBabysit(latestWorkspace.metadata)
+          : null;
+        if (babysitInits && babysitInits.length > 0) {
+          for (const init of babysitInits) {
+            mergedBabysit = withUpdatedBabysitTargetCursor(
+              mergedBabysit,
+              init.cursor,
+              init.activeTargetIds,
+            );
+          }
+        }
         const patch: Record<string, unknown> = {
           [SNOOZE_META_KEY]: {
             ...latestSnooze,
             github: nextGithub,
           } satisfies WorkspaceSnooze,
           ...(manualPr ? { [PR_META_KEY]: manualPr } : {}),
-          ...(babysitInit ? { [BABYSIT_META_KEY]: babysitInit.cursor } : {}),
+          ...(babysitInits && babysitInits.length > 0 && mergedBabysit
+            ? { [BABYSIT_META_KEY]: mergedBabysit }
+            : {}),
         };
         await this.ctx.safeSetMetadata(workspaceId, patch);
-        if (babysitInit) {
-          conflictChecks.push({ workspaceId, ...babysitInit });
+        if (babysitInits) {
+          for (const init of babysitInits) {
+            conflictChecks.push({
+              workspaceId,
+              target: init.target,
+              probe: init.probe,
+              cursor: init.cursor,
+            });
+          }
         }
       }
       baselineUpdatesByWs.clear();
-      babysitInitByWs.clear();
+      babysitInitsByWs.clear();
       manualPrUpdatesByWs.clear();
       errorsByWs.clear();
 
@@ -1839,9 +2028,15 @@ export class GitHubPoller {
 
       const pendingBaselineSameManualPrIds = new Set<string>();
       const pendingBaselineWorkspaceIds = new Set<string>();
-      const babysitTargetByWs = new Map(
-        activeBabysits.map((item) => [item.workspace.id, gitHubTargetIdentity(item.target)]),
-      );
+      const babysitTargetsByWs = new Map<string, Set<string>>();
+      for (const item of activeBabysits) {
+        let ids = babysitTargetsByWs.get(item.workspace.id);
+        if (!ids) {
+          ids = new Set();
+          babysitTargetsByWs.set(item.workspace.id, ids);
+        }
+        ids.add(gitHubTargetIdentity(item.target));
+      }
       for (const entry of activeSnoozes) {
         const target = entry.watch.target;
         const triggers = entry.github.triggers;
@@ -1851,7 +2046,8 @@ export class GitHubPoller {
         if (!entry.watch.baseline) {
           if (this.baselineInFlight.has(entry.workspace.id)) continue;
           const matchesManualPr = snoozeMatchesManualPr(entry.state, target);
-          const matchesBabysit = babysitTargetByWs.get(entry.workspace.id) === gitHubTargetIdentity(target);
+          const matchesBabysit =
+            babysitTargetsByWs.get(entry.workspace.id)?.has(gitHubTargetIdentity(target)) ?? false;
           if (matchesManualPr) pendingBaselineSameManualPrIds.add(entry.workspace.id);
           pendingBaselineWorkspaceIds.add(entry.workspace.id);
           const bucket = getHostBucket(target.host);
@@ -2168,14 +2364,35 @@ export class GitHubPoller {
             if (!probe) continue;
 
             const nowIso = new Date().toISOString();
-            if (!entry.babysitState || probe.state !== "OPEN") {
+            if (probe.state !== "OPEN") {
+              await this.applyStage1BabysitOutcome(entry, probe, nowIso, getBabysitWorkspaceAgents);
+              continue;
+            }
+
+            // If this watched PR doesn't have a babysit cursor yet (for example,
+            // a secondary PR on an already-snoozed multi-PR workspace), seed it
+            // from the snooze watch baseline so any new feedback in this poll is
+            // handled by babysit instead of waking/unsnoozing the workspace.
+            const effectiveBabysitState =
+              entry.babysitState ??
+              (entry.watchBaseline
+                ? {
+                    targetKey: gitHubTargetIdentity(entry.target),
+                    lastReviewAt: entry.watchBaseline.lastReviewAt,
+                    lastCommentAt: entry.watchBaseline.lastCommentAt,
+                    deliveredIds: [],
+                    lastRebaseNotifiedHeadSha: null,
+                  }
+                : null);
+
+            if (!effectiveBabysitState) {
               await this.applyStage1BabysitOutcome(entry, probe, nowIso, getBabysitWorkspaceAgents);
               continue;
             }
 
             const memKey = probeMemoryKey(workspaceId, entry.target);
             const previous = this.babysitProbeMemory.get(memKey);
-            const detailPlan = planBabysitDetailFetch(probe, previous, entry.babysitState);
+            const detailPlan = planBabysitDetailFetch(probe, previous, effectiveBabysitState);
             this.babysitProbeMemory.set(memKey, toProbeMemoryState(probe));
 
             if (detailPlan) {
@@ -2183,7 +2400,7 @@ export class GitHubPoller {
                 workspaceId,
                 targetKey,
                 target: entry.target,
-                babysitState: entry.babysitState,
+                babysitState: effectiveBabysitState,
                 probe,
                 previousMemory: previous,
                 detailOptions: {
@@ -2378,17 +2595,15 @@ export class GitHubPoller {
 
       if (detail.state !== "OPEN") {
         this.babysitProbeMemory.delete(probeMemoryKey(task.workspaceId, task.target));
-        await this.ctx.safeSetMetadata(task.workspaceId, { [BABYSIT_META_KEY]: null });
+        await this.removeBabysitTargetCursor(task.workspaceId, task.target);
         return;
       }
 
       const latestWs = this.ctx.workspaces.get(task.workspaceId);
-      const latestCursor =
-        (latestWs ? readWorkspaceBabysit(latestWs.metadata) : null) ?? task.babysitState;
+      const latestStored = latestWs ? readWorkspaceBabysit(latestWs.metadata) : null;
       const effectiveCursor =
-        latestCursor.targetKey === gitHubTargetIdentity(task.target)
-          ? latestCursor
-          : task.babysitState;
+        getBabysitCursorForTarget(latestStored, gitHubTargetIdentity(task.target)) ??
+        task.babysitState;
 
       const evaluation = evaluateBabysitUpdate({
         target: task.target,

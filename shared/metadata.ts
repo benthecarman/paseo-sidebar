@@ -149,12 +149,17 @@ export interface WorkspacePrSummary {
   stateChangedAt?: string | null;
 }
 
-export interface WorkspaceBabysitState {
-  targetKey: string;
+export interface WorkspaceBabysitTargetState {
   lastReviewAt: string;
   lastCommentAt: string;
   deliveredIds: string[];
   lastRebaseNotifiedHeadSha: string | null;
+}
+
+export interface WorkspaceBabysitState extends WorkspaceBabysitTargetState {
+  targetKey: string;
+  /** Optional per-target cursors when babysitting multiple PRs in one workspace. */
+  targets?: Record<string, WorkspaceBabysitTargetState> | null;
 }
 
 const VALID_WOKE_REASONS = new Set<WokeReason>([
@@ -684,31 +689,66 @@ export function readWorkspacePr(
   return parseWorkspacePrValue(metadata?.[PR_META_KEY]);
 }
 
+function parseBabysitTargetCursorFast(raw: unknown): WorkspaceBabysitTargetState | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const lastRebaseNotifiedHeadSha = nullableString(obj.lastRebaseNotifiedHeadSha);
+  const rawIds = obj.deliveredIds === undefined ? [] : obj.deliveredIds;
+  const idsValid =
+    Array.isArray(rawIds) && rawIds.every((id) => typeof id === "string" && id.length > 0);
+  if (
+    typeof obj.lastReviewAt !== "string" ||
+    typeof obj.lastCommentAt !== "string" ||
+    !idsValid ||
+    lastRebaseNotifiedHeadSha === undefined
+  ) {
+    return null;
+  }
+  return {
+    lastReviewAt: obj.lastReviewAt,
+    lastCommentAt: obj.lastCommentAt,
+    deliveredIds: rawIds as string[],
+    lastRebaseNotifiedHeadSha,
+  };
+}
+
 export function parseWorkspaceBabysitValue(raw: unknown): WorkspaceBabysitState | null {
   const obj = asRecord(raw);
   if (!obj) return null;
   if (babysitParseCache.has(obj)) return babysitParseCache.get(obj) ?? null;
 
   let result: WorkspaceBabysitState | null = null;
-  const lastRebaseNotifiedHeadSha = nullableString(obj.lastRebaseNotifiedHeadSha);
-  const rawIds = obj.deliveredIds === undefined ? [] : obj.deliveredIds;
-  const idsValid =
-    Array.isArray(rawIds) && rawIds.every((id) => typeof id === "string" && id.length > 0);
-  if (
-    typeof obj.targetKey === "string" &&
-    obj.targetKey.length > 0 &&
-    typeof obj.lastReviewAt === "string" &&
-    typeof obj.lastCommentAt === "string" &&
-    idsValid &&
-    lastRebaseNotifiedHeadSha !== undefined
-  ) {
-    result = {
-      targetKey: obj.targetKey,
-      lastReviewAt: obj.lastReviewAt,
-      lastCommentAt: obj.lastCommentAt,
-      deliveredIds: rawIds as string[],
-      lastRebaseNotifiedHeadSha,
-    };
+  const primary = parseBabysitTargetCursorFast(obj);
+  if (typeof obj.targetKey === "string" && obj.targetKey.length > 0 && primary) {
+    let targets: Record<string, WorkspaceBabysitTargetState> | undefined;
+    let targetsValid = true;
+    if (obj.targets !== undefined && obj.targets !== null) {
+      const rawTargets = asRecord(obj.targets);
+      if (!rawTargets) {
+        targetsValid = false;
+      } else {
+        const parsedTargets: Record<string, WorkspaceBabysitTargetState> = {};
+        for (const [key, val] of Object.entries(rawTargets)) {
+          if (!key) continue;
+          const parsed = parseBabysitTargetCursorFast(val);
+          if (!parsed) {
+            targetsValid = false;
+            break;
+          }
+          parsedTargets[key] = parsed;
+        }
+        if (targetsValid && Object.keys(parsedTargets).length > 0) {
+          targets = parsedTargets;
+        }
+      }
+    }
+    if (targetsValid) {
+      result = {
+        targetKey: obj.targetKey,
+        ...primary,
+        ...(targets ? { targets } : {}),
+      };
+    }
   }
   babysitParseCache.set(obj, result);
   return result;
@@ -718,6 +758,108 @@ export function readWorkspaceBabysit(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): WorkspaceBabysitState | null {
   return parseWorkspaceBabysitValue(metadata?.[BABYSIT_META_KEY]);
+}
+
+export function getBabysitCursorForTarget(
+  state: WorkspaceBabysitState | null,
+  targetKey: string,
+): WorkspaceBabysitState | null {
+  if (!state) return null;
+  const fromMap = state.targets?.[targetKey];
+  if (fromMap) {
+    return {
+      targetKey,
+      lastReviewAt: fromMap.lastReviewAt,
+      lastCommentAt: fromMap.lastCommentAt,
+      deliveredIds: fromMap.deliveredIds,
+      lastRebaseNotifiedHeadSha: fromMap.lastRebaseNotifiedHeadSha,
+    };
+  }
+  if (state.targetKey === targetKey) {
+    return {
+      targetKey: state.targetKey,
+      lastReviewAt: state.lastReviewAt,
+      lastCommentAt: state.lastCommentAt,
+      deliveredIds: state.deliveredIds,
+      lastRebaseNotifiedHeadSha: state.lastRebaseNotifiedHeadSha,
+    };
+  }
+  return null;
+}
+
+function toTargetCursorFields(cursor: WorkspaceBabysitTargetState): WorkspaceBabysitTargetState {
+  return {
+    lastReviewAt: cursor.lastReviewAt,
+    lastCommentAt: cursor.lastCommentAt,
+    deliveredIds: [...cursor.deliveredIds],
+    lastRebaseNotifiedHeadSha: cursor.lastRebaseNotifiedHeadSha,
+  };
+}
+
+export function withUpdatedBabysitTargetCursor(
+  existing: WorkspaceBabysitState | null,
+  updated: WorkspaceBabysitState,
+  activeTargetKeys: ReadonlyArray<string>,
+): WorkspaceBabysitState {
+  const orderedKeys =
+    activeTargetKeys.length > 0
+      ? activeTargetKeys
+      : [updated.targetKey];
+
+  if (orderedKeys.length === 1 && orderedKeys[0] === updated.targetKey) {
+    return {
+      targetKey: updated.targetKey,
+      ...toTargetCursorFields(updated),
+    };
+  }
+
+  const nextTargets: Record<string, WorkspaceBabysitTargetState> = {};
+  for (const key of orderedKeys) {
+    if (key === updated.targetKey) {
+      nextTargets[key] = toTargetCursorFields(updated);
+    } else {
+      const prev = getBabysitCursorForTarget(existing, key);
+      if (prev) {
+        nextTargets[key] = toTargetCursorFields(prev);
+      }
+    }
+  }
+  if (!nextTargets[updated.targetKey]) {
+    nextTargets[updated.targetKey] = toTargetCursorFields(updated);
+  }
+
+  const primaryKey =
+    orderedKeys.find((key) => Boolean(nextTargets[key])) ?? updated.targetKey;
+  const primary = nextTargets[primaryKey]!;
+  return {
+    targetKey: primaryKey,
+    ...primary,
+    ...(Object.keys(nextTargets).length > 1 ? { targets: nextTargets } : {}),
+  };
+}
+
+export function withoutBabysitTargetCursor(
+  existing: WorkspaceBabysitState | null,
+  removedTargetKey: string,
+  remainingTargetKeys: ReadonlyArray<string>,
+): WorkspaceBabysitState | null {
+  if (!existing) return null;
+  const nextTargets: Record<string, WorkspaceBabysitTargetState> = {};
+  for (const key of remainingTargetKeys) {
+    if (key === removedTargetKey) continue;
+    const prev = getBabysitCursorForTarget(existing, key);
+    if (prev) {
+      nextTargets[key] = toTargetCursorFields(prev);
+    }
+  }
+  const keys = Object.keys(nextTargets);
+  if (keys.length === 0) return null;
+  const primaryKey = keys[0]!;
+  return {
+    targetKey: primaryKey,
+    ...nextTargets[primaryKey]!,
+    ...(keys.length > 1 ? { targets: nextTargets } : {}),
+  };
 }
 
 export function prSummariesEqual(
