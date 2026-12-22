@@ -13,16 +13,24 @@ import {
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
+  TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
 import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
+import {
+  BABYSIT_REBASE_PLACEHOLDERS_HINT,
+  BABYSIT_REVIEW_PLACEHOLDERS_HINT,
+  buildSampleBabysitRebasePreview,
+  buildSampleBabysitReviewPreview,
+} from "../shared/babysit-template";
 import { normalizeGitHubHost } from "../shared/github-url";
 import { checkGitHubAuthRpc } from "../shared/rpc";
 import {
   sidebarHostSettings,
   sidebarLayoutSettings,
+  type BabysitActiveTurnBehavior,
   type CardDisplaySettings,
 } from "../shared/settings";
 import { resolveSidebarTypography } from "../shared/typography";
@@ -58,6 +66,15 @@ const ARCHIVE_AFTER_DAYS_OPTIONS = [
   { label: "7 days", value: "7" },
   { label: "14 days", value: "14" },
   { label: "30 days", value: "30" },
+] as const;
+
+const BABYSIT_ACTIVE_TURN_OPTIONS: ReadonlyArray<{
+  readonly label: string;
+  readonly value: BabysitActiveTurnBehavior;
+}> = [
+  { label: "Queue (wait for current turn)", value: "queue" },
+  { label: "Steer (send into active turn)", value: "steer" },
+  { label: "Interrupt (stop active turn)", value: "interrupt" },
 ] as const;
 
 const noopSubscribe = () => () => {};
@@ -352,6 +369,13 @@ function ReadySettingsForm({
   const [hostDraft, setHostDraft] = useState(settings.values.githubHost || "github.com");
   const [hostError, setHostError] = useState<string | null>(null);
   const [actorsDraft, setActorsDraft] = useState(() => settings.values.ignoredActors.join(", "));
+  const [reviewTemplateDraft, setReviewTemplateDraft] = useState(
+    settings.values.babysitReviewTemplate,
+  );
+  const [rebaseTemplateDraft, setRebaseTemplateDraft] = useState(
+    settings.values.babysitRebaseTemplate,
+  );
+  const [showBabysitPreview, setShowBabysitPreview] = useState(false);
 
   const configuredHost = settings.values.githubHost.trim() || "github.com";
   const authMutation = useMutation({
@@ -387,6 +411,36 @@ function ReadySettingsForm({
       .filter((s) => s.length > 0);
     savePatch({ ignoredActors: parsed });
   }, [savePatch, actorsDraft]);
+
+  const saveBabysitTemplates = useCallback(() => {
+    savePatch({
+      babysitReviewTemplate: reviewTemplateDraft.trim(),
+      babysitRebaseTemplate: rebaseTemplateDraft.trim(),
+    });
+  }, [savePatch, reviewTemplateDraft, rebaseTemplateDraft]);
+
+  const resetBabysitTemplates = useCallback(() => {
+    setReviewTemplateDraft("");
+    setRebaseTemplateDraft("");
+    savePatch({
+      babysitReviewTemplate: "",
+      babysitRebaseTemplate: "",
+    });
+  }, [savePatch]);
+
+  const reviewPreview = useMemo(
+    () => (showBabysitPreview ? buildSampleBabysitReviewPreview(reviewTemplateDraft) : ""),
+    [showBabysitPreview, reviewTemplateDraft],
+  );
+  const rebasePreview = useMemo(
+    () => (showBabysitPreview ? buildSampleBabysitRebasePreview(rebaseTemplateDraft) : ""),
+    [showBabysitPreview, rebaseTemplateDraft],
+  );
+  const hasCustomBabysitTemplates =
+    reviewTemplateDraft.trim().length > 0 ||
+    rebaseTemplateDraft.trim().length > 0 ||
+    settings.values.babysitReviewTemplate.trim().length > 0 ||
+    settings.values.babysitRebaseTemplate.trim().length > 0;
 
   const { colors } = theme;
   const typography = resolveSidebarTypography(theme.fontSize);
@@ -520,6 +574,172 @@ function ReadySettingsForm({
             disabled={settings.saving}
             onValueChange={(babysitByDefault) => savePatch({ babysitByDefault })}
           />
+          <SettingsSelect
+            label="When agent is busy"
+            hint="How babysit messages are delivered if the workspace's agent is already mid-turn."
+            value={values.babysitActiveTurnBehavior}
+            options={BABYSIT_ACTIVE_TURN_OPTIONS}
+            disabled={settings.saving}
+            onValueChange={(babysitActiveTurnBehavior) =>
+              savePatch({ babysitActiveTurnBehavior })
+            }
+          />
+          <SettingsRow
+            label="Review feedback message"
+            hint={BABYSIT_REVIEW_PLACEHOLDERS_HINT}
+          >
+            <TextInput
+              value={reviewTemplateDraft}
+              onChangeText={setReviewTemplateDraft}
+              editable={!settings.saving}
+              multiline
+              numberOfLines={4}
+              textAlignVertical="top"
+              placeholder={
+                "e.g. Address the PR #{{prNumber}} review comments below, run tests, push fixes, and reply to each thread.\n\n{{feedback}}"
+              }
+              placeholderTextColor={colors.foregroundMuted}
+              style={{
+                width: "100%",
+                minHeight: 88,
+                color: colors.foreground,
+                backgroundColor: colors.surface1,
+                borderColor: colors.border,
+                borderWidth: 1,
+                borderRadius: 6,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                fontSize: typography.inputSize,
+              }}
+            />
+          </SettingsRow>
+          <SettingsRow
+            label="Merge conflict message"
+            hint={BABYSIT_REBASE_PLACEHOLDERS_HINT}
+          >
+            <TextInput
+              value={rebaseTemplateDraft}
+              onChangeText={setRebaseTemplateDraft}
+              editable={!settings.saving}
+              multiline
+              numberOfLines={3}
+              textAlignVertical="top"
+              placeholder="e.g. PR #{{prNumber}} has merge conflicts with {{baseBranch}}. Rebase onto {{baseBranch}}, resolve conflicts, run tests, and push."
+              placeholderTextColor={colors.foregroundMuted}
+              style={{
+                width: "100%",
+                minHeight: 72,
+                color: colors.foreground,
+                backgroundColor: colors.surface1,
+                borderColor: colors.border,
+                borderWidth: 1,
+                borderRadius: 6,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                fontSize: typography.inputSize,
+              }}
+            />
+          </SettingsRow>
+          <SettingsRow
+            label="Message preview"
+            hint="Inspect the exact message babysit will send to the agent."
+          >
+            <View style={{ width: "100%", gap: 8 }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setShowBabysitPreview((prev) => !prev)}
+                style={{
+                  alignSelf: "flex-start",
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 6,
+                  backgroundColor: colors.surface1,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                }}
+              >
+                <Text style={{ color: colors.foreground, fontSize: typography.captionSize }}>
+                  {showBabysitPreview ? "Hide preview" : "Show preview"}
+                </Text>
+              </Pressable>
+              {showBabysitPreview ? (
+                <View style={{ gap: 8 }}>
+                  <View
+                    style={{
+                      backgroundColor: colors.surface1,
+                      borderColor: colors.border,
+                      borderWidth: 1,
+                      borderRadius: 6,
+                      padding: 10,
+                      gap: 4,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: colors.foregroundMuted,
+                        fontSize: typography.captionSize,
+                        fontWeight: "600",
+                      }}
+                    >
+                      Review feedback
+                    </Text>
+                    <Text
+                      style={{
+                        color: colors.foreground,
+                        fontSize: typography.captionSize,
+                        lineHeight: typography.bodyLineHeight,
+                      }}
+                    >
+                      {reviewPreview}
+                    </Text>
+                  </View>
+                  <View
+                    style={{
+                      backgroundColor: colors.surface1,
+                      borderColor: colors.border,
+                      borderWidth: 1,
+                      borderRadius: 6,
+                      padding: 10,
+                      gap: 4,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: colors.foregroundMuted,
+                        fontSize: typography.captionSize,
+                        fontWeight: "600",
+                      }}
+                    >
+                      Merge conflict
+                    </Text>
+                    <Text
+                      style={{
+                        color: colors.foreground,
+                        fontSize: typography.captionSize,
+                        lineHeight: typography.bodyLineHeight,
+                      }}
+                    >
+                      {rebasePreview}
+                    </Text>
+                  </View>
+                </View>
+              ) : null}
+            </View>
+          </SettingsRow>
+          <SettingsAction
+            label="Save babysit messages"
+            actionLabel="Save"
+            disabled={settings.saving}
+            onPress={saveBabysitTemplates}
+          />
+          {hasCustomBabysitTemplates ? (
+            <SettingsAction
+              label="Reset babysit messages to default"
+              actionLabel="Reset"
+              disabled={settings.saving}
+              onPress={resetBabysitTemplates}
+            />
+          ) : null}
         </SettingsCard>
       </SettingsSection>
 

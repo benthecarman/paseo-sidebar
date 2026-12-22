@@ -65,6 +65,8 @@ import type { MonitorRuntimeContext } from "../server/monitor-types";
 import { DEFAULT_HOST_SETTINGS, sidebarHostSettings, sidebarLayoutSettings } from "../shared/settings";
 import {
   evaluateBabysitUpdate,
+  findPrimaryWorkspaceAgent,
+  formatBabysitMessage,
   initBabysitStateFromProbe,
   planBabysitDetailFetch,
   resolveBabysitPrTarget,
@@ -7010,6 +7012,520 @@ describe("PR babysit", () => {
         babysitByDefault: false,
       }),
     ).toBeNull();
+  });
+
+  it("delivers follow-up review replies on older threads, resumes closed agents, ignores already-delivered COMMENTED shells, and keeps snooze across delayed queued turns", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+
+    const target = parseGitHubUrl("https://github.com/org/repo/pull/701")!;
+    const ws = {
+      id: "ws-followups",
+      name: "ws-followups",
+      title: "PR #701",
+      projectId: "proj-1",
+      projectKind: "git" as const,
+      projectRootPath: "/tmp/repo",
+      workspaceDirectory: "/tmp/repo-701",
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      status: "done" as const,
+      statusEnteredAt: "2026-12-10T11:00:00.000Z",
+      lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+      activityAt: "2026-12-10T11:00:00.000Z",
+      githubRuntime: {
+        refreshedAt: "2026-12-10T11:55:00.000Z",
+        pullRequest: {
+          number: 701,
+          url: target.url,
+          title: "Feature 701",
+          state: "OPEN",
+          baseRefName: "main",
+          headRefName: "feat/701",
+          isMerged: false,
+          isDraft: false,
+          mergeable: "MERGEABLE" as const,
+          repoOwner: "org",
+          repoName: "repo",
+        },
+      },
+      metadata: {
+        [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, babysit: true },
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: "2026-12-10T12:00:00.000Z",
+          snoozedUntil: null,
+          github: {
+            target,
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline: null,
+            status: "pending_baseline",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        } satisfies WorkspaceSnooze,
+      } as Record<string, unknown>,
+    };
+
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    let agentStatus: "idle" | "running" | "closed" = "idle";
+    let delayQueueDispatch = false;
+    const sentMessages: Array<{ text: string; options: unknown }> = [];
+    const timelineItems: Array<{ type: string; text: string }> = [];
+    const listAgentFilters: unknown[] = [];
+
+    type Phase = "init" | "comment1" | "self_reply" | "followup_old_thread" | "followup_queued";
+    let phase: Phase = "init";
+
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const query = (JSON.parse(String(init?.body ?? "{}")) as { query?: string }).query ?? "";
+      if (query.includes("d0:")) {
+        const reviewsNodes: Array<Record<string, unknown>> = [];
+        const threadNodes: Array<Record<string, unknown>> = [];
+
+        if (phase !== "init") {
+          // Single inline comment #1 creates an empty COMMENTED review shell.
+          reviewsNodes.push({
+            id: "rev-shell-1",
+            state: "COMMENTED",
+            body: "",
+            submittedAt: "2026-12-10T12:02:00.000Z",
+            url: "https://github.com/org/repo/pull/701#pullrequestreview-1",
+            author: { __typename: "User", login: "reviewer" },
+            comments: {
+              nodes: [
+                {
+                  id: "c-inline-1",
+                  body: "First inline comment.",
+                  createdAt: "2026-12-10T12:02:00.000Z",
+                  url: "https://github.com/org/repo/pull/701#discussion_r1",
+                  path: "src/foo.ts",
+                  line: 12,
+                  originalLine: 12,
+                  author: { __typename: "User", login: "reviewer" },
+                },
+              ],
+            },
+          });
+          threadNodes.push({
+            isResolved: false,
+            path: "src/foo.ts",
+            line: 12,
+            originalLine: 12,
+            comments: {
+              nodes: [
+                {
+                  id: "c-inline-1",
+                  body: "First inline comment.",
+                  createdAt: "2026-12-10T12:02:00.000Z",
+                  url: "https://github.com/org/repo/pull/701#discussion_r1",
+                  author: { __typename: "User", login: "reviewer" },
+                  pullRequestReview: { submittedAt: "2026-12-10T12:02:00.000Z" },
+                },
+              ],
+            },
+          });
+        }
+
+        if (phase === "self_reply" || phase === "followup_old_thread" || phase === "followup_queued") {
+          // Agent replies as selfLogin -> increments reviewsCount, should NOT wake snooze on rev-shell-1!
+          reviewsNodes.push({
+            id: "rev-self-reply",
+            state: "COMMENTED",
+            body: "",
+            submittedAt: "2026-12-10T12:03:00.000Z",
+            url: "https://github.com/org/repo/pull/701#pullrequestreview-2",
+            author: { __typename: "User", login: "alice" },
+            comments: { nodes: [] },
+          });
+        }
+
+        if (phase === "followup_old_thread" || phase === "followup_queued") {
+          // Follow-up reply on an OLD thread NOT present in reviewThreads(last: 25) -> only in reviews[].comments!
+          reviewsNodes.push({
+            id: "rev-followup-2",
+            state: "COMMENTED",
+            body: "",
+            submittedAt: "2026-12-10T12:04:00.000Z",
+            url: "https://github.com/org/repo/pull/701#pullrequestreview-3",
+            author: { __typename: "User", login: "reviewer" },
+            comments: {
+              nodes: [
+                {
+                  id: "c-old-thread-followup",
+                  body: "Follow-up on thread #1 from earlier!",
+                  createdAt: "2026-12-10T12:04:00.000Z",
+                  url: "https://github.com/org/repo/pull/701#discussion_r99",
+                  path: "src/legacy.ts",
+                  line: 5,
+                  originalLine: 5,
+                  author: { __typename: "User", login: "reviewer" },
+                },
+              ],
+            },
+          });
+        }
+
+        if (phase === "followup_queued") {
+          reviewsNodes.push({
+            id: "rev-followup-3",
+            state: "COMMENTED",
+            body: "",
+            submittedAt: "2026-12-10T12:05:00.000Z",
+            url: "https://github.com/org/repo/pull/701#pullrequestreview-4",
+            author: { __typename: "User", login: "reviewer" },
+            comments: {
+              nodes: [
+                {
+                  id: "c-queued-followup",
+                  body: "Third comment while agent is busy.",
+                  createdAt: "2026-12-10T12:05:00.000Z",
+                  url: "https://github.com/org/repo/pull/701#discussion_r100",
+                  path: "src/legacy.ts",
+                  line: 8,
+                  originalLine: 8,
+                  author: { __typename: "User", login: "reviewer" },
+                },
+              ],
+            },
+          });
+        }
+
+        return new Response(
+          JSON.stringify({
+            data: {
+              rateLimit: { remaining: 4990, resetAt: "2026-12-10T13:00:00.000Z" },
+              viewer: { login: "alice" },
+              r0: {
+                d0: {
+                  state: "OPEN",
+                  isDraft: false,
+                  updatedAt:
+                    phase === "followup_queued"
+                      ? "2026-12-10T12:05:00.000Z"
+                      : phase === "followup_old_thread"
+                        ? "2026-12-10T12:04:00.000Z"
+                        : phase === "self_reply"
+                          ? "2026-12-10T12:03:00.000Z"
+                          : "2026-12-10T12:02:00.000Z",
+                  mergedAt: null,
+                  closedAt: null,
+                  headRefOid: "sha-701",
+                  baseRefName: "main",
+                  mergeable: "MERGEABLE",
+                  mergeStateStatus: "CLEAN",
+                  reviewDecision: "pending",
+                  comments: { nodes: [] },
+                  reviews: { nodes: reviewsNodes },
+                  reviewThreads: { nodes: threadNodes },
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      const countsByPhase: Record<Phase, { updatedAt: string; reviews: number; threads: number }> = {
+        init: { updatedAt: "2026-12-10T11:55:00.000Z", reviews: 0, threads: 0 },
+        comment1: { updatedAt: "2026-12-10T12:02:00.000Z", reviews: 1, threads: 1 },
+        self_reply: { updatedAt: "2026-12-10T12:03:00.000Z", reviews: 2, threads: 1 },
+        followup_old_thread: { updatedAt: "2026-12-10T12:04:00.000Z", reviews: 3, threads: 1 },
+        followup_queued: { updatedAt: "2026-12-10T12:05:00.000Z", reviews: 4, threads: 1 },
+      };
+      const c = countsByPhase[phase];
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { remaining: 4995, resetAt: "2026-12-10T13:00:00.000Z" },
+            r0: {
+              t0: {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: c.updatedAt,
+                mergedAt: null,
+                closedAt: null,
+                headRefOid: "sha-701",
+                baseRefName: "main",
+                mergeable: "MERGEABLE",
+                mergeStateStatus: "CLEAN",
+                comments: { totalCount: 0 },
+                reviews: { totalCount: c.reviews },
+                reviewThreads: { totalCount: c.threads },
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch;
+
+    const authStore = new GitHubAuthStore();
+    vi.spyOn(authStore, "resolveAuthDetailed").mockResolvedValue({
+      auth: { host: "github.com", token: "tok", source: "gh" },
+      error: null,
+    });
+
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [ws],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            ws.metadata = { ...ws.metadata, ...patch };
+            workspaceListener?.({ kind: "upsert", workspace: { ...ws } });
+          },
+        }),
+      },
+      agents: {
+        list: async (opts?: { filter?: unknown }) => {
+          listAgentFilters.push(opts?.filter);
+          return {
+            entries: [
+              {
+                agent: {
+                  id: "agent-701",
+                  workspaceId: "ws-followups",
+                  cwd: "/tmp/repo-701",
+                  background: false,
+                  archivedAt: null,
+                  status: agentStatus,
+                  updatedAt: "2026-12-10T11:50:00.000Z",
+                  labels: {},
+                },
+              },
+            ],
+          };
+        },
+        ref: () => ({
+          send: async (text: string, options?: unknown) => {
+            sentMessages.push({ text, options });
+            if (!delayQueueDispatch) {
+              timelineItems.push({ type: "user_message", text });
+              ws.lastUserMessageAt = new Date(Date.now() + 25).toISOString();
+              workspaceListener?.({ kind: "upsert", workspace: { ...ws } });
+            }
+          },
+          timeline: {
+            refetch: async () => ({
+              entries: timelineItems.map((item) => ({ item })),
+            }),
+          },
+        }),
+      },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      authStore,
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      babysitByDefault: false,
+      babysitActiveTurnBehavior: "steer",
+      babysitReviewTemplate: "Handle PR #{{prNumber}} ({{repo}}):\n\n{{feedback}}",
+      pollIntervalSeconds: 60,
+      inactivitySettleDays: 0,
+    });
+
+    try {
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Poll 1: First inline comment (empty COMMENTED review shell) -> delivered with custom template & steer
+      phase = "comment1";
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(1);
+      expect(sentMessages[0]!.options).toEqual({ activeTurnBehavior: "steer" });
+      expect(sentMessages[0]!.text).toContain("Handle PR #701 (org/repo):");
+      expect(sentMessages[0]!.text).toContain("First inline comment.");
+      expect(listAgentFilters[0]).toMatchObject({ workspaceId: "ws-followups" });
+      // Both babysit cursor AND snooze baseline lastReviewAt advanced past rev-shell-1!
+      expect(readWorkspaceBabysit(ws.metadata)?.lastReviewAt).toBe("2026-12-10T12:02:00.000Z");
+      expect(readWorkspaceSnooze(ws.metadata)?.github?.baseline?.lastReviewAt).toBe(
+        "2026-12-10T12:02:00.000Z",
+      );
+
+      // Poll 2: Self reply bumps reviewsCount -> MUST NOT wake/unsnooze on already-delivered rev-shell-1!
+      phase = "self_reply";
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(1);
+      expect(readWorkspaceSnooze(ws.metadata)?.github?.status).toBe("watching");
+
+      // Poll 3: Agent was idle-evicted to `closed` AND follow-up is on an older thread only in reviews[].comments!
+      agentStatus = "closed";
+      phase = "followup_old_thread";
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(2);
+      expect(sentMessages[1]!.text).toContain("Follow-up on thread #1 from earlier!");
+      expect(sentMessages[1]!.text).toContain("`src/legacy.ts:5`");
+      expect(readWorkspaceSnooze(ws.metadata)?.github?.status).toBe("watching");
+
+      // Poll 4: Agent is busy so send() queues and dispatches 45s later (past BABYSIT_PROMPT_GRACE_MS)!
+      agentStatus = "running";
+      delayQueueDispatch = true;
+      phase = "followup_queued";
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(3);
+      expect(sentMessages[2]!.text).toContain("Third comment while agent is busy.");
+      expect(readWorkspaceSnooze(ws.metadata)?.github?.status).toBe("watching");
+
+      // Simulate queued babysit prompt dispatching 45 seconds later (well past 15s grace window)
+      await vi.advanceTimersByTimeAsync(45_000);
+      const delayedDispatchIso = new Date().toISOString();
+      timelineItems.push({ type: "user_message", text: sentMessages[2]!.text });
+      ws.lastUserMessageAt = delayedDispatchIso;
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws } });
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Workspace MUST stay snoozed and update lastBabysitPromptAt so clients agree!
+      const snoozeAfterQueuedDispatch = readWorkspaceSnooze(ws.metadata);
+      expect(snoozeAfterQueuedDispatch?.github?.status).toBe("watching");
+      expect(snoozeAfterQueuedDispatch?.lastBabysitPromptAt).toBe(delayedDispatchIso);
+      expect(isSnoozedWorkspaceResumed(snoozeAfterQueuedDispatch, delayedDispatchIso)).toBe(false);
+
+      // Now simulate a REAL human message -> MUST unsnooze!
+      await vi.advanceTimersByTimeAsync(20_000);
+      const humanMsgIso = new Date().toISOString();
+      timelineItems.push({ type: "user_message", text: "Hey agent, pause and check something else." });
+      ws.lastUserMessageAt = humanMsgIso;
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws } });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(readWorkspaceSnooze(ws.metadata)).toBeNull();
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("supports configurable babysit review/rebase templates, plain instructions, and closed-agent ranking", () => {
+    const pr = parseGitHubUrl("https://github.com/org/repo/pull/42")!;
+    const sampleComment = {
+      id: "c-1",
+      body: "Use a constant here.",
+      createdAt: "2026-12-10T12:05:00.000Z",
+      url: "https://github.com/org/repo/pull/42#discussion_r1",
+      actor: { login: "bob", isBot: false, email: null },
+      path: "src/config.ts",
+      line: 10,
+      isReviewThreadComment: true,
+      isResolved: false,
+    };
+
+    // 1. Plain instruction review template (no {{feedback}}/{{default}}) appends review feedback automatically
+    const plainInstructionMsg = formatBabysitMessage({
+      target: pr,
+      baseRefName: "main",
+      reviews: [],
+      comments: [sampleComment],
+      needsRebase: false,
+      reviewTemplate: "Fix these comments with fixup commits, run tests, and reply with 🤖.",
+    });
+    expect(plainInstructionMsg).toContain(
+      "Fix these comments with fixup commits, run tests, and reply with 🤖.\n\nPR #42 received new review feedback",
+    );
+    expect(plainInstructionMsg).toContain("Use a constant here.");
+
+    // 2. Explicit placeholder review template replaces placeholders verbatim
+    const explicitReviewMsg = formatBabysitMessage({
+      target: pr,
+      baseRefName: "develop",
+      reviews: [],
+      comments: [sampleComment],
+      needsRebase: false,
+      reviewTemplate: "[{{repo}}#{{prNumber}} -> {{baseBranch}}]\n{{feedback}}\nURL: {{prUrl}}",
+    });
+    expect(explicitReviewMsg).toBe(
+      "[org/repo#42 -> develop]\n- **@bob** commented on `src/config.ts:10`:\n  > Use a constant here.\nURL: https://github.com/org/repo/pull/42",
+    );
+
+    // 3. Rebase template with placeholders vs plain instructions
+    const explicitRebaseMsg = formatBabysitMessage({
+      target: pr,
+      baseRefName: "main",
+      reviews: [],
+      comments: [],
+      needsRebase: true,
+      rebaseTemplate: "Rebase PR #{{prNumber}} onto origin/{{baseBranch}} and force-push with lease.",
+    });
+    expect(explicitRebaseMsg).toBe(
+      "Rebase PR #42 onto origin/main and force-push with lease.",
+    );
+
+    const plainRebaseMsg = formatBabysitMessage({
+      target: pr,
+      baseRefName: "main",
+      reviews: [],
+      comments: [],
+      needsRebase: true,
+      rebaseTemplate: "Resolve conflicts cleanly and re-run CI.",
+    });
+    expect(plainRebaseMsg).toBe(
+      "Resolve conflicts cleanly and re-run CI.\n\nPR #42 has merge conflicts with `main` and needs a rebase (https://github.com/org/repo/pull/42).",
+    );
+
+    // 4. Host settings schema defaults & validation for new babysit options
+    const parsedDefaults = sidebarHostSettings.schema.parse({});
+    expect(parsedDefaults.babysitActiveTurnBehavior).toBe("queue");
+    expect(parsedDefaults.babysitReviewTemplate).toBe("");
+    expect(parsedDefaults.babysitRebaseTemplate).toBe("");
+
+    // 5. findPrimaryWorkspaceAgent prefers live root > closed root > subagent, skips initializing/archived
+    const ws = {
+      id: "ws-rank",
+      workspaceDirectory: "/tmp/ws-rank",
+      projectRootPath: "/tmp/ws-rank",
+    } as unknown as Parameters<typeof findPrimaryWorkspaceAgent>[1];
+    const makeEntry = (
+      id: string,
+      status: "idle" | "closed" | "initializing",
+      updatedAt: string,
+      parentId?: string,
+    ) => ({
+      agent: {
+        id,
+        workspaceId: "ws-rank",
+        cwd: "/tmp/ws-rank",
+        background: false,
+        archivedAt: null,
+        status,
+        updatedAt,
+        labels: parentId ? { "paseo.parent-agent-id": parentId } : {},
+      },
+    });
+    type Entries = Parameters<typeof findPrimaryWorkspaceAgent>[0];
+    expect(
+      findPrimaryWorkspaceAgent(
+        [
+          makeEntry("sub-live", "idle", "2026-12-10T12:10:00.000Z", "root-closed"),
+          makeEntry("root-closed", "closed", "2026-12-10T11:00:00.000Z"),
+          makeEntry("root-init", "initializing", "2026-12-10T12:15:00.000Z"),
+        ] as unknown as Entries,
+        ws,
+      )?.id,
+    ).toBe("root-closed");
+    expect(
+      findPrimaryWorkspaceAgent(
+        [
+          makeEntry("root-closed", "closed", "2026-12-10T12:20:00.000Z"),
+          makeEntry("root-live", "idle", "2026-12-10T12:00:00.000Z"),
+        ] as unknown as Entries,
+        ws,
+      )?.id,
+    ).toBe("root-live");
   });
 });
 

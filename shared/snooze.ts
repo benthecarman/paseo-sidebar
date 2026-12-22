@@ -153,7 +153,7 @@ export function isTimerElapsed(snooze: WorkspaceSnooze, nowMs: number): boolean 
   return wakeMs <= nowMs;
 }
 
-export const BABYSIT_PROMPT_GRACE_MS = 5_000;
+export const BABYSIT_PROMPT_GRACE_MS = 15_000;
 
 export function isSnoozedWorkspaceResumed(
   snooze: WorkspaceSnooze | null,

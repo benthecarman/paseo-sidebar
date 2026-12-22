@@ -229,6 +229,15 @@ function snoozeMatchesManualPr(state: WorkspaceSidebarState, target: GitHubTarge
   );
 }
 
+interface PendingBabysitDispatch {
+  readonly agentId: string;
+  readonly text: string;
+  readonly enqueuedAtMs: number;
+}
+
+const MAX_PENDING_BABYSIT_DISPATCHES = 10;
+const PENDING_BABYSIT_DISPATCH_TTL_MS = 2 * 60 * 60_000;
+
 /**
  * Owns all GitHub snooze polling, Stage-1/Stage-2 batching, baseline capture,
  * manual PR polling/runtime-deduplication, and per-host rate-limit backoff.
@@ -242,6 +251,7 @@ export class GitHubPoller {
   private readonly babysitInitInFlight = new Set<string>();
   private readonly babysitDeliverInFlight = new Set<string>();
   private readonly babysitSendGraceUntilMs = new Map<string, number>();
+  private readonly pendingBabysitDispatches = new Map<string, PendingBabysitDispatch[]>();
   private readonly hostNextAllowedAtMs = new Map<string, number>();
 
   private githubPollTimer: TimerHandle | null = null;
@@ -265,12 +275,14 @@ export class GitHubPoller {
 
   clearSnoozeTracking(workspaceId: string): void {
     this.clearProbeMemoryForWorkspace(workspaceId);
+    this.pendingBabysitDispatches.delete(workspaceId);
     this.lastCheckRequestHandled.delete(workspaceId);
   }
 
   clearBabysitTracking(workspaceId: string): void {
     this.babysitProbeMemory.delete(workspaceId);
     this.babysitSendGraceUntilMs.delete(workspaceId);
+    this.pendingBabysitDispatches.delete(workspaceId);
     const prefix = `${workspaceId}:`;
     for (const key of this.babysitProbeMemory.keys()) {
       if (key.startsWith(prefix)) {
@@ -280,6 +292,7 @@ export class GitHubPoller {
   }
 
   isWithinBabysitSendGrace(workspaceId: string, nowMs = Date.now()): boolean {
+    if (this.babysitDeliverInFlight.has(workspaceId)) return true;
     const until = this.babysitSendGraceUntilMs.get(workspaceId);
     if (until === undefined) return false;
     if (until <= nowMs) {
@@ -287,6 +300,117 @@ export class GitHubPoller {
       return false;
     }
     return true;
+  }
+
+  private getLivePendingBabysitDispatches(
+    workspaceId: string,
+    nowMs = Date.now(),
+  ): PendingBabysitDispatch[] {
+    const entries = this.pendingBabysitDispatches.get(workspaceId);
+    if (!entries || entries.length === 0) return [];
+    const live = entries.filter((item) => nowMs - item.enqueuedAtMs <= PENDING_BABYSIT_DISPATCH_TTL_MS);
+    if (live.length === 0) {
+      this.pendingBabysitDispatches.delete(workspaceId);
+    } else if (live.length !== entries.length) {
+      this.pendingBabysitDispatches.set(workspaceId, live);
+    }
+    return live;
+  }
+
+  hasPendingBabysitDispatch(workspaceId: string, nowMs = Date.now()): boolean {
+    return this.getLivePendingBabysitDispatches(workspaceId, nowMs).length > 0;
+  }
+
+  private recordPendingBabysitDispatch(workspaceId: string, agentId: string, text: string): void {
+    const nowMs = Date.now();
+    const live = this.getLivePendingBabysitDispatches(workspaceId, nowMs);
+    live.push({ agentId, text, enqueuedAtMs: nowMs });
+    if (live.length > MAX_PENDING_BABYSIT_DISPATCHES) {
+      live.splice(0, live.length - MAX_PENDING_BABYSIT_DISPATCHES);
+    }
+    this.pendingBabysitDispatches.set(workspaceId, live);
+  }
+
+  consumeOldestPendingBabysitDispatch(workspaceId: string): void {
+    const live = this.getLivePendingBabysitDispatches(workspaceId);
+    if (live.length <= 1) {
+      this.pendingBabysitDispatches.delete(workspaceId);
+    } else {
+      live.shift();
+      this.pendingBabysitDispatches.set(workspaceId, live);
+    }
+  }
+
+  /**
+   * Checks whether a delayed `lastUserMessageAt` jump (e.g. a queued babysit
+   * prompt starting after an earlier turn finished, or a closed agent taking
+   * longer than the immediate grace window to resume) corresponds to a pending
+   * babysit prompt rather than a human reply.
+   */
+  async verifyAndConsumeBabysitDispatch(
+    workspaceId: string,
+    lastUserMessageAt: string,
+  ): Promise<boolean> {
+    const pending = this.getLivePendingBabysitDispatches(workspaceId);
+    if (pending.length === 0) return false;
+
+    const agentIds = Array.from(new Set(pending.map((item) => item.agentId)));
+    for (const agentId of agentIds) {
+      const ref = this.ctx.paseo.agents.ref(agentId);
+      if (typeof ref.timeline?.refetch !== "function") continue;
+      try {
+        const timeline = await ref.timeline.refetch({ direction: "tail", limit: 10 });
+        const raw = timeline as {
+          entries?: ReadonlyArray<{ item?: unknown }>;
+          items?: ReadonlyArray<unknown>;
+        };
+        const items = raw.entries ? raw.entries.map((entry) => entry.item) : (raw.items ?? []);
+        let latestUserText: string | null = null;
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          const item = items[i] as { type?: unknown; text?: unknown } | null | undefined;
+          if (item?.type === "user_message" && typeof item.text === "string") {
+            latestUserText = item.text;
+            break;
+          }
+        }
+        if (latestUserText !== null) {
+          const latestPending = this.getLivePendingBabysitDispatches(workspaceId);
+          const matchIdx = latestPending.findIndex(
+            (entry) => entry.agentId === agentId && entry.text === latestUserText,
+          );
+          if (matchIdx !== -1) {
+            const remaining = latestPending.slice(matchIdx + 1);
+            if (remaining.length === 0) {
+              this.pendingBabysitDispatches.delete(workspaceId);
+            } else {
+              this.pendingBabysitDispatches.set(workspaceId, remaining);
+            }
+            const latestWs = this.ctx.workspaces.get(workspaceId);
+            const latestSnooze = latestWs ? readWorkspaceSnooze(latestWs.metadata) : null;
+            if (latestSnooze) {
+              const prevMs = latestSnooze.lastBabysitPromptAt
+                ? Date.parse(latestSnooze.lastBabysitPromptAt)
+                : 0;
+              const nextMs = Date.parse(lastUserMessageAt);
+              if (Number.isFinite(nextMs) && (!Number.isFinite(prevMs) || nextMs > prevMs)) {
+                await this.ctx.safeSetMetadata(workspaceId, {
+                  [SNOOZE_META_KEY]: {
+                    ...latestSnooze,
+                    lastBabysitPromptAt: lastUserMessageAt,
+                  } satisfies WorkspaceSnooze,
+                });
+              }
+            }
+            return true;
+          }
+        }
+      } catch (error) {
+        logError(`Failed to verify pending babysit prompt for workspace ${workspaceId}`, error);
+      }
+    }
+
+    this.pendingBabysitDispatches.delete(workspaceId);
+    return false;
   }
 
   private clearProbeMemoryForWorkspace(workspaceId: string): void {
@@ -844,13 +968,7 @@ export class GitHubPoller {
       }
     }
 
-    let agentsPromise: Promise<PaseoActiveAgentEntries | null> | null = null;
-    const getActiveAgents = () => {
-      if (!agentsPromise) {
-        agentsPromise = this.fetchActiveAgentsForBabysit();
-      }
-      return agentsPromise;
-    };
+    const getWorkspaceAgents = this.createBabysitAgentsLookup();
 
     for (let idx = 0; idx < fetched.length; idx += 1) {
       if (this.ctx.isDisposed()) return;
@@ -894,7 +1012,7 @@ export class GitHubPoller {
           workspaceId,
           item.target,
           evaluation,
-          getActiveAgents,
+          getWorkspaceAgents,
           { updatedAt: detail.updatedAt, clearCheckRequest: clearRequest && idx === fetched.length - 1 },
         );
         if (delivery === "retry" || delivery === "delivered") {
@@ -1071,13 +1189,7 @@ export class GitHubPoller {
 
     if (byHost.size === 0) return;
 
-    let agentsPromise: Promise<PaseoActiveAgentEntries | null> | null = null;
-    const getActiveAgents = () => {
-      if (!agentsPromise) {
-        agentsPromise = this.fetchActiveAgentsForBabysit();
-      }
-      return agentsPromise;
-    };
+    const getWorkspaceAgents = this.createBabysitAgentsLookup();
 
     try {
       await Promise.all(
@@ -1096,7 +1208,7 @@ export class GitHubPoller {
             if (this.ctx.isDisposed()) return;
             const probe = probeResult.snapshots.get(gitHubTargetKey(entry.target));
             if (!probe) continue;
-            await this.applyStage1BabysitOutcome(entry, probe, nowIso, getActiveAgents);
+            await this.applyStage1BabysitOutcome(entry, probe, nowIso, getWorkspaceAgents);
           }
         }),
       );
@@ -1107,15 +1219,50 @@ export class GitHubPoller {
     }
   }
 
-  private async fetchActiveAgentsForBabysit(): Promise<PaseoActiveAgentEntries | null> {
+  private createBabysitAgentsLookup(): (
+    workspace: PaseoWorkspace,
+  ) => Promise<PaseoActiveAgentEntries | null> {
+    const cache = new Map<string, Promise<PaseoActiveAgentEntries | null>>();
+    return (workspace) => {
+      let pending = cache.get(workspace.id);
+      if (!pending) {
+        pending = this.fetchAgentsForBabysitWorkspace(workspace);
+        cache.set(workspace.id, pending);
+      }
+      return pending;
+    };
+  }
+
+  private async fetchAgentsForBabysitWorkspace(
+    workspace: PaseoWorkspace,
+  ): Promise<PaseoActiveAgentEntries | null> {
     try {
-      const res = await this.ctx.paseo.agents.list({
+      const byWorkspace = await this.ctx.paseo.agents.list({
         scope: "active",
-        filter: { includeArchived: false, includeBackground: false },
+        filter: {
+          workspaceId: workspace.id,
+          includeArchived: false,
+          includeBackground: false,
+        },
       });
-      return res.entries;
+      if (byWorkspace.entries.length > 0) {
+        return byWorkspace.entries;
+      }
+      const cwd = workspace.workspaceDirectory ?? workspace.projectRootPath;
+      if (cwd) {
+        const byCwd = await this.ctx.paseo.agents.list({
+          scope: "active",
+          filter: {
+            cwd,
+            includeArchived: false,
+            includeBackground: false,
+          },
+        });
+        return byCwd.entries;
+      }
+      return byWorkspace.entries;
     } catch (error) {
-      logError("Failed to list active agents for PR babysit", error);
+      logError(`Failed to list active agents for PR babysit (${workspace.id})`, error);
       return null;
     }
   }
@@ -1191,7 +1338,7 @@ export class GitHubPoller {
     workspaceId: string,
     target: GitHubTarget,
     evaluation: ReturnType<typeof evaluateBabysitUpdate>,
-    getActiveAgents: () => Promise<PaseoActiveAgentEntries | null>,
+    getWorkspaceAgents: (workspace: PaseoWorkspace) => Promise<PaseoActiveAgentEntries | null>,
     options?: {
       readonly updatedAt?: string | null;
       readonly clearCheckRequest?: boolean;
@@ -1228,7 +1375,7 @@ export class GitHubPoller {
     if (this.babysitDeliverInFlight.has(workspaceId)) return "retry";
     this.babysitDeliverInFlight.add(workspaceId);
     try {
-      const agents = await getActiveAgents();
+      const agents = await getWorkspaceAgents(latestWorkspace);
       if (this.ctx.isDisposed() || !agents) return "retry";
       const primaryAgent = findPrimaryWorkspaceAgent(agents, latestWorkspace);
       if (!primaryAgent) return "retry";
@@ -1236,6 +1383,7 @@ export class GitHubPoller {
       // Stamp grace window & lastBabysitPromptAt BEFORE sending so neither the
       // daemon nor clients auto-unsnooze the workspace when lastUserMessageAt moves.
       const preSendIso = new Date().toISOString();
+      const activeTurnBehavior = this.ctx.getSettings().babysitActiveTurnBehavior;
       this.babysitSendGraceUntilMs.set(workspaceId, Date.now() + BABYSIT_PROMPT_GRACE_MS);
       if (latestSnooze) {
         await this.ctx.safeSetMetadata(workspaceId, {
@@ -1246,15 +1394,29 @@ export class GitHubPoller {
         });
       }
 
+      const prevPromptAt =
+        this.ctx.workspaces.get(workspaceId)?.lastUserMessageAt ??
+        latestWorkspace.lastUserMessageAt;
       await this.ctx.paseo.agents.ref(primaryAgent.id).send(evaluation.message, {
-        activeTurnBehavior: "queue",
+        activeTurnBehavior,
       });
       if (this.ctx.isDisposed()) return "delivered";
 
       const postSendIso = new Date().toISOString();
       this.babysitSendGraceUntilMs.set(workspaceId, Date.now() + BABYSIT_PROMPT_GRACE_MS);
       const postSendWs = this.ctx.workspaces.get(workspaceId) ?? latestWorkspace;
+      if (postSendWs.lastUserMessageAt === prevPromptAt) {
+        // Queued (or still resuming): lastUserMessageAt will advance later when
+        // Paseo records the user_message on the timeline. Remember this dispatch
+        // so WorkspaceMonitor keeps the snooze when that delayed turn starts.
+        this.recordPendingBabysitDispatch(workspaceId, primaryAgent.id, evaluation.message);
+      }
       const postSendSnooze = readWorkspaceSnooze(postSendWs.metadata) ?? latestSnooze;
+      const effectiveSentIso =
+        postSendWs.lastUserMessageAt &&
+        Date.parse(postSendWs.lastUserMessageAt) > Date.parse(postSendIso)
+          ? postSendWs.lastUserMessageAt
+          : postSendIso;
       const patch: Record<string, unknown> = {
         [BABYSIT_META_KEY]: evaluation.nextState,
       };
@@ -1263,7 +1425,7 @@ export class GitHubPoller {
           postSendSnooze,
           target,
           evaluation.nextState,
-          postSendIso,
+          effectiveSentIso,
           options,
         );
       }
@@ -1281,7 +1443,7 @@ export class GitHubPoller {
     entry: ActiveBabysitEntry,
     probe: TargetProbeSnapshot,
     nowIso: string,
-    getActiveAgents: () => Promise<PaseoActiveAgentEntries | null>,
+    getWorkspaceAgents: (workspace: PaseoWorkspace) => Promise<PaseoActiveAgentEntries | null>,
   ): Promise<void> {
     const workspaceId = entry.workspace.id;
     const memKey = probeMemoryKey(workspaceId, entry.target);
@@ -1318,7 +1480,7 @@ export class GitHubPoller {
         workspaceId,
         entry.target,
         evaluation,
-        getActiveAgents,
+        getWorkspaceAgents,
         { updatedAt: probe.updatedAt },
       );
       // If delivery failed on initial capture (e.g. no active agent yet), still persist the
@@ -1543,13 +1705,7 @@ export class GitHubPoller {
       errorsByWs.clear();
 
       if (conflictChecks.length > 0 && !this.ctx.isDisposed()) {
-        let agentsPromise: Promise<PaseoActiveAgentEntries | null> | null = null;
-        const getActiveAgents = () => {
-          if (!agentsPromise) {
-            agentsPromise = this.fetchActiveAgentsForBabysit();
-          }
-          return agentsPromise;
-        };
+        const getWorkspaceAgents = this.createBabysitAgentsLookup();
         const settings = this.ctx.getSettings();
         for (const item of conflictChecks) {
           if (this.ctx.isDisposed()) return;
@@ -1566,7 +1722,7 @@ export class GitHubPoller {
               item.workspaceId,
               item.target,
               evaluation,
-              getActiveAgents,
+              getWorkspaceAgents,
               { updatedAt: item.probe.updatedAt },
             );
           }
@@ -1770,13 +1926,7 @@ export class GitHubPoller {
 
       if (byHost.size === 0) return;
 
-      let babysitAgentsPromise: Promise<PaseoActiveAgentEntries | null> | null = null;
-      const getBabysitActiveAgents = () => {
-        if (!babysitAgentsPromise) {
-          babysitAgentsPromise = this.fetchActiveAgentsForBabysit();
-        }
-        return babysitAgentsPromise;
-      };
+      const getBabysitWorkspaceAgents = this.createBabysitAgentsLookup();
 
       const nowMs = Date.now();
       let hadTransportError = false;
@@ -2019,7 +2169,7 @@ export class GitHubPoller {
 
             const nowIso = new Date().toISOString();
             if (!entry.babysitState || probe.state !== "OPEN") {
-              await this.applyStage1BabysitOutcome(entry, probe, nowIso, getBabysitActiveAgents);
+              await this.applyStage1BabysitOutcome(entry, probe, nowIso, getBabysitWorkspaceAgents);
               continue;
             }
 
@@ -2047,7 +2197,7 @@ export class GitHubPoller {
                 },
               });
             } else {
-              await this.applyStage1BabysitOutcome(entry, probe, nowIso, getBabysitActiveAgents);
+              await this.applyStage1BabysitOutcome(entry, probe, nowIso, getBabysitWorkspaceAgents);
             }
           }
 
@@ -2062,7 +2212,7 @@ export class GitHubPoller {
               stage2SnoozeTasks,
               stage2BaselineEntries,
               stage2BabysitTasks,
-              getBabysitActiveAgents,
+              getBabysitWorkspaceAgents,
               resolvedWorkspaceIds,
               erroredWorkspaceIds,
             );
@@ -2130,7 +2280,9 @@ export class GitHubPoller {
       readonly options: TargetDetailFetchOptions;
     }>,
     stage2BabysitTasks: ReadonlyArray<Stage2BabysitTask>,
-    getBabysitActiveAgents: () => Promise<PaseoActiveAgentEntries | null>,
+    getBabysitWorkspaceAgents: (
+      workspace: PaseoWorkspace,
+    ) => Promise<PaseoActiveAgentEntries | null>,
     resolvedWorkspaceIds: Set<string>,
     erroredWorkspaceIds?: Set<string>,
   ): Promise<void> {
@@ -2251,7 +2403,7 @@ export class GitHubPoller {
         task.workspaceId,
         task.target,
         evaluation,
-        getBabysitActiveAgents,
+        getBabysitWorkspaceAgents,
         { updatedAt: detail.updatedAt },
       );
       if (delivery === "retry") {

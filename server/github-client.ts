@@ -348,21 +348,35 @@ function buildTargetDetailSelection(
     const commentFields = options.includeBodies
       ? "id body createdAt url author { __typename login }"
       : "id createdAt url author { __typename login }";
-    sections.push(`comments(last: 10) {
+    const limit = options.includeBodies ? 20 : 10;
+    sections.push(`comments(last: ${limit}) {
         nodes { ${commentFields} }
       }`);
   }
   if (includeReviews) {
-    const reviewFields = options.includeBodies
-      ? "id state body submittedAt url author { __typename login }"
-      : "id state submittedAt url author { __typename login }";
-    sections.push(`reviews(last: 10) {
-        nodes { ${reviewFields} }
+    if (options.includeBodies) {
+      sections.push(`reviews(last: 20) {
+        nodes {
+          id state body submittedAt url author { __typename login }
+          comments(last: 20) {
+            nodes { id body createdAt url path line originalLine author { __typename login } }
+          }
+        }
       }`);
+    } else {
+      sections.push(`reviews(last: 15) {
+        nodes {
+          id state submittedAt url author { __typename login }
+          comments(last: 10) {
+            nodes { id createdAt url author { __typename login } }
+          }
+        }
+      }`);
+    }
   }
   if (includeReviewThreads) {
     if (options.includeBodies) {
-      sections.push(`reviewThreads(last: 15) {
+      sections.push(`reviewThreads(last: 25) {
         nodes {
           isResolved
           path
@@ -416,10 +430,12 @@ function parseTargetDetailNode(
   }
 
   const comments: GitHubCommentEvent[] = [];
+  const seenCommentIds = new Set<string>();
   const rawIssueComments =
     (node.comments as { nodes?: Array<Record<string, unknown>> } | undefined)?.nodes ?? [];
   for (const c of rawIssueComments) {
     if (typeof c.id === "string" && typeof c.createdAt === "string") {
+      seenCommentIds.add(c.id);
       comments.push({
         id: c.id,
         createdAt: c.createdAt,
@@ -462,6 +478,7 @@ function parseTargetDetailNode(
             : null;
         const reviewSubmittedAt =
           typeof reviewObj?.submittedAt === "string" ? reviewObj.submittedAt : null;
+        seenCommentIds.add(c.id);
         comments.push({
           id: c.id,
           createdAt: c.createdAt,
@@ -480,16 +497,50 @@ function parseTargetDetailNode(
 
   const rawReviews =
     (node.reviews as { nodes?: Array<Record<string, unknown>> } | undefined)?.nodes ?? [];
-  const reviews: GitHubReviewEvent[] = rawReviews
-    .filter((r) => typeof r.id === "string" && typeof r.submittedAt === "string")
-    .map((r) => ({
-      id: String(r.id),
-      state: String(r.state ?? "COMMENTED").toUpperCase(),
-      submittedAt: String(r.submittedAt),
+  const reviews: GitHubReviewEvent[] = [];
+  for (const r of rawReviews) {
+    if (typeof r.id !== "string" || typeof r.submittedAt !== "string") continue;
+    const reviewState = String(r.state ?? "COMMENTED").toUpperCase();
+    reviews.push({
+      id: r.id,
+      state: reviewState,
+      submittedAt: r.submittedAt,
       url: safeOptionalUrl(r.url),
       actor: parseActor(r.author),
       ...(typeof r.body === "string" ? { body: r.body } : {}),
-    }));
+    });
+
+    // Review threads are ordered by thread creation time in GitHub GraphQL, so
+    // `reviewThreads(last: N)` misses follow-up replies on older threads once a PR
+    // exceeds N threads. Pulling comments from recent submitted reviews catches
+    // follow-up replies on ANY thread regardless of thread age.
+    if (reviewState === "PENDING" || reviewState === "DISMISSED") continue;
+    const reviewComments =
+      (r.comments as { nodes?: Array<Record<string, unknown>> } | undefined)?.nodes ?? [];
+    for (const c of reviewComments) {
+      if (typeof c.id !== "string" || typeof c.createdAt !== "string") continue;
+      if (seenCommentIds.has(c.id)) continue;
+      seenCommentIds.add(c.id);
+      const commentPath = typeof c.path === "string" ? c.path : null;
+      const commentLine =
+        typeof c.line === "number"
+          ? c.line
+          : typeof c.originalLine === "number"
+            ? c.originalLine
+            : null;
+      comments.push({
+        id: c.id,
+        createdAt: c.createdAt,
+        url: safeOptionalUrl(c.url),
+        actor: parseActor(c.author),
+        ...(typeof c.body === "string" ? { body: c.body } : {}),
+        ...(commentPath !== null ? { path: commentPath } : {}),
+        ...(commentLine !== null ? { line: commentLine } : {}),
+        isReviewThreadComment: true,
+        reviewSubmittedAt: r.submittedAt,
+      });
+    }
+  }
 
   const rawCommits =
     (

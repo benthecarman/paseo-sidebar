@@ -1,3 +1,7 @@
+import {
+  renderBabysitRebaseSection,
+  renderBabysitReviewSection,
+} from "../shared/babysit-template";
 import { parseGitHubUrl } from "../shared/github-url";
 import {
   getGitHubSnoozeWatches,
@@ -25,7 +29,7 @@ import { normalizeRuntimePrSummary } from "./pr-sync";
 
 const MAX_DELIVERED_IDS = 50;
 const MAX_COMMENT_BODY_CHARS = 2_000;
-const MAX_TOTAL_MESSAGE_CHARS = 8_000;
+const MAX_TOTAL_MESSAGE_CHARS = 12_000;
 
 function parseMs(iso: string | null | undefined): number {
   if (!iso) return 0;
@@ -208,7 +212,9 @@ export function planBabysitDetailFetch(
   if (commentsChanged || threadsChanged || reviewsChanged || possibleThreadReply) {
     return {
       includeComments: commentsChanged,
-      includeReviews: reviewsChanged,
+      // Fetch recent reviews alongside thread changes too, since review.comments
+      // catches follow-up replies on older threads outside reviewThreads(last: N).
+      includeReviews: reviewsChanged || threadsChanged || possibleThreadReply,
       // Submitting a review can add replies to an existing review thread without
       // changing reviewThreads.totalCount, so fetch threads alongside reviews too.
       includeReviewThreads: threadsChanged || possibleThreadReply || reviewsChanged,
@@ -245,18 +251,30 @@ export function formatBabysitMessage(input: {
   readonly reviews: ReadonlyArray<GitHubReviewEvent>;
   readonly comments: ReadonlyArray<GitHubCommentEvent>;
   readonly needsRebase: boolean;
+  readonly reviewTemplate?: string;
+  readonly rebaseTemplate?: string;
 }): string | null {
-  const { target, baseRefName, reviews, comments, needsRebase } = input;
+  const { target, baseRefName, reviews, comments, needsRebase, reviewTemplate, rebaseTemplate } =
+    input;
   const hasFeedback = reviews.length > 0 || comments.length > 0;
   if (!hasFeedback && !needsRebase) return null;
 
+  const cleanBase = baseRefName ? sanitizeInlineCode(baseRefName) : "";
+  const repo = `${target.owner}/${target.repo}`;
   const parts: string[] = [];
 
   if (needsRebase) {
-    const cleanBase = baseRefName ? sanitizeInlineCode(baseRefName) : "";
     const withBase = cleanBase ? ` with \`${cleanBase}\`` : "";
+    const defaultRebase = `PR #${target.number} has merge conflicts${withBase} and needs a rebase (${target.url}).`;
     parts.push(
-      `PR #${target.number} has merge conflicts${withBase} and needs a rebase (${target.url}).`,
+      renderBabysitRebaseSection(rebaseTemplate, {
+        prNumber: target.number,
+        prUrl: target.url,
+        repo,
+        baseBranch: cleanBase,
+        feedback: "",
+        defaultMessage: defaultRebase,
+      }),
     );
   }
 
@@ -293,7 +311,18 @@ export function formatBabysitMessage(input: {
     }
 
     if (entries.length > 0) {
-      parts.push(`${header}\n\n${entries.join("\n")}`);
+      const feedbackBody = entries.join("\n");
+      const defaultReview = `${header}\n\n${feedbackBody}`;
+      parts.push(
+        renderBabysitReviewSection(reviewTemplate, {
+          prNumber: target.number,
+          prUrl: target.url,
+          repo,
+          baseBranch: cleanBase,
+          feedback: feedbackBody,
+          defaultMessage: defaultReview,
+        }),
+      );
     }
   }
 
@@ -317,7 +346,8 @@ export function evaluateBabysitUpdate(input: {
   readonly probe: TargetProbeSnapshot;
   readonly detail: TargetDetailSnapshot | null;
   readonly selfLogin: string | null;
-  readonly settings: Pick<SidebarHostValues, "ignoreBots" | "ignoreAllBots" | "ignoredActors">;
+  readonly settings: Pick<SidebarHostValues, "ignoreBots" | "ignoreAllBots" | "ignoredActors"> &
+    Partial<Pick<SidebarHostValues, "babysitReviewTemplate" | "babysitRebaseTemplate">>;
 }): BabysitEvaluationResult {
   const { target, babysitState, probe, detail, selfLogin, settings } = input;
   const targetKey = gitHubTargetIdentity(target);
@@ -378,9 +408,27 @@ export function evaluateBabysitUpdate(input: {
       if (!comment.body?.trim()) continue;
 
       nextLastCommentAt = maxIsoTimestamp(nextLastCommentAt, commentEffectiveIso(comment));
+      // Inline comments belong to a parent PullRequestReview (often an empty
+      // COMMENTED review shell). Advance lastReviewAt alongside them so the
+      // snooze watcher does not later wake on that already-delivered shell.
+      if (comment.reviewSubmittedAt) {
+        nextLastReviewAt = maxIsoTimestamp(nextLastReviewAt, comment.reviewSubmittedAt);
+      }
       deliveredSet.add(comment.id);
       nextDeliveredIds.push(comment.id);
       freshComments.push(comment);
+    }
+
+    if (freshComments.length > 0) {
+      const deliveredCommentCeilingMs = parseMs(nextLastCommentAt);
+      for (const review of sortedReviews) {
+        if (review.state !== "COMMENTED" || review.body?.trim()) continue;
+        if (isActorIgnored(review.actor, filterOpts)) continue;
+        const submittedMs = parseMs(review.submittedAt);
+        if (submittedMs > reviewFloorMs && submittedMs <= deliveredCommentCeilingMs) {
+          nextLastReviewAt = maxIsoTimestamp(nextLastReviewAt, review.submittedAt);
+        }
+      }
     }
   }
 
@@ -409,6 +457,8 @@ export function evaluateBabysitUpdate(input: {
     reviews: freshReviews,
     comments: freshComments,
     needsRebase: hasRebaseNeeded,
+    reviewTemplate: settings.babysitReviewTemplate,
+    rebaseTemplate: settings.babysitRebaseTemplate,
   });
 
   const boundedDeliveredIds =
@@ -435,7 +485,9 @@ export function evaluateBabysitUpdate(input: {
 
 /**
  * Selects the primary active root agent belonging to a workspace so babysit can
- * feed review feedback / rebase notices directly into its thread.
+ * feed review feedback / rebase notices directly into its thread. Includes
+ * idle-evicted (`closed`) agents since Paseo transparently resumes them on send,
+ * preferring live root agents over closed root agents over subagents.
  */
 export function findPrimaryWorkspaceAgent(
   entries: PaseoActiveAgentEntries,
@@ -446,13 +498,21 @@ export function findPrimaryWorkspaceAgent(
     .map((entry) => entry.agent)
     .filter((agent) => {
       if (agent.background || agent.archivedAt != null) return false;
-      if (agent.status === "closed" || agent.status === "initializing") return false;
+      if (agent.status === "initializing") return false;
       const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
       return agentWsId ? agentWsId === workspace.id : agent.cwd === cwd;
     })
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    .sort((a, b) => {
+      const aIsRoot = a.labels?.["paseo.parent-agent-id"] ? 1 : 0;
+      const bIsRoot = b.labels?.["paseo.parent-agent-id"] ? 1 : 0;
+      if (aIsRoot !== bIsRoot) return aIsRoot - bIsRoot;
+      const aClosed = a.status === "closed" ? 1 : 0;
+      const bClosed = b.status === "closed" ? 1 : 0;
+      if (aClosed !== bClosed) return aClosed - bClosed;
+      return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+    });
 
-  return matching.find((agent) => !agent.labels?.["paseo.parent-agent-id"]) ?? matching[0] ?? null;
+  return matching[0] ?? null;
 }
 
 export function isPrTargetUrl(url: string | null | undefined): boolean {

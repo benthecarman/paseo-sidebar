@@ -66,6 +66,9 @@ export const sidebarLayoutSettings = defineSettings({
 });
 export type SidebarLayoutValues = z.infer<typeof sidebarLayoutSettings.schema>;
 
+export const BabysitActiveTurnBehaviorSchema = z.enum(["queue", "steer", "interrupt"]);
+export type BabysitActiveTurnBehavior = z.infer<typeof BabysitActiveTurnBehaviorSchema>;
+
 export const sidebarHostSettings = defineSettings({
   id: "sidebar-host",
   scope: "host",
@@ -93,6 +96,9 @@ export const sidebarHostSettings = defineSettings({
     archiveSettledAfterDays: z.number().int().min(0).max(365).default(0),
     archiveSettledUnchanged: z.boolean().default(false),
     babysitByDefault: z.boolean().default(false),
+    babysitActiveTurnBehavior: BabysitActiveTurnBehaviorSchema.default("queue"),
+    babysitReviewTemplate: z.string().max(4000).default(""),
+    babysitRebaseTemplate: z.string().max(4000).default(""),
   }),
 });
 export type SidebarHostValues = z.infer<typeof sidebarHostSettings.schema>;
@@ -120,6 +126,9 @@ export const DEFAULT_HOST_SETTINGS: SidebarHostValues = {
   archiveSettledAfterDays: 0,
   archiveSettledUnchanged: false,
   babysitByDefault: false,
+  babysitActiveTurnBehavior: "queue",
+  babysitReviewTemplate: "",
+  babysitRebaseTemplate: "",
 };
 
 export const DEFAULT_LAYOUT_SETTINGS: SidebarLayoutValues = {

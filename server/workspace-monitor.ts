@@ -92,6 +92,7 @@ export class WorkspaceMonitor {
   private readonly unsettleInFlight = new Set<string>();
   private readonly resumeStateInFlight = new Set<string>();
   private readonly unsnoozeInFlight = new Set<string>();
+  private readonly babysitResumeCheckInFlight = new Set<string>();
   private readonly locallySettledIds = new Set<string>();
   /**
    * Values this monitor wrote that the workspace store may not reflect yet,
@@ -402,12 +403,16 @@ export class WorkspaceMonitor {
         Number.isFinite(nextPromptMs) &&
         nextPromptMs > 0 &&
         nextPromptMs <= babysitPromptMs + BABYSIT_PROMPT_GRACE_MS);
-    const promptAdvancedWhileSnoozed =
-      previousSnooze !== null &&
-      !promptWithinBabysitGrace &&
+    const promptMovedForward =
       Number.isFinite(nextPromptMs) &&
       nextPromptMs > 0 &&
       nextPromptMs > (Number.isFinite(prevPromptMs) ? prevPromptMs : 0);
+    const promptAdvancedWhileSnoozed =
+      previousSnooze !== null && !promptWithinBabysitGrace && promptMovedForward;
+
+    if (snooze && promptWithinBabysitGrace && promptMovedForward) {
+      this.githubPoller.consumeOldestPendingBabysitDispatch(workspace.id);
+    }
 
     let snoozeHandledPrFastPath = false;
     let snoozeBaselinePending = false;
@@ -416,7 +421,11 @@ export class WorkspaceMonitor {
       !promptWithinBabysitGrace &&
       (isSnoozedWorkspaceResumed(snooze, workspace.lastUserMessageAt) || promptAdvancedWhileSnoozed)
     ) {
-      void this.clearSnoozeOnResume(workspace.id);
+      if (workspace.lastUserMessageAt && this.githubPoller.hasPendingBabysitDispatch(workspace.id)) {
+        void this.handleSnoozePromptOrBabysitDispatch(workspace.id, workspace.lastUserMessageAt);
+      } else {
+        void this.clearSnoozeOnResume(workspace.id);
+      }
     } else if (!snooze || !snooze.github) {
       this.githubPoller.clearSnoozeTracking(workspace.id);
     } else if (
@@ -762,6 +771,30 @@ export class WorkspaceMonitor {
     if (!snooze?.github) return null;
     const watches = getGitHubSnoozeWatches(snooze.github);
     return watches.length > 1 ? watches.map((watch) => watch.target) : null;
+  }
+
+  private async handleSnoozePromptOrBabysitDispatch(
+    workspaceId: string,
+    lastUserMessageAt: string,
+  ): Promise<void> {
+    if (
+      this.disposed ||
+      this.unsnoozeInFlight.has(workspaceId) ||
+      this.babysitResumeCheckInFlight.has(workspaceId)
+    ) {
+      return;
+    }
+    this.babysitResumeCheckInFlight.add(workspaceId);
+    try {
+      const matchedBabysit = await this.githubPoller.verifyAndConsumeBabysitDispatch(
+        workspaceId,
+        lastUserMessageAt,
+      );
+      if (matchedBabysit || this.disposed) return;
+    } finally {
+      this.babysitResumeCheckInFlight.delete(workspaceId);
+    }
+    await this.clearSnoozeOnResume(workspaceId);
   }
 
   private async clearSnoozeOnResume(workspaceId: string): Promise<void> {
