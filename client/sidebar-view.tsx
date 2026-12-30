@@ -9,8 +9,17 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import {
+  type ComponentRef,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import {
   DEFAULT_SIDEBAR_STATE,
   SNOOZE_META_KEY,
@@ -61,11 +70,12 @@ import {
   unsettleWorkspace,
   wakeWorkspace,
 } from "./workspace-actions";
+import { SidebarHoverTracker } from "./hover-tracker";
 import { WorkspaceMenuModal } from "./workspace-menu-modal";
 import { optimisticMetadata } from "../shared/optimistic-metadata";
 import { overlayWorkspaceSnapshot, useOptimisticMetadataVersion, useOverlaidWorkspace } from "./optimistic-workspace";
 import { WorkspaceRow, type WorkspaceRowCallbacks } from "./workspace-row";
-import { webHoverProps, type MenuAnchorPoint } from "./web";
+import { getWebHoverEnvironment, webHoverProps, type MenuAnchorPoint } from "./web";
 
 declare function setTimeout(handler: () => void, timeoutMs: number): unknown;
 declare function clearTimeout(handle: unknown): void;
@@ -176,6 +186,12 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     readonly anchor: MenuAnchorPoint | null;
   } | null>(null);
   const [linkTargetRef, setLinkTargetRef] = useState<WorkspaceRef | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const sidebarContainerRef = useRef<ComponentRef<typeof View>>(null);
+  const hoverTrackerRef = useRef<SidebarHoverTracker | null>(null);
+  if (hoverTrackerRef.current === null) {
+    hoverTrackerRef.current = new SidebarHoverTracker(setHoveredKey);
+  }
 
   // Re-run the query when local metadata writes start, land, or roll back.
   const optimisticVersion = useOptimisticMetadataVersion();
@@ -376,6 +392,9 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
         void runAction(() => unhideWorkspace(actionDepsRef.current.paseo, ref, state));
       },
       onOpenMenu: (ref, section, anchor) => setMenuTarget({ ref, section, anchor }),
+      onRowNode: (key, node) => {
+        hoverTrackerRef.current?.registerRowNode(key, node);
+      },
     }),
     [runAction],
   );
@@ -387,6 +406,35 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   );
   const activeWorkspace = view.active.workspace;
   const activeKey = activeWorkspace?.key ?? null;
+  const hasOpenModal = snoozeTarget !== null || menuTarget !== null || linkTargetRef !== null;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || view.layout.compact) {
+      hoverTrackerRef.current?.clearHover();
+      return;
+    }
+    const tracker = hoverTrackerRef.current;
+    const container = sidebarContainerRef.current;
+    if (!tracker || !container) return;
+    const { win, doc } = getWebHoverEnvironment();
+    return tracker.attach(container, win, doc);
+  }, [view.layout.compact]);
+
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web") return;
+    hoverTrackerRef.current?.syncAfterLayout(view.layout.compact || hasOpenModal);
+  }, [
+    groups,
+    optimisticVersion,
+    layoutValues.collapsedShelves,
+    triageShelves,
+    settledLimit,
+    activeRenderLimit,
+    stableCardDisplay,
+    activeKey,
+    view.layout.compact,
+    hasOpenModal,
+  ]);
 
   const activeActionRef = activeKey
     ? (buckets.action.find((ref) => ref.key === activeKey) ?? null)
@@ -431,6 +479,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       reference={ref}
       section={section}
       isSelected={activeKey === ref.key}
+      isHovered={hoveredKey === ref.key}
       compact={view.layout.compact}
       theme={stableTheme}
       hostLabel={showHostLabels ? (hostLabelsById.get(ref.hostId) ?? null) : null}
@@ -443,7 +492,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   );
 
   return (
-    <View style={{ flex: 1 }}>
+    <View ref={sidebarContainerRef} style={{ flex: 1 }}>
       {/* Targeted lightweight background observers (active workspace, 1 timer, title errors) */}
       {soonestTimeSnoozeRef ? (
         <SnoozeWakeScheduler reference={soonestTimeSnoozeRef} nowMs={nowMs} onWake={setNowMs} />
