@@ -33,6 +33,7 @@ import { shouldRecedeWorkspace, type SidebarSection } from "../shared/sections";
 import { DEFAULT_CARD_DISPLAY, type CardDisplaySettings } from "../shared/settings";
 import { resolveSidebarTypography, type SidebarTypography } from "../shared/typography";
 import { DEFAULT_WORKING_EXIT_HOLD_MS } from "../shared/working-hold";
+import { hasWorkspaceProject, noProjectFolderIcon } from "./no-project-icon";
 import { useOverlaidWorkspace } from "./optimistic-workspace";
 import { RelativeAgeText, SnoozeBadgeText, WorkingDurationText } from "./time-labels";
 import {
@@ -362,6 +363,11 @@ const HAS_NATIVE_PROJECT_ICON = typeof ProjectIcon === "function";
 const MemoProjectIcon = HAS_NATIVE_PROJECT_ICON ? memo(ProjectIcon) : null;
 const dimmedIconStyle: ViewStyle = { opacity: 0.45, flexShrink: 0 };
 const solidIconStyle: ViewStyle = { flexShrink: 0 };
+const noProjectIconSlotStyle: ViewStyle = {
+  alignItems: "center",
+  justifyContent: "center",
+  flexShrink: 0,
+};
 
 export const WorkspaceRow = memo(function WorkspaceRow({
   reference,
@@ -521,6 +527,19 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   const renderProjectIcon = (variant: "row" | "slim", dimWhenSlim: boolean) => {
     const dim = dimWhenSlim && !isSelected && !hovered;
     const size = variant === "row" ? typography.rowIconSize : typography.slimIconSize;
+    if (!hasWorkspaceProject(row.project)) {
+      return (
+        <View
+          style={[
+            noProjectIconSlotStyle,
+            { width: size, height: size },
+            dim ? dimmedIconStyle : null,
+          ]}
+        >
+          <Icon icon={noProjectFolderIcon(compact)} size={size} color={colors.foregroundMuted} />
+        </View>
+      );
+    }
     const displayName = row.projectDisplayName || row.title;
     if (MemoProjectIcon) {
       return (

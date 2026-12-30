@@ -17,7 +17,7 @@ export type AutoArchiveReason = "pr_merged" | "inactivity" | "unchanged";
 export interface AutoArchiveWorkspaceInput {
   readonly id: string;
   readonly status: WorkspaceIndicator;
-  readonly projectKind: "directory" | "git" | "non_git";
+  readonly projectKind: "directory" | "git" | "non_git" | null;
   readonly workspaceKind: "directory" | "worktree" | "checkout" | "local_checkout";
   readonly workspaceDirectory: string | null;
   readonly projectRootPath: string | null;

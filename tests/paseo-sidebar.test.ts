@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
-import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import { findSvgIconProblem, type PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   isDarkSurface,
   LIGHT_ROW_HOVER_BG,
@@ -150,6 +150,13 @@ import {
   type HoverTargetElement,
   type HoverWindowLike,
 } from "../client/hover-tracker";
+import {
+  hasWorkspaceProject,
+  NO_PROJECT_FOLDER_ICON_COMPACT,
+  NO_PROJECT_FOLDER_ICON_POINTER,
+  NO_PROJECT_FOLDER_SEGMENTS,
+  noProjectFolderIcon,
+} from "../client/no-project-icon";
 
 function makeWorkspace(
   id: string,
@@ -10034,5 +10041,39 @@ describe("Sidebar hover tracking across layout shifts", () => {
     expect(tracker.getHoveredKey()).toBe("host:ws1");
 
     detach();
+  });
+});
+
+describe("No-project workspace icon", () => {
+  it("detects workspaces with and without a project ref", () => {
+    expect(
+      hasWorkspaceProject({ kind: "project", hostId: "host-1", id: "proj-1", key: "host-1:proj-1" }),
+    ).toBe(true);
+    expect(hasWorkspaceProject(null)).toBe(false);
+    expect(hasWorkspaceProject(undefined)).toBe(false);
+    expect(
+      hasWorkspaceProject({ kind: "project", hostId: "host-1", id: "", key: "host-1:" }),
+    ).toBe(false);
+    expect(
+      hasWorkspaceProject({ kind: "project", hostId: "host-1", id: "   ", key: "host-1:   " }),
+    ).toBe(false);
+  });
+
+  it("provides valid Paseo dashed-folder SVGs for pointer and compact layouts", () => {
+    expect(noProjectFolderIcon(false)).toBe(NO_PROJECT_FOLDER_ICON_POINTER);
+    expect(noProjectFolderIcon(true)).toBe(NO_PROJECT_FOLDER_ICON_COMPACT);
+
+    for (const [icon, expectedStrokeWidth] of [
+      [NO_PROJECT_FOLDER_ICON_POINTER, "1.5"],
+      [NO_PROJECT_FOLDER_ICON_COMPACT, "1.75"],
+    ] as const) {
+      expect(findSvgIconProblem(icon.svg)).toBeNull();
+      expect(icon.svg).toContain('viewBox="0 0 24 24"');
+      expect(icon.svg).toContain('stroke="currentColor"');
+      expect(icon.svg).toContain(`stroke-width="${expectedStrokeWidth}"`);
+      for (const segment of NO_PROJECT_FOLDER_SEGMENTS) {
+        expect(icon.svg).toContain(`d="${segment}"`);
+      }
+    }
   });
 });

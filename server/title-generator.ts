@@ -324,8 +324,13 @@ export function sanitizeGeneratedTitle(raw: string): string | null {
 
 const MAX_PASEO_JSON_BYTES = 64 * 1024;
 
-async function readRepoTitleInstructions(cwd: string, projectRootPath: string): Promise<string[]> {
-  const dirs = cwd === projectRootPath ? [cwd] : [cwd, projectRootPath];
+async function readRepoTitleInstructions(
+  cwd: string | null,
+  projectRootPath: string | null,
+): Promise<string[]> {
+  const dirs = [cwd, projectRootPath].filter(
+    (dir, index, list): dir is string => Boolean(dir) && list.indexOf(dir) === index,
+  );
   for (const baseDir of dirs) {
     try {
       const realBase = await realpath(baseDir);
