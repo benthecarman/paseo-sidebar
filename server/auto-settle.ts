@@ -18,6 +18,7 @@ export interface AutoSettleWorkspaceInput {
   readonly status: WorkspaceIndicator;
   readonly background?: boolean;
   readonly archivingAt?: string | null;
+  readonly pinned?: boolean;
   readonly createdAt?: string | null;
   readonly lastPromptAt?: string | null;
   readonly statusEnteredAt?: string | null;
@@ -42,7 +43,7 @@ function isAutoSettleEligibleWorkspace(
   workspace: AutoSettleWorkspaceInput,
   state: WorkspaceSidebarState,
 ): boolean {
-  if (workspace.background || workspace.archivingAt != null) return false;
+  if (workspace.background || workspace.archivingAt != null || workspace.pinned) return false;
   if (state.settled || state.hidden || state.autoSettleDisabled) return false;
   return (
     workspace.status !== "running" &&

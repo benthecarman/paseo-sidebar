@@ -1162,6 +1162,9 @@ export class WorkspaceMonitor {
     isPinned: boolean,
     extraPatch?: Record<string, unknown>,
   ): Promise<boolean> {
+    if (reason !== "manual" && (isPinned || Boolean(this.workspaces.get(workspaceId)?.pinnedAt))) {
+      return false;
+    }
     if (isPinned) {
       try {
         await this.paseo.workspaces.ref(workspaceId).setPinned(false);
