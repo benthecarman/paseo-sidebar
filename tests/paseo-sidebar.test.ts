@@ -8600,9 +8600,9 @@ describe("Sidebar hover tracking across layout shifts", () => {
     const row3HitTarget = row3.appendChild(new FakeElement());
     const shelfHeader = env.sidebar.appendChild(new FakeElement());
 
-    tracker.registerRowNode("host:ws1", row1, true);
-    tracker.registerRowNode("host:ws2", row2, true);
-    tracker.registerRowNode("host:ws3", row3, true);
+    tracker.registerRowNode("host:ws1", row1);
+    tracker.registerRowNode("host:ws2", row2);
+    tracker.registerRowNode("host:ws3", row3);
 
     // Move pointer onto row 1's settle button and click without moving again
     env.win.dispatch("pointermove", {
@@ -8621,12 +8621,11 @@ describe("Sidebar hover tracking across layout shifts", () => {
 
     // Row 1 settles and moves to Settled shelf; row 2 slides into (220, 110)
     const row1InSettled = env.sidebar.appendChild(new FakeElement());
-    tracker.registerRowNode("host:ws1", row1InSettled, true);
-    tracker.registerRowNode("host:ws1", row1, false);
+    tracker.registerRowNode("host:ws1", row1InSettled);
     env.sidebar.removeChild(row1);
     env.setHitAtPoint((x, y) => (x === 220 && y === 110 ? row2HitTarget : null));
 
-    tracker.syncAtPointer();
+    tracker.syncAfterLayout(false);
     expect(tracker.getHoveredKey()).toBe("host:ws2");
 
     // Click settle on row 2 without moving pointer -> row 3 slides into (220, 110)
@@ -8636,19 +8635,17 @@ describe("Sidebar hover tracking across layout shifts", () => {
       clientY: 110,
       target: row2HitTarget,
     });
-    tracker.registerRowNode("host:ws2", row2, false);
     env.sidebar.removeChild(row2);
     env.setHitAtPoint((x, y) => (x === 220 && y === 110 ? row3HitTarget : null));
 
-    tracker.syncAtPointer();
+    tracker.syncAfterLayout(false);
     expect(tracker.getHoveredKey()).toBe("host:ws3");
 
     // Settle the last row -> shelf header now occupies (220, 110) -> hover clears cleanly
-    tracker.registerRowNode("host:ws3", row3, false);
     env.sidebar.removeChild(row3);
     env.setHitAtPoint((x, y) => (x === 220 && y === 110 ? shelfHeader : null));
 
-    tracker.syncAtPointer();
+    tracker.syncAfterLayout(false);
     expect(tracker.getHoveredKey()).toBeNull();
     expect(history).toEqual(["host:ws1", "host:ws2", "host:ws3", null]);
 
@@ -8661,7 +8658,7 @@ describe("Sidebar hover tracking across layout shifts", () => {
     const detach = tracker.attach(env.sidebar, env.win, env.doc);
 
     const row1 = env.sidebar.appendChild(new FakeElement());
-    tracker.registerRowNode("host:ws1", row1, true);
+    tracker.registerRowNode("host:ws1", row1);
     env.setHitAtPoint(() => row1);
 
     // Pointer moves outside sidebar into editor -> hover clears and layout sync skips elementFromPoint
@@ -8672,7 +8669,7 @@ describe("Sidebar hover tracking across layout shifts", () => {
       target: env.editor,
     });
     expect(tracker.getHoveredKey()).toBeNull();
-    tracker.syncAtPointer();
+    tracker.syncAfterLayout(false);
     expect(env.elementFromPoint).not.toHaveBeenCalled();
 
     // Pointer enters row 1, then leaves the window directly from sidebar (relatedTarget === null)
@@ -8690,7 +8687,12 @@ describe("Sidebar hover tracking across layout shifts", () => {
     expect(env.elementFromPoint).not.toHaveBeenCalled();
 
     // Touch input clears pointer and never leaves sticky hover
-    tracker.handleRowHoverChange("host:ws1", true, { x: 120, y: 80 });
+    env.win.dispatch("pointermove", {
+      pointerType: "mouse",
+      clientX: 120,
+      clientY: 80,
+      target: row1,
+    });
     expect(tracker.getHoveredKey()).toBe("host:ws1");
     env.win.dispatch("pointerdown", {
       pointerType: "touch",
@@ -8725,8 +8727,8 @@ describe("Sidebar hover tracking across layout shifts", () => {
 
     const row1 = env.sidebar.appendChild(new FakeElement());
     const row2 = env.sidebar.appendChild(new FakeElement());
-    tracker.registerRowNode("host:ws1", row1, true);
-    tracker.registerRowNode("host:ws2", row2, true);
+    tracker.registerRowNode("host:ws1", row1);
+    tracker.registerRowNode("host:ws2", row2);
 
     env.win.dispatch("pointermove", {
       pointerType: "mouse",
@@ -8745,8 +8747,9 @@ describe("Sidebar hover tracking across layout shifts", () => {
     expect(tracker.getHoveredKey()).toBe("host:ws2");
     expect(env.elementFromPoint).toHaveBeenCalledTimes(1);
 
-    // Modal opens over sidebar and pointer moves to a button at (180, 260) inside the modal
-    tracker.clearHover();
+    // Modal opens over sidebar -> pauses hover even while tracking live pointer over modal
+    tracker.syncAfterLayout(true);
+    expect(tracker.getHoveredKey()).toBeNull();
     env.win.dispatch("pointermove", {
       pointerType: "mouse",
       clientX: 180,
@@ -8755,9 +8758,12 @@ describe("Sidebar hover tracking across layout shifts", () => {
     });
     expect(tracker.getHoveredKey()).toBeNull();
 
-    // Modal closes -> forced sync checks (180, 260), not the stale pre-modal (150, 120)
+    // Modal closes (portal unmounts on next frame) -> rAF backup hits row1 at live (180, 260)
+    env.setHitAtPoint((x, y) => (x === 180 && y === 260 ? env.modal : null));
+    tracker.syncAfterLayout(false);
+    expect(tracker.getHoveredKey()).toBeNull();
     env.setHitAtPoint((x, y) => (x === 180 && y === 260 ? row1 : null));
-    tracker.syncAtPointer({ force: true });
+    env.win.flushRaf();
     expect(tracker.getHoveredKey()).toBe("host:ws1");
 
     detach();

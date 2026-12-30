@@ -172,8 +172,7 @@ export interface WorkspaceRowCallbacks {
   readonly onUnsettle: (ref: WorkspaceRef, state: WorkspaceSidebarState) => void;
   readonly onUnhide: (ref: WorkspaceRef, state: WorkspaceSidebarState) => void;
   readonly onOpenMenu: (ref: WorkspaceRef, section: SidebarSection, anchor: MenuAnchorPoint | null) => void;
-  readonly onHoverChange?: (key: string, hovered: boolean, point: MenuAnchorPoint | null) => void;
-  readonly onRowNodeChange?: (key: string, node: unknown, mounted: boolean) => void;
+  readonly onRowNode?: (key: string, node: unknown) => void;
 }
 
 const IS_WEB = Platform.OS === "web";
@@ -390,7 +389,6 @@ export const WorkspaceRow = memo(function WorkspaceRow({
 }) {
   const row = useOverlaidWorkspace(reference, selectRowData);
   const hovered = IS_WEB && !compact && isHovered;
-  const rowNodeRef = useRef<unknown>(null);
 
   const { colors } = theme;
   const styles = getRowThemeStyles(theme);
@@ -441,30 +439,12 @@ export const WorkspaceRow = memo(function WorkspaceRow({
 
   const setRowNode = useCallback(
     (node: unknown) => {
-      if (rowNodeRef.current === node) return;
-      if (rowNodeRef.current !== null) {
-        callbacks.onRowNodeChange?.(reference.key, rowNodeRef.current, false);
-      }
-      rowNodeRef.current = node;
-      if (node !== null) {
-        callbacks.onRowNodeChange?.(reference.key, node, true);
-      }
+      if (node) callbacks.onRowNode?.(reference.key, node);
     },
     [callbacks, reference.key],
   );
 
-  const webProps = useMemo(
-    () =>
-      webRowContainerProps({
-        onHoverChange: (nextHovered, point) => {
-          if (!compact) {
-            callbacks.onHoverChange?.(reference.key, nextHovered, point);
-          }
-        },
-        onContextMenu: (anchor) => handleOpenMenu(anchor),
-      }),
-    [callbacks, compact, reference.key, handleOpenMenu],
-  );
+  const webProps = useMemo(() => webRowContainerProps(handleOpenMenu), [handleOpenMenu]);
 
   if (!row || !state) return null;
 

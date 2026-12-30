@@ -39,7 +39,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-export function isHoverTargetElement(value: unknown): value is HoverTargetElement {
+function isHoverTargetElement(value: unknown): value is HoverTargetElement {
   return (
     isObject(value) &&
     typeof value.addEventListener === "function" &&
@@ -55,25 +55,21 @@ function isNodeInside(
   if (typeof container.contains === "function") {
     return container.contains(node);
   }
-  let current: HoverNodeLike | null | undefined = node;
-  while (current) {
-    if (current === container) return true;
-    current = current.parentElement ?? current.parentNode ?? null;
+  for (let cur: HoverNodeLike | null | undefined = node; cur; cur = cur.parentElement ?? cur.parentNode) {
+    if (cur === container) return true;
   }
   return false;
 }
 
-export function findRowKeyFromNode(
+function findRowKeyFromNode(
   start: HoverNodeLike | null | undefined,
   rowNodes: WeakMap<object, string>,
-  stopAt?: object | null,
+  stopAt: object | null,
 ): string | null {
-  let current: HoverNodeLike | null | undefined = start;
-  while (current) {
-    const key = rowNodes.get(current);
+  for (let cur: HoverNodeLike | null | undefined = start; cur; cur = cur.parentElement ?? cur.parentNode) {
+    const key = rowNodes.get(cur);
     if (key !== undefined) return key;
-    if (stopAt && current === stopAt) return null;
-    current = current.parentElement ?? current.parentNode ?? null;
+    if (stopAt && cur === stopAt) return null;
   }
   return null;
 }
@@ -87,8 +83,8 @@ function extractClientPoint(event: PointerEventLike | null | undefined): Pointer
 }
 
 /**
- * Tracks the hovered sidebar row across DOM layout shifts (e.g., settling a workspace so the
- * next row slides up under a stationary cursor) and scroll events on web/Electron.
+ * Tracks the hovered sidebar row across DOM layout shifts (e.g. settling a workspace so the
+ * next row slides under a stationary cursor), scrolls, and modal transitions on web/Electron.
  */
 export class SidebarHoverTracker {
   private readonly rowNodes = new WeakMap<object, string>();
@@ -99,6 +95,7 @@ export class SidebarHoverTracker {
   private pointer: PointerPoint | null = null;
   private pointerInsideSidebar = false;
   private hoveredKey: string | null = null;
+  private paused = false;
   private pendingRaf: number | null = null;
   private pendingRafForce = false;
 
@@ -110,30 +107,29 @@ export class SidebarHoverTracker {
     return this.hoveredKey;
   }
 
-  registerRowNode(key: string, node: unknown, mounted: boolean): void {
-    if (!isObject(node)) return;
-    if (mounted) {
+  registerRowNode(key: string, node: unknown): void {
+    if (isObject(node)) {
       this.rowNodes.set(node, key);
-    } else if (this.rowNodes.get(node) === key) {
-      this.rowNodes.delete(node);
-    }
-  }
-
-  handleRowHoverChange(key: string, hovered: boolean, point: PointerPoint | null): void {
-    if (hovered) {
-      this.pointerInsideSidebar = true;
-      if (point) {
-        this.pointer = point;
-      }
-      this.setHoveredKey(key);
-    } else if (this.hoveredKey === key) {
-      this.setHoveredKey(null);
     }
   }
 
   clearHover(): void {
     this.cancelScheduledSync();
     this.setHoveredKey(null);
+  }
+
+  syncAfterLayout(paused: boolean): void {
+    if (paused) {
+      this.paused = true;
+      this.clearHover();
+      return;
+    }
+    const wasPaused = this.paused;
+    this.paused = false;
+    this.syncAtPointer({ force: wasPaused });
+    if (wasPaused && !this.pointerInsideSidebar) {
+      this.scheduleSyncAtPointer({ force: true });
+    }
   }
 
   attach(
@@ -153,7 +149,7 @@ export class SidebarHoverTracker {
     const moveEvent = hasPointerEvents ? "pointermove" : "mousemove";
     const downEvent = hasPointerEvents ? "pointerdown" : "mousedown";
 
-    const onPointerMove = (rawEvent: unknown) => {
+    const onPointer = (rawEvent: unknown) => {
       const event = rawEvent as PointerEventLike | null | undefined;
       if (event?.pointerType === "touch") {
         this.resetPointerAndHover();
@@ -166,33 +162,14 @@ export class SidebarHoverTracker {
       const target = event?.target ?? null;
       const inside = isNodeInside(target, this.container);
       this.pointerInsideSidebar = inside;
-      if (inside) {
-        this.setHoveredKey(findRowKeyFromNode(target, this.rowNodes, this.container));
-      } else {
+      if (this.paused || !inside) {
         this.setHoveredKey(null);
+      } else {
+        this.setHoveredKey(findRowKeyFromNode(target, this.rowNodes, this.container));
       }
     };
 
-    const onPointerDown = (rawEvent: unknown) => {
-      const event = rawEvent as PointerEventLike | null | undefined;
-      if (event?.pointerType === "touch") {
-        this.resetPointerAndHover();
-        return;
-      }
-      const point = extractClientPoint(event);
-      if (point) {
-        this.pointer = point;
-      }
-      this.pointerInsideSidebar = isNodeInside(event?.target ?? null, this.container);
-    };
-
-    const onWindowBlur = () => {
-      this.resetPointerAndHover();
-    };
-
-    const onDocumentLeave = () => {
-      this.resetPointerAndHover();
-    };
+    const onReset = () => this.resetPointerAndHover();
 
     const onContainerLeave = (rawEvent: unknown) => {
       const event = rawEvent as PointerEventLike | null | undefined;
@@ -204,18 +181,18 @@ export class SidebarHoverTracker {
     };
 
     const onContainerScroll = () => {
-      if (this.pointer && this.pointerInsideSidebar) {
+      if (!this.paused && this.pointer && this.pointerInsideSidebar) {
         this.scheduleSyncAtPointer();
       }
     };
 
-    win?.addEventListener(moveEvent, onPointerMove, { capture: true, passive: true });
-    win?.addEventListener(downEvent, onPointerDown, { capture: true, passive: true });
-    win?.addEventListener("blur", onWindowBlur);
+    win?.addEventListener(moveEvent, onPointer, { capture: true, passive: true });
+    win?.addEventListener(downEvent, onPointer, { capture: true, passive: true });
+    win?.addEventListener("blur", onReset);
 
     const docEl = doc?.documentElement;
     if (isHoverTargetElement(docEl)) {
-      docEl.addEventListener("mouseleave", onDocumentLeave);
+      docEl.addEventListener("mouseleave", onReset);
     }
 
     container.addEventListener("mouseleave", onContainerLeave);
@@ -223,11 +200,11 @@ export class SidebarHoverTracker {
 
     return () => {
       this.cancelScheduledSync();
-      win?.removeEventListener(moveEvent, onPointerMove, { capture: true });
-      win?.removeEventListener(downEvent, onPointerDown, { capture: true });
-      win?.removeEventListener("blur", onWindowBlur);
+      win?.removeEventListener(moveEvent, onPointer, { capture: true });
+      win?.removeEventListener(downEvent, onPointer, { capture: true });
+      win?.removeEventListener("blur", onReset);
       if (isHoverTargetElement(docEl)) {
-        docEl.removeEventListener("mouseleave", onDocumentLeave);
+        docEl.removeEventListener("mouseleave", onReset);
       }
       container.removeEventListener("mouseleave", onContainerLeave);
       container.removeEventListener("scroll", onContainerScroll, { capture: true });
@@ -235,6 +212,7 @@ export class SidebarHoverTracker {
         this.container = null;
         this.win = null;
         this.doc = null;
+        this.pointer = null;
         this.pointerInsideSidebar = false;
       }
     };
@@ -242,7 +220,12 @@ export class SidebarHoverTracker {
 
   syncAtPointer(options?: { readonly force?: boolean }): void {
     const force = options?.force ?? false;
-    if (!this.pointer || !this.container || typeof this.doc?.elementFromPoint !== "function") {
+    if (
+      this.paused ||
+      !this.pointer ||
+      !this.container ||
+      typeof this.doc?.elementFromPoint !== "function"
+    ) {
       return;
     }
     if (!force && !this.pointerInsideSidebar && this.hoveredKey === null) {
@@ -252,30 +235,25 @@ export class SidebarHoverTracker {
     const hit = this.doc.elementFromPoint(this.pointer.x, this.pointer.y);
     const inside = isNodeInside(hit, this.container);
     this.pointerInsideSidebar = inside;
-    if (!inside) {
-      this.setHoveredKey(null);
-      return;
-    }
-    this.setHoveredKey(findRowKeyFromNode(hit, this.rowNodes, this.container));
+    this.setHoveredKey(inside ? findRowKeyFromNode(hit, this.rowNodes, this.container) : null);
   }
 
-  scheduleSyncAtPointer(options?: { readonly force?: boolean }): void {
-    const force = options?.force ?? false;
-    if (force) {
+  private scheduleSyncAtPointer(options?: { readonly force?: boolean }): void {
+    if (options?.force) {
       this.pendingRafForce = true;
     }
     if (this.pendingRaf !== null) return;
     if (typeof this.win?.requestAnimationFrame !== "function") {
-      const shouldForce = this.pendingRafForce;
+      const force = this.pendingRafForce;
       this.pendingRafForce = false;
-      this.syncAtPointer({ force: shouldForce });
+      this.syncAtPointer({ force });
       return;
     }
     this.pendingRaf = this.win.requestAnimationFrame(() => {
-      const shouldForce = this.pendingRafForce;
+      const force = this.pendingRafForce;
       this.pendingRaf = null;
       this.pendingRafForce = false;
-      this.syncAtPointer({ force: shouldForce });
+      this.syncAtPointer({ force });
     });
   }
 

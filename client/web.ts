@@ -62,22 +62,18 @@ export function getWebHoverEnvironment(): {
 }
 
 /**
- * Web/Electron-only mouse hover & right-click context menu handlers for a row container <View>.
+ * Web/Electron-only right-click context menu handler for a row container <View>.
  * Returns empty props on iOS/Android so native platforms stay clean.
  */
-export function webRowContainerProps(handlers: {
-  readonly onHoverChange: (hovered: boolean, point: MenuAnchorPoint | null) => void;
-  readonly onContextMenu: (anchor: MenuAnchorPoint | null) => void;
-}): Record<string, unknown> {
+export function webRowContainerProps(
+  onContextMenu: (anchor: MenuAnchorPoint | null) => void,
+): Record<string, unknown> {
   if (Platform.OS !== "web") return {};
   return {
-    onMouseEnter: (event?: WebMouseEventLike) =>
-      handlers.onHoverChange(true, extractMousePoint(event)),
-    onMouseLeave: () => handlers.onHoverChange(false, null),
     onContextMenu: (event: WebMouseEventLike) => {
       event.preventDefault();
       event.stopPropagation();
-      handlers.onContextMenu(extractMousePoint(event));
+      onContextMenu(extractMousePoint(event));
     },
   };
 }

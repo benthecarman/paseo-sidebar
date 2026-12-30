@@ -392,11 +392,8 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
         void runAction(() => unhideWorkspace(actionDepsRef.current.paseo, ref, state));
       },
       onOpenMenu: (ref, section, anchor) => setMenuTarget({ ref, section, anchor }),
-      onHoverChange: (key, hovered, point) => {
-        hoverTrackerRef.current?.handleRowHoverChange(key, hovered, point);
-      },
-      onRowNodeChange: (key, node, mounted) => {
-        hoverTrackerRef.current?.registerRowNode(key, node, mounted);
+      onRowNode: (key, node) => {
+        hoverTrackerRef.current?.registerRowNode(key, node);
       },
     }),
     [runAction],
@@ -410,7 +407,6 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const activeWorkspace = view.active.workspace;
   const activeKey = activeWorkspace?.key ?? null;
   const hasOpenModal = snoozeTarget !== null || menuTarget !== null || linkTargetRef !== null;
-  const prevHasOpenModalRef = useRef(hasOpenModal);
 
   useEffect(() => {
     if (Platform.OS !== "web" || view.layout.compact) {
@@ -425,21 +421,11 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   }, [view.layout.compact]);
 
   useLayoutEffect(() => {
-    const modalJustClosed = prevHasOpenModalRef.current && !hasOpenModal;
-    prevHasOpenModalRef.current = hasOpenModal;
     if (Platform.OS !== "web") return;
-    const tracker = hoverTrackerRef.current;
-    if (!tracker) return;
-    if (view.layout.compact || hasOpenModal) {
-      tracker.clearHover();
-      return;
-    }
-    tracker.syncAtPointer({ force: modalJustClosed });
-    if (modalJustClosed) {
-      tracker.scheduleSyncAtPointer({ force: true });
-    }
+    hoverTrackerRef.current?.syncAfterLayout(view.layout.compact || hasOpenModal);
   }, [
     groups,
+    optimisticVersion,
     layoutValues.collapsedShelves,
     triageShelves,
     settledLimit,
