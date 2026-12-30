@@ -2,8 +2,8 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { type ComponentRef, useCallback, useEffect, useRef, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
-import { parseGitHubUrl } from "../shared/github-url";
-import type { GitHubTarget } from "../shared/metadata";
+import { parseGitHubUrls } from "../shared/github-url";
+import { dedupeGitHubTargets, gitHubTargetIdentity, type GitHubTarget } from "../shared/metadata";
 import { resolveSidebarTypography } from "../shared/typography";
 
 export function LinkGitHubModal({
@@ -11,6 +11,7 @@ export function LinkGitHubModal({
   onOpenChange,
   workspaceTitle,
   currentTarget,
+  currentTargets,
   theme,
   onSave,
 }: {
@@ -18,20 +19,32 @@ export function LinkGitHubModal({
   readonly onOpenChange: (open: boolean) => void;
   readonly workspaceTitle: string;
   readonly currentTarget: GitHubTarget | null;
+  readonly currentTargets?: ReadonlyArray<GitHubTarget> | null;
   readonly theme: PluginTheme;
-  readonly onSave: (target: GitHubTarget | null) => Promise<void>;
+  readonly onSave: (
+    target: GitHubTarget | null,
+    targets?: ReadonlyArray<GitHubTarget> | null,
+  ) => Promise<void>;
 }) {
-  const [urlText, setUrlText] = useState(currentTarget?.url ?? "");
+  const existingTargets =
+    currentTargets && currentTargets.length > 0
+      ? dedupeGitHubTargets(currentTargets)
+      : currentTarget
+        ? [currentTarget]
+        : [];
+  const existingText = existingTargets.map((t) => t.url).join(" ");
+  const existingSig = existingTargets.map(gitHubTargetIdentity).join("|");
+  const [urlText, setUrlText] = useState(existingText);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
 
   useEffect(() => {
     if (open) {
-      setUrlText(currentTarget?.url ?? "");
+      setUrlText(existingText);
       setError(null);
     }
-  }, [open, currentTarget?.url]);
+  }, [open, existingSig]);
 
   useEffect(() => {
     if (!open) return;
@@ -62,22 +75,22 @@ export function LinkGitHubModal({
     if (!trimmed) {
       setSaving(true);
       try {
-        await onSave(null);
+        await onSave(null, null);
         onOpenChange(false);
       } finally {
         setSaving(false);
       }
       return;
     }
-    const parsed = parseGitHubUrl(trimmed);
-    if (!parsed) {
-      setError("Enter a valid GitHub PR or issue URL (e.g. https://github.com/owner/repo/pull/123).");
+    const { targets: parsed, invalid } = parseGitHubUrls(trimmed);
+    if (invalid.length > 0 || parsed.length === 0) {
+      setError("Enter valid GitHub PR or issue URL(s) (e.g. https://github.com/owner/repo/pull/123).");
       return;
     }
     setError(null);
     setSaving(true);
     try {
-      await onSave(parsed);
+      await onSave(parsed[0]!, parsed.length > 1 ? parsed : null);
       onOpenChange(false);
     } finally {
       setSaving(false);
@@ -87,7 +100,7 @@ export function LinkGitHubModal({
   const handleClear = useCallback(async () => {
     setSaving(true);
     try {
-      await onSave(null);
+      await onSave(null, null);
       onOpenChange(false);
     } finally {
       setSaving(false);
@@ -108,7 +121,7 @@ export function LinkGitHubModal({
               lineHeight: typography.bodyLineHeight + 1,
             }}
           >
-            Paste a GitHub pull request or issue URL to override auto-detection for this workspace.
+            Paste one or more GitHub pull request or issue URLs (space or comma separated) to override auto-detection for this workspace.
           </Text>
           <TextInput
             ref={inputRef}
@@ -142,7 +155,7 @@ export function LinkGitHubModal({
             <Text style={{ color: colors.statusDanger, fontSize: typography.bodySize }}>{error}</Text>
           ) : null}
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-            {currentTarget ? (
+            {existingTargets.length > 0 ? (
               <Pressable
                 accessibilityRole="button"
                 disabled={saving}

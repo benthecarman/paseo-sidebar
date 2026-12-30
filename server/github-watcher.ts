@@ -149,18 +149,26 @@ export function analyzeProbeDelta(
   triggers: GitHubTriggers,
 ): ProbeDeltaPlan {
   const isIssue = probe.target.kind === "issue";
+  const isMergedPr = !isIssue && baseline.prState === "MERGED";
 
   if (!previous) {
     const stateChanged = probe.state !== baseline.prState;
-    const headChanged = !isIssue && triggers.commits && probe.headSha !== baseline.headSha;
+    const headChanged =
+      !isIssue &&
+      !isMergedPr &&
+      triggers.commits &&
+      probe.headSha !== null &&
+      probe.headSha !== baseline.headSha;
     const updatedChanged = Boolean(
       probe.updatedAt && baseline.updatedAt && probe.updatedAt !== baseline.updatedAt,
     );
-    const checksChanged = !isIssue && triggers.checks && probe.checksState !== baseline.checksState;
+    const checksChanged =
+      !isIssue && !isMergedPr && triggers.checks && probe.checksState !== baseline.checksState;
 
-    const needComments = triggers.comments && updatedChanged;
-    const needReviews = !isIssue && triggers.reviews && updatedChanged;
-    const needReviewThreads = !isIssue && triggers.comments && updatedChanged;
+    const needComments = triggers.comments && updatedChanged && probe.commentsCount > 0;
+    const needReviews = !isIssue && triggers.reviews && updatedChanged && probe.reviewsCount > 0;
+    const needReviewThreads =
+      !isIssue && triggers.comments && updatedChanged && probe.reviewThreadsCount > 0;
     const needCommits = headChanged;
 
     if (needComments || needReviews || needReviewThreads || needCommits || stateChanged) {
@@ -183,8 +191,14 @@ export function analyzeProbeDelta(
   const threadsChanged =
     !isIssue && triggers.comments && probe.reviewThreadsCount !== previous.reviewThreadsCount;
   const reviewsChanged = !isIssue && triggers.reviews && probe.reviewsCount !== previous.reviewsCount;
-  const commitsChanged = !isIssue && triggers.commits && probe.headSha !== previous.headSha;
-  const checksChanged = !isIssue && triggers.checks && probe.checksState !== previous.checksState;
+  const commitsChanged =
+    !isIssue &&
+    !isMergedPr &&
+    triggers.commits &&
+    probe.headSha !== null &&
+    probe.headSha !== previous.headSha;
+  const checksChanged =
+    !isIssue && !isMergedPr && triggers.checks && probe.checksState !== previous.checksState;
   const updatedChanged = probe.updatedAt !== previous.updatedAt;
   // The head is probed whenever comments are watched, even if the commits
   // trigger is off, so a push can be told apart from a thread reply.
@@ -195,11 +209,13 @@ export function analyzeProbeDelta(
     probe.headSha !== previous.headSha;
 
   // Replies inside an existing PR review thread bump `updatedAt` without changing
-  // `reviewThreads.totalCount`, so fetch only `reviewThreads` when comments are watched.
-  // A push also bumps `updatedAt`; skip the (large) thread fetch when the head moved.
+  // `reviewThreads.totalCount`, so fetch only `reviewThreads` when comments are watched
+  // and at least one thread actually exists. A push also bumps `updatedAt`; skip the
+  // (large) thread fetch when the head moved.
   const possibleThreadReply =
     !isIssue &&
     triggers.comments &&
+    probe.reviewThreadsCount > 0 &&
     updatedChanged &&
     !commentsChanged &&
     !threadsChanged &&
@@ -208,9 +224,9 @@ export function analyzeProbeDelta(
     !headMoved &&
     !stateChanged;
 
-  const includeComments = commentsChanged;
-  const includeReviews = reviewsChanged;
-  const includeReviewThreads = threadsChanged || possibleThreadReply;
+  const includeComments = commentsChanged && probe.commentsCount > 0;
+  const includeReviews = reviewsChanged && probe.reviewsCount > 0;
+  const includeReviewThreads = (threadsChanged || possibleThreadReply) && probe.reviewThreadsCount > 0;
   const includeCommits = commitsChanged;
 
   if (

@@ -100,6 +100,9 @@ export function resolveBabysitPrTargets(
   if (prWatches.length === 0) return [];
 
   const effectivePr = currentPr ?? normalizeRuntimePrSummary(workspace.githubRuntime?.pullRequest);
+  const effectivePrTarget = effectivePr?.url ? parseGitHubUrl(effectivePr.url) : null;
+  const effectivePrId =
+    effectivePrTarget?.kind === "pr" ? gitHubTargetIdentity(effectivePrTarget) : null;
   const workspacePrimaryTarget = resolveEffectiveGitHubTarget(state, effectivePr);
   const workspacePrimaryId =
     workspacePrimaryTarget?.kind === "pr" ? gitHubTargetIdentity(workspacePrimaryTarget) : null;
@@ -108,10 +111,13 @@ export function resolveBabysitPrTargets(
     if (watch.baseline && watch.baseline.prState !== "OPEN") {
       return false;
     }
+    const matchesEffectivePr =
+      effectivePr !== null &&
+      (effectivePrId !== null
+        ? gitHubTargetIdentity(watch.target) === effectivePrId
+        : effectivePr.url === watch.target.url && effectivePr.number === watch.target.number);
     if (
-      effectivePr &&
-      effectivePr.url === watch.target.url &&
-      effectivePr.number === watch.target.number &&
+      matchesEffectivePr &&
       (effectivePr.isMerged || effectivePr.state === "MERGED" || effectivePr.state === "CLOSED")
     ) {
       return false;
@@ -211,11 +217,12 @@ export function planBabysitDetailFetch(
     const floorMs = Math.min(parseMs(babysitState.lastReviewAt), parseMs(babysitState.lastCommentAt));
     const updatedMs = parseMs(probe.updatedAt);
     if (updatedMs > floorMs) {
-      return {
-        includeComments: true,
-        includeReviews: true,
-        includeReviewThreads: true,
-      };
+      const includeComments = probe.commentsCount > 0;
+      const includeReviews = probe.reviewsCount > 0;
+      const includeReviewThreads = probe.reviewThreadsCount > 0;
+      if (includeComments || includeReviews || includeReviewThreads) {
+        return { includeComments, includeReviews, includeReviewThreads };
+      }
     }
     return null;
   }
@@ -228,6 +235,7 @@ export function planBabysitDetailFetch(
     probe.headSha !== null && previous.headSha !== null && probe.headSha !== previous.headSha;
 
   const possibleThreadReply =
+    probe.reviewThreadsCount > 0 &&
     updatedChanged &&
     !commentsChanged &&
     !threadsChanged &&
@@ -236,15 +244,18 @@ export function planBabysitDetailFetch(
     probe.state === previous.state;
 
   if (commentsChanged || threadsChanged || reviewsChanged || possibleThreadReply) {
-    return {
-      includeComments: commentsChanged,
-      // Fetch recent reviews alongside thread changes too, since review.comments
-      // catches follow-up replies on older threads outside reviewThreads(last: N).
-      includeReviews: reviewsChanged || threadsChanged || possibleThreadReply,
-      // Submitting a review can add replies to an existing review thread without
-      // changing reviewThreads.totalCount, so fetch threads alongside reviews too.
-      includeReviewThreads: threadsChanged || possibleThreadReply || reviewsChanged,
-    };
+    const includeComments = commentsChanged && probe.commentsCount > 0;
+    // Fetch recent reviews alongside thread changes too, since review.comments
+    // catches follow-up replies on older threads outside reviewThreads(last: N).
+    const includeReviews =
+      (reviewsChanged || threadsChanged || possibleThreadReply) && probe.reviewsCount > 0;
+    // Submitting a review can add replies to an existing review thread without
+    // changing reviewThreads.totalCount, so fetch threads alongside reviews too.
+    const includeReviewThreads =
+      (threadsChanged || possibleThreadReply || reviewsChanged) && probe.reviewThreadsCount > 0;
+    if (includeComments || includeReviews || includeReviewThreads) {
+      return { includeComments, includeReviews, includeReviewThreads };
+    }
   }
 
   return null;
@@ -405,6 +416,7 @@ export function evaluateBabysitUpdate(input: {
     const sortedReviews = [...detail.reviews].sort(
       (a, b) => parseMs(a.submittedAt) - parseMs(b.submittedAt),
     );
+    let earliestBareApprovalMs: number | null = null;
     for (const review of sortedReviews) {
       if (review.state === "PENDING" || review.state === "DISMISSED") continue;
       const submittedMs = parseMs(review.submittedAt);
@@ -414,7 +426,12 @@ export function evaluateBabysitUpdate(input: {
       const hasBody = Boolean(review.body?.trim());
       // Skip bare approvals (no body) and empty COMMENTED review shells (inline
       // thread comments are processed individually below).
-      if (review.state === "APPROVED" && !hasBody) continue;
+      if (review.state === "APPROVED" && !hasBody) {
+        if (earliestBareApprovalMs === null || submittedMs < earliestBareApprovalMs) {
+          earliestBareApprovalMs = submittedMs;
+        }
+        continue;
+      }
       if (review.state === "COMMENTED" && !hasBody) continue;
 
       nextLastReviewAt = maxIsoTimestamp(nextLastReviewAt, review.submittedAt);
@@ -426,18 +443,36 @@ export function evaluateBabysitUpdate(input: {
     const sortedComments = [...detail.comments].sort(
       (a, b) => commentEffectiveMs(a) - commentEffectiveMs(b),
     );
+    let sawResolvedComment = false;
     for (const comment of sortedComments) {
       const effectiveMs = commentEffectiveMs(comment);
       if (effectiveMs <= commentFloorMs || deliveredSet.has(comment.id)) continue;
       if (isActorIgnored(comment.actor, filterOpts)) continue;
-      if (comment.isReviewThreadComment && comment.isResolved === true) continue;
+      if (comment.isReviewThreadComment && comment.isResolved === true) {
+        // Advance cursors past resolved review threads without prompting so the
+        // snooze watcher does not wake the workspace on already-resolved threads.
+        sawResolvedComment = true;
+        nextLastCommentAt = maxIsoTimestamp(nextLastCommentAt, commentEffectiveIso(comment));
+        if (
+          comment.reviewSubmittedAt &&
+          (earliestBareApprovalMs === null ||
+            parseMs(comment.reviewSubmittedAt) < earliestBareApprovalMs)
+        ) {
+          nextLastReviewAt = maxIsoTimestamp(nextLastReviewAt, comment.reviewSubmittedAt);
+        }
+        continue;
+      }
       if (!comment.body?.trim()) continue;
 
       nextLastCommentAt = maxIsoTimestamp(nextLastCommentAt, commentEffectiveIso(comment));
       // Inline comments belong to a parent PullRequestReview (often an empty
       // COMMENTED review shell). Advance lastReviewAt alongside them so the
       // snooze watcher does not later wake on that already-delivered shell.
-      if (comment.reviewSubmittedAt) {
+      if (
+        comment.reviewSubmittedAt &&
+        (earliestBareApprovalMs === null ||
+          parseMs(comment.reviewSubmittedAt) < earliestBareApprovalMs)
+      ) {
         nextLastReviewAt = maxIsoTimestamp(nextLastReviewAt, comment.reviewSubmittedAt);
       }
       deliveredSet.add(comment.id);
@@ -445,13 +480,17 @@ export function evaluateBabysitUpdate(input: {
       freshComments.push(comment);
     }
 
-    if (freshComments.length > 0) {
+    if (freshComments.length > 0 || sawResolvedComment) {
       const deliveredCommentCeilingMs = parseMs(nextLastCommentAt);
       for (const review of sortedReviews) {
         if (review.state !== "COMMENTED" || review.body?.trim()) continue;
         if (isActorIgnored(review.actor, filterOpts)) continue;
         const submittedMs = parseMs(review.submittedAt);
-        if (submittedMs > reviewFloorMs && submittedMs <= deliveredCommentCeilingMs) {
+        if (
+          submittedMs > reviewFloorMs &&
+          submittedMs <= deliveredCommentCeilingMs &&
+          (earliestBareApprovalMs === null || submittedMs < earliestBareApprovalMs)
+        ) {
           nextLastReviewAt = maxIsoTimestamp(nextLastReviewAt, review.submittedAt);
         }
       }
@@ -509,6 +548,16 @@ export function evaluateBabysitUpdate(input: {
   };
 }
 
+function agentBelongsToWorkspace(
+  agent: PaseoActiveAgentEntries[number]["agent"],
+  workspace: PaseoWorkspace,
+  cwd: string | null | undefined,
+): boolean {
+  if (agent.background || agent.archivedAt != null) return false;
+  const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
+  return agentWsId ? agentWsId === workspace.id : agent.cwd === cwd;
+}
+
 /**
  * Selects the primary active root agent belonging to a workspace so babysit can
  * feed review feedback / rebase notices directly into its thread. Includes
@@ -522,12 +571,9 @@ export function findPrimaryWorkspaceAgent(
   const cwd = workspace.workspaceDirectory ?? workspace.projectRootPath;
   const matching = entries
     .map((entry) => entry.agent)
-    .filter((agent) => {
-      if (agent.background || agent.archivedAt != null) return false;
-      if (agent.status === "initializing") return false;
-      const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
-      return agentWsId ? agentWsId === workspace.id : agent.cwd === cwd;
-    })
+    .filter(
+      (agent) => agent.status !== "initializing" && agentBelongsToWorkspace(agent, workspace, cwd),
+    )
     .sort((a, b) => {
       const aIsRoot = a.labels?.["paseo.parent-agent-id"] ? 1 : 0;
       const bIsRoot = b.labels?.["paseo.parent-agent-id"] ? 1 : 0;
@@ -539,6 +585,22 @@ export function findPrimaryWorkspaceAgent(
     });
 
   return matching[0] ?? null;
+}
+
+/**
+ * Returns true when the workspace currently has a non-archived, non-background
+ * agent that is still `initializing` (so babysit may retry briefly before
+ * falling back to a normal GitHub snooze wakeup).
+ */
+export function hasInitializingWorkspaceAgent(
+  entries: PaseoActiveAgentEntries,
+  workspace: PaseoWorkspace,
+): boolean {
+  const cwd = workspace.workspaceDirectory ?? workspace.projectRootPath;
+  return entries.some(
+    ({ agent }) =>
+      agent.status === "initializing" && agentBelongsToWorkspace(agent, workspace, cwd),
+  );
 }
 
 export function isPrTargetUrl(url: string | null | undefined): boolean {

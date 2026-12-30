@@ -1216,14 +1216,17 @@ function LinkGitHubModalHost({
       }}
       workspaceTitle={snapshot ? (snapshot.title ?? snapshot.name) : ""}
       currentTarget={state.githubTarget}
+      currentTargets={state.githubTargets}
       theme={theme}
-      onSave={async (target) => {
+      onSave={async (target, targets) => {
         if (!snapshot) return;
-        await setManualGitHubTarget(paseo, snapshot.ref, state, target);
+        await setManualGitHubTarget(paseo, snapshot.ref, state, target, targets);
         toast.show(
-          target
-            ? `Linked ${target.kind === "pr" ? "PR" : "Issue"} #${target.number}`
-            : "Restored PR auto-detection",
+          targets && targets.length > 1
+            ? `Linked ${targets.length} GitHub targets`
+            : target
+              ? `Linked ${target.kind === "pr" ? "PR" : "Issue"} #${target.number}`
+              : "Restored PR auto-detection",
         );
       }}
     />

@@ -2,6 +2,7 @@ import type {
   PluginNotificationSendInput,
   PluginNotifications,
 } from "@getpaseo/plugin/server";
+import { parseGitHubUrl } from "../shared/github-url";
 import {
   BABYSIT_META_KEY,
   compactMetadataPatch,
@@ -494,11 +495,19 @@ export class WorkspaceMonitor {
       const allCursorsPresent = nextBabysitTargets.every((target) =>
         Boolean(getBabysitCursorForTarget(existingBabysitCursor, gitHubTargetIdentity(target))),
       );
+      const runtimePr = workspace.githubRuntime?.pullRequest;
       const runtimeMergeableBecameConflicting =
-        workspace.githubRuntime?.pullRequest?.mergeable === "CONFLICTING" &&
+        runtimePr?.mergeable === "CONFLICTING" &&
         previous?.githubRuntime?.pullRequest?.mergeable !== "CONFLICTING";
-      if (!allCursorsPresent || prevBabysitKey !== nextBabysitKey || runtimeMergeableBecameConflicting) {
+      if (!allCursorsPresent) {
         void this.githubPoller.syncBabysitWorkspaces([workspace.id]);
+      } else if (runtimeMergeableBecameConflicting && runtimePr?.url) {
+        const parsedRuntimePr = parseGitHubUrl(runtimePr.url);
+        if (parsedRuntimePr?.kind === "pr") {
+          void this.githubPoller.syncBabysitWorkspaces([workspace.id], {
+            onlyTargetIds: new Set([gitHubTargetIdentity(parsedRuntimePr)]),
+          });
+        }
       }
     }
 
@@ -672,7 +681,6 @@ export class WorkspaceMonitor {
         if (this.disposed) return;
         await this.syncWorkspacePrMetadata(workspace, { refreshManualPr: false });
       }),
-      this.githubPoller.syncBabysitWorkspaces(startupBabysitInitIds),
       this.githubPoller.syncBaselinesAndManualPrsBatch(
         pendingBaselineIds,
         startupManualPrWorkspaces,
@@ -680,6 +688,7 @@ export class WorkspaceMonitor {
           evaluateAutoSettle: false,
           ensurePlaceholderOnMiss: true,
           resolvedOut: manualPrOverrides,
+          babysitInitWorkspaceIds: startupBabysitInitIds,
         },
       ),
     ]);
@@ -790,14 +799,32 @@ export class WorkspaceMonitor {
       return;
     }
     this.babysitResumeCheckInFlight.add(workspaceId);
+    let followUpMessageAt: string | null = null;
     try {
       const matchedBabysit = await this.githubPoller.verifyAndConsumeBabysitDispatch(
         workspaceId,
         lastUserMessageAt,
       );
-      if (matchedBabysit || this.disposed) return;
+      if (this.disposed) return;
+      if (matchedBabysit) {
+        const latestMsgAt = this.workspaces.get(workspaceId)?.lastUserMessageAt ?? null;
+        if (
+          latestMsgAt &&
+          Date.parse(latestMsgAt) > Date.parse(lastUserMessageAt) &&
+          !this.githubPoller.isWithinBabysitSendGrace(workspaceId)
+        ) {
+          // A newer message arrived while verification was in flight.
+          followUpMessageAt = latestMsgAt;
+        } else {
+          return;
+        }
+      }
     } finally {
       this.babysitResumeCheckInFlight.delete(workspaceId);
+    }
+    if (followUpMessageAt && this.githubPoller.hasPendingBabysitDispatch(workspaceId)) {
+      await this.handleSnoozePromptOrBabysitDispatch(workspaceId, followUpMessageAt);
+      return;
     }
     await this.clearSnoozeOnResume(workspaceId);
   }

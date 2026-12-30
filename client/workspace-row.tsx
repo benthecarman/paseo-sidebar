@@ -13,8 +13,10 @@ import {
   type Ref,
 } from "react";
 import { Platform, Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
+import { parseGitHubUrl } from "../shared/github-url";
 import {
   getGitHubSnoozeWatches,
+  gitHubTargetIdentity,
   PR_META_KEY,
   SNOOZE_META_KEY,
   STATE_META_KEY,
@@ -22,6 +24,7 @@ import {
   parseWorkspacePrValue,
   parseWorkspaceSnoozeValue,
   resolveEffectiveBabysit,
+  resolveEffectiveGitHubTargets,
   type WorkspacePrSummary,
   type WorkspaceSidebarState,
 } from "../shared/metadata";
@@ -459,14 +462,18 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   const hasSnoozedPrWatch =
     section === "snoozed" &&
     Boolean(snooze?.github) &&
-    getGitHubSnoozeWatches(snooze!.github!).some((watch) => watch.target.kind === "pr");
+    getGitHubSnoozeWatches(snooze!.github!).some(
+      (watch) => watch.target.kind === "pr" && (!watch.baseline || watch.baseline.prState === "OPEN"),
+    );
   const isActivelyBabysitting =
     hasSnoozedPrWatch && resolveEffectiveBabysit(state, babysitByDefault);
   const isBabysitArmedOnPr =
     section !== "settled" &&
     section !== "hidden" &&
     state.babysit === true &&
-    ((pr !== null && !pr.isMerged && pr.state === "OPEN") || state.githubTarget?.kind === "pr");
+    ((pr !== null && !pr.isMerged && pr.state === "OPEN") ||
+      state.githubTarget?.kind === "pr" ||
+      Boolean(state.githubTargets?.some((target) => target.kind === "pr")));
   const snoozeHasError = snooze?.github?.status === "error";
   const showQuickActions = !compact && hovered;
   const hasDiffStat =
@@ -540,9 +547,27 @@ export const WorkspaceRow = memo(function WorkspaceRow({
     );
   };
 
+  const linkedTargets = resolveEffectiveGitHubTargets(state, pr);
+  const extraTargetsCount = linkedTargets.length > 1 ? linkedTargets.length - 1 : 0;
+  const primaryLinkedTarget = linkedTargets[0] ?? null;
+  const parsedPrTarget = pr ? parseGitHubUrl(pr.url) : null;
+  const prMatchesPrimaryTarget =
+    pr !== null &&
+    (primaryLinkedTarget === null ||
+      (primaryLinkedTarget.kind === "pr" &&
+        primaryLinkedTarget.number === pr.number &&
+        (parsedPrTarget !== null
+          ? gitHubTargetIdentity(parsedPrTarget) === gitHubTargetIdentity(primaryLinkedTarget)
+          : primaryLinkedTarget.url.toLowerCase() === pr.url.toLowerCase())));
+  const displayPr = prMatchesPrimaryTarget ? pr : null;
+  const fallbackTarget = displayPr === null ? primaryLinkedTarget : null;
+
   // ── Slim row for Snoozed, Settled & Hidden shelves ──
   if (isSlim) {
-    const prVisual = cardDisplay.showPullRequest && pr && !showQuickActions ? prIconAndColor(pr, colors) : null;
+    const prVisual =
+      cardDisplay.showPullRequest && displayPr && !showQuickActions
+        ? prIconAndColor(displayPr, colors)
+        : null;
     const slimTrailingContent =
       section === "snoozed" && snooze ? (
         <>
@@ -622,12 +647,14 @@ export const WorkspaceRow = memo(function WorkspaceRow({
             </Text>
           </View>
 
-          {prVisual && pr ? (
+          {prVisual && displayPr ? (
             <GitHubMetaLink
-              accessibilityLabel={`Open pull request #${pr.number}`}
+              accessibilityLabel={`Open pull request #${displayPr.number}${extraTargetsCount > 0 ? ` and ${extraTargetsCount} more` : ""}`}
               icon={prVisual.icon}
               iconColor={prVisual.color}
-              label={`#${pr.number}`}
+              label={
+                extraTargetsCount > 0 ? `#${displayPr.number} +${extraTargetsCount}` : `#${displayPr.number}`
+              }
               textStyle={styles.slimMetaText}
               hoverColor={colors.foreground}
               onPress={handleOpenPr}
@@ -740,7 +767,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   const showAgeOnTitleLine = Boolean(restingAgeIso) && !hasDiffStat && !statusBadge;
 
   const hasInteractiveMeta =
-    cardDisplay.showPullRequest && (pr !== null || state.githubTarget?.kind === "issue");
+    cardDisplay.showPullRequest && (displayPr !== null || fallbackTarget !== null);
   const wrapNonInteractiveForWeb = IS_WEB && hasInteractiveMeta;
 
   // Flat `·`-separated subtitle items (mirrors Paseo's WorkspaceMetaRow).
@@ -800,46 +827,58 @@ export const WorkspaceRow = memo(function WorkspaceRow({
     });
   }
 
-  if (cardDisplay.showPullRequest && pr) {
-    const prVisual = prIconAndColor(pr, colors);
-    const checks = cardDisplay.showPrChecks ? checksMeta(pr.checksState, colors) : null;
+  if (cardDisplay.showPullRequest && displayPr) {
+    const prVisual = prIconAndColor(displayPr, colors);
+    const checks = cardDisplay.showPrChecks ? checksMeta(displayPr.checksState, colors) : null;
+    const prLabel =
+      extraTargetsCount > 0 ? `#${displayPr.number} +${extraTargetsCount}` : `#${displayPr.number}`;
     metaNodes.push({
       key: "pr",
       node: (
         <GitHubMetaLink
-          accessibilityLabel={`Open pull request #${pr.number}${checks ? `, checks ${checks.label}` : ""}${isBabysitArmedOnPr ? ", babysit enabled" : ""}`}
+          accessibilityLabel={`Open pull request #${displayPr.number}${extraTargetsCount > 0 ? ` and ${extraTargetsCount} more` : ""}${checks ? `, checks ${checks.label}` : ""}${isBabysitArmedOnPr ? ", babysit enabled" : ""}`}
           icon={prVisual.icon}
           iconColor={prVisual.color}
-          label={`#${pr.number}`}
+          label={prLabel}
           suffix={prVisual.suffix}
           textStyle={styles.metaText}
           hoverColor={colors.foreground}
           onPress={handleOpenPr}
         >
           {checks ? <Icon name={checks.icon} size={11} color={checks.color} /> : null}
-          {cardDisplay.showPrChecks && pr.reviewDecision === "changes_requested" ? (
+          {cardDisplay.showPrChecks && displayPr.reviewDecision === "changes_requested" ? (
             <Icon name="MessageSquareWarning" size={11} color={colors.statusWarning} />
-          ) : cardDisplay.showPrChecks && pr.reviewDecision === "approved" && pr.state === "OPEN" ? (
+          ) : cardDisplay.showPrChecks &&
+            displayPr.reviewDecision === "approved" &&
+            displayPr.state === "OPEN" ? (
             <Icon name="Check" size={11} color={colors.statusSuccess} />
           ) : null}
           {isBabysitArmedOnPr ? <Icon name="Baby" size={11} color={colors.foregroundMuted} /> : null}
         </GitHubMetaLink>
       ),
     });
-  } else if (cardDisplay.showPullRequest && state.githubTarget?.kind === "issue") {
-    const issue = state.githubTarget;
+  } else if (cardDisplay.showPullRequest && fallbackTarget) {
+    const targetLabel =
+      extraTargetsCount > 0
+        ? `#${fallbackTarget.number} +${extraTargetsCount}`
+        : `#${fallbackTarget.number}`;
+    const isIssue = fallbackTarget.kind === "issue";
     metaNodes.push({
-      key: "issue",
+      key: isIssue ? "issue" : "pr",
       node: (
         <GitHubMetaLink
-          accessibilityLabel={`Open issue #${issue.number}`}
-          icon="CircleDot"
+          accessibilityLabel={`Open ${isIssue ? "issue" : "pull request"} #${fallbackTarget.number}${extraTargetsCount > 0 ? ` and ${extraTargetsCount} more` : ""}${isBabysitArmedOnPr ? ", babysit enabled" : ""}`}
+          icon={isIssue ? "CircleDot" : "GitPullRequest"}
           iconColor={colors.statusSuccess}
-          label={`#${issue.number}`}
+          label={targetLabel}
           textStyle={styles.metaText}
           hoverColor={colors.foreground}
-          onPress={() => void openExternal(issue.url)}
-        />
+          onPress={() => void openExternal(fallbackTarget.url)}
+        >
+          {!isIssue && isBabysitArmedOnPr ? (
+            <Icon name="Baby" size={11} color={colors.foregroundMuted} />
+          ) : null}
+        </GitHubMetaLink>
       ),
     });
   }

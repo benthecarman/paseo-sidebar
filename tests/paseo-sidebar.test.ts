@@ -6323,7 +6323,11 @@ describe("PR babysit", () => {
     expect(ignoredResult.message).toBeNull();
     expect(ignoredResult.hasReviewFeedback).toBe(false);
     expect(ignoredResult.hasRebaseNeeded).toBe(false);
-    expect(ignoredResult.stateChanged).toBe(false);
+    // Resolved review thread comments advance lastCommentAt (so snooze won't wake on them)
+    // without prompting or advancing lastReviewAt past the earlier bare approval.
+    expect(ignoredResult.stateChanged).toBe(true);
+    expect(ignoredResult.nextState.lastCommentAt).toBe("2026-12-10T12:03:30.000Z");
+    expect(ignoredResult.nextState.lastReviewAt).toBe("2026-12-10T12:00:00.000Z");
     expect(ignoredResult.nextState.deliveredIds).toEqual([]);
 
     // 2. Changes requested + inline review comment (drafted before cursor, submitted after!) + PR comment
@@ -7855,6 +7859,1269 @@ describe("PR babysit", () => {
       expect(getBabysitCursorForTarget(finalBabysit, gitHubTargetIdentity(pr2))?.deliveredIds).toEqual(
         ["rev-202-1", "rev-202-2"],
       );
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("omits scope=active on babysit agent lookup and falls back to normal snooze wakeup when no eligible agent exists or sends keep failing", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+
+    const pr = parseGitHubUrl("https://github.com/org/repo/pull/808")!;
+    const baseBaseline = {
+      capturedAt: "2026-12-10T12:00:00.000Z",
+      prState: "OPEN",
+      updatedAt: "2026-12-10T11:55:00.000Z",
+      headSha: "sha-808",
+      lastCommentAt: "2026-12-10T12:00:00.000Z",
+      lastReviewAt: "2026-12-10T12:00:00.000Z",
+      checksState: null,
+    };
+    const makeWs = (id: string) => ({
+      id,
+      name: id,
+      title: id,
+      projectId: "proj-1",
+      projectKind: "git" as const,
+      projectRootPath: `/tmp/${id}`,
+      workspaceDirectory: `/tmp/${id}`,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      status: "done" as const,
+      statusEnteredAt: "2026-12-10T11:00:00.000Z",
+      lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+      activityAt: "2026-12-10T11:00:00.000Z",
+      metadata: {
+        [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, babysit: true },
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: "2026-12-10T12:00:00.000Z",
+          snoozedUntil: null,
+          github: {
+            target: pr,
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline: baseBaseline,
+            status: "watching",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        } satisfies WorkspaceSnooze,
+        [BABYSIT_META_KEY]: {
+          targetKey: gitHubTargetIdentity(pr),
+          lastReviewAt: "2026-12-10T12:00:00.000Z",
+          lastCommentAt: "2026-12-10T12:00:00.000Z",
+          deliveredIds: [],
+          lastRebaseNotifiedHeadSha: null,
+        },
+      } as Record<string, unknown>,
+    });
+
+    const wsNoAgent = makeWs("ws-no-agent");
+    const wsBrokenSend = makeWs("ws-broken-send");
+    const workspacesById = new Map([
+      [wsNoAgent.id, wsNoAgent],
+      [wsBrokenSend.id, wsBrokenSend],
+    ]);
+    const listAgentOpts: Array<Record<string, unknown> | undefined> = [];
+    let sendAttempts = 0;
+
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const query = (JSON.parse(String(init?.body ?? "{}")) as { query?: string }).query ?? "";
+      const isDetail = query.includes("d0:");
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { remaining: 4990, resetAt: "2026-12-10T13:00:00.000Z" },
+            ...(isDetail ? { viewer: { login: "alice" } } : {}),
+            r0: {
+              [isDetail ? "d0" : "t0"]: {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T12:02:00.000Z",
+                mergedAt: null,
+                closedAt: null,
+                headRefOid: "sha-808",
+                baseRefName: "main",
+                mergeable: "MERGEABLE",
+                mergeStateStatus: "CLEAN",
+                ...(isDetail
+                  ? {
+                      reviewDecision: "changes_requested",
+                      comments: { nodes: [] },
+                      reviewThreads: { nodes: [] },
+                      reviews: {
+                        nodes: [
+                          {
+                            id: "rev-808",
+                            state: "CHANGES_REQUESTED",
+                            body: "Please add error handling.",
+                            submittedAt: "2026-12-10T12:02:00.000Z",
+                            url: "https://github.com/org/repo/pull/808#pullrequestreview-1",
+                            author: { __typename: "User", login: "reviewer" },
+                            comments: { nodes: [] },
+                          },
+                        ],
+                      },
+                    }
+                  : {
+                      comments: { totalCount: 0 },
+                      reviews: { totalCount: 1 },
+                      reviewThreads: { totalCount: 0 },
+                    }),
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch;
+
+    const authStore = new GitHubAuthStore();
+    vi.spyOn(authStore, "resolveAuthDetailed").mockResolvedValue({
+      auth: { host: "github.com", token: "tok", source: "gh" },
+      error: null,
+    });
+
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [wsNoAgent, wsBrokenSend],
+          subscription: { release: async () => {} },
+        }),
+        ref: (id: string) => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            const targetWs = workspacesById.get(id)!;
+            targetWs.metadata = { ...targetWs.metadata, ...patch };
+            workspaceListener?.({ kind: "upsert", workspace: { ...targetWs } });
+          },
+        }),
+      },
+      agents: {
+        list: async (opts?: { scope?: string; filter?: { workspaceId?: string } }) => {
+          listAgentOpts.push(opts as Record<string, unknown> | undefined);
+          return {
+            entries:
+              opts?.filter?.workspaceId === wsBrokenSend.id
+                ? [
+                    {
+                      agent: {
+                        id: "agent-broken",
+                        workspaceId: wsBrokenSend.id,
+                        cwd: wsBrokenSend.workspaceDirectory,
+                        background: false,
+                        archivedAt: null,
+                        status: "closed",
+                        updatedAt: "2026-12-10T11:50:00.000Z",
+                        labels: {},
+                      },
+                    },
+                  ]
+                : [],
+          };
+        },
+        ref: () => ({
+          send: async () => {
+            sendAttempts += 1;
+            throw new Error("provider session cannot be resumed");
+          },
+        }),
+      },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      authStore,
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      pollIntervalSeconds: 60,
+      inactivitySettleDays: 0,
+    });
+
+    try {
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Poll 1: missing agent falls back immediately; broken send retries once transiently.
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(listAgentOpts.length).toBeGreaterThan(0);
+      expect(listAgentOpts.every((opts) => opts?.scope === undefined)).toBe(true);
+      expect(readWorkspaceSnooze(wsNoAgent.metadata)).toBeNull();
+      expect(readSidebarState(wsNoAgent.metadata).woke?.reason).toBe("github_review");
+      expect(sendAttempts).toBe(1);
+      expect(readWorkspaceSnooze(wsBrokenSend.metadata)?.github?.status).toBe("watching");
+
+      // Poll 2: repeated send failure falls back and wakes the workspace instead of deadlocking.
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sendAttempts).toBe(2);
+      expect(readWorkspaceSnooze(wsBrokenSend.metadata)).toBeNull();
+      expect(readSidebarState(wsBrokenSend.metadata).woke?.reason).toBe("github_review");
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves sibling multi-PR baselines and cursors across delayed broadcasts, initial conflicts, partial pending baselines, and concurrent bare approvals", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
+
+    const pr1 = parseGitHubUrl("https://github.com/org/repo-a/pull/301")!;
+    const pr2 = parseGitHubUrl("https://github.com/org/repo-b/pull/402")!;
+    const pr3 = parseGitHubUrl("https://github.com/org/repo-c/pull/503")!;
+    const pr4 = parseGitHubUrl("https://github.com/org/repo-d/pull/604")!;
+    const makeBaseWs = (id: string, metadata: Record<string, unknown>) => ({
+      id,
+      name: id,
+      title: id,
+      projectId: "proj-1",
+      projectKind: "git" as const,
+      projectRootPath: `/tmp/${id}`,
+      workspaceDirectory: `/tmp/${id}`,
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      status: "done" as const,
+      statusEnteredAt: "2026-12-10T11:00:00.000Z",
+      lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+      activityAt: "2026-12-10T11:00:00.000Z",
+      metadata,
+    });
+    const readyBaseline = {
+      capturedAt: "2026-12-10T12:00:00.000Z",
+      prState: "OPEN",
+      updatedAt: "2026-12-10T11:55:00.000Z",
+      headSha: "sha-503",
+      lastCommentAt: "2026-12-10T12:00:00.000Z",
+      lastReviewAt: "2026-12-10T12:00:00.000Z",
+      checksState: null,
+    };
+
+    const wsRaces = makeBaseWs("ws-multi-races", {
+      [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, babysit: true, githubTargets: [pr1, pr2] },
+      [SNOOZE_META_KEY]: {
+        mode: "github",
+        snoozedAt: "2026-12-10T12:00:00.000Z",
+        snoozedUntil: null,
+        github: {
+          target: pr1,
+          triggers: DEFAULT_GITHUB_TRIGGERS,
+          baseline: null,
+          targets: [
+            { target: pr1, baseline: null },
+            { target: pr2, baseline: null },
+          ],
+          status: "pending_baseline",
+          checkRequestedAt: null,
+          lastError: null,
+        },
+      } satisfies WorkspaceSnooze,
+    });
+    const wsPartial = makeBaseWs("ws-partial-baseline", {
+      [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, babysit: true, githubTargets: [pr3, pr4] },
+      [SNOOZE_META_KEY]: {
+        mode: "github",
+        snoozedAt: "2026-12-10T12:00:00.000Z",
+        snoozedUntil: null,
+        github: {
+          target: pr3,
+          triggers: DEFAULT_GITHUB_TRIGGERS,
+          baseline: readyBaseline,
+          targets: [
+            { target: pr3, baseline: readyBaseline },
+            { target: pr4, baseline: null },
+          ],
+          status: "error",
+          checkRequestedAt: null,
+          lastError: "PR #604 not found",
+        },
+      } satisfies WorkspaceSnooze,
+      [BABYSIT_META_KEY]: {
+        targetKey: gitHubTargetIdentity(pr3),
+        lastReviewAt: "2026-12-10T12:00:00.000Z",
+        lastCommentAt: "2026-12-10T12:00:00.000Z",
+        deliveredIds: [],
+        lastRebaseNotifiedHeadSha: null,
+      },
+    });
+    const workspacesById = new Map([
+      [wsRaces.id, wsRaces],
+      [wsPartial.id, wsPartial],
+    ]);
+
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    const sentMessages: string[] = [];
+    let phase: "init" | "simultaneous_reviews" | "conflict_and_approval" = "init";
+    let failNextPr2Send = false;
+    let startupProbeCalls = 0;
+
+    const makeReview = (id: string, body: string, submittedAt: string, state = "COMMENTED", login = "reviewer") => ({
+      id,
+      state,
+      body,
+      submittedAt,
+      url: `https://github.com/org/repo/pull/1#${id}`,
+      author: { __typename: "User", login },
+      comments: { nodes: [] },
+    });
+
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const query = (JSON.parse(String(init?.body ?? "{}")) as { query?: string }).query ?? "";
+      const isDetail = query.includes("d0:");
+      if (phase === "init" && !isDetail) startupProbeCalls += 1;
+
+      const nodeForRepo = (repoName: string) => {
+        if (repoName === "repo-a") {
+          const conflicting = phase === "init" || phase === "conflict_and_approval";
+          const reviews =
+            phase === "conflict_and_approval"
+              ? [
+                  makeReview("rev-301-1", "First PR review.", "2026-12-10T12:04:00.000Z"),
+                  makeReview("rev-301-approve", "", "2026-12-10T12:08:00.000Z", "APPROVED", "approver"),
+                ]
+              : phase === "simultaneous_reviews"
+                ? [makeReview("rev-301-1", "First PR review.", "2026-12-10T12:04:00.000Z")]
+                : [];
+          return {
+            state: "OPEN",
+            isDraft: false,
+            updatedAt:
+              phase === "conflict_and_approval"
+                ? "2026-12-10T12:08:00.000Z"
+                : phase === "simultaneous_reviews"
+                  ? "2026-12-10T12:04:00.000Z"
+                  : "2026-12-10T11:55:00.000Z",
+            mergedAt: null,
+            closedAt: null,
+            headRefOid: phase === "conflict_and_approval" ? "sha-301-b" : "sha-301-a",
+            baseRefName: "main",
+            mergeable: conflicting ? "CONFLICTING" : "MERGEABLE",
+            mergeStateStatus: conflicting ? "DIRTY" : "CLEAN",
+            ...(isDetail
+              ? { reviewDecision: "pending", comments: { nodes: [] }, reviewThreads: { nodes: [] }, reviews: { nodes: reviews } }
+              : { comments: { totalCount: 0 }, reviews: { totalCount: reviews.length }, reviewThreads: { totalCount: 0 } }),
+          };
+        }
+        if (repoName === "repo-b") {
+          const reviews =
+            phase === "init" ? [] : [makeReview("rev-402-1", "Second PR review.", "2026-12-10T12:04:10.000Z")];
+          return {
+            state: "OPEN",
+            isDraft: false,
+            updatedAt: phase === "init" ? "2026-12-10T11:55:00.000Z" : "2026-12-10T12:04:10.000Z",
+            mergedAt: null,
+            closedAt: null,
+            headRefOid: "sha-402",
+            baseRefName: "main",
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            ...(isDetail
+              ? { reviewDecision: "pending", comments: { nodes: [] }, reviewThreads: { nodes: [] }, reviews: { nodes: reviews } }
+              : { comments: { totalCount: 0 }, reviews: { totalCount: reviews.length }, reviewThreads: { totalCount: 0 } }),
+          };
+        }
+        if (repoName === "repo-c") {
+          const reviews =
+            phase === "simultaneous_reviews"
+              ? [makeReview("rev-503-1", "Ready sibling PR review.", "2026-12-10T12:03:00.000Z")]
+              : [];
+          return {
+            state: "OPEN",
+            isDraft: false,
+            updatedAt: phase === "simultaneous_reviews" ? "2026-12-10T12:03:00.000Z" : "2026-12-10T11:55:00.000Z",
+            mergedAt: null,
+            closedAt: null,
+            headRefOid: "sha-503",
+            baseRefName: "main",
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            ...(isDetail
+              ? { reviewDecision: "pending", comments: { nodes: [] }, reviewThreads: { nodes: [] }, reviews: { nodes: reviews } }
+              : { comments: { totalCount: 0 }, reviews: { totalCount: reviews.length }, reviewThreads: { totalCount: 0 } }),
+          };
+        }
+        return null;
+      };
+
+      const data: Record<string, unknown> = {
+        rateLimit: { remaining: 4990, resetAt: "2026-12-10T13:00:00.000Z" },
+        ...(query.includes("viewer { login }") ? { viewer: { login: "alice" } } : {}),
+      };
+      for (const block of query.split(/\n  (?=r\d+: repository)/).slice(1)) {
+        const repoAlias = /^(r\d+):/.exec(block)![1]!;
+        const repoName = /name: "([^"]+)"/.exec(block)![1]!;
+        const memberAlias = /\b([td]\d+): pullRequest/.exec(block)![1]!;
+        data[repoAlias] = { [memberAlias]: nodeForRepo(repoName) };
+      }
+      return new Response(JSON.stringify({ data }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof globalThis.fetch;
+
+    const authStore = new GitHubAuthStore();
+    vi.spyOn(authStore, "resolveAuthDetailed").mockResolvedValue({
+      auth: { host: "github.com", token: "tok", source: "gh" },
+      error: null,
+    });
+
+    // Simulate delayed async daemon broadcasts (50ms after setMetadata resolves).
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [wsRaces, wsPartial].map((w) => ({ ...w, metadata: { ...w.metadata } })),
+          subscription: { release: async () => {} },
+        }),
+        ref: (id: string) => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            const targetWs = workspacesById.get(id)!;
+            targetWs.metadata = { ...targetWs.metadata, ...patch };
+            const snapshot = { ...targetWs, metadata: { ...targetWs.metadata } };
+            setTimeout(() => workspaceListener?.({ kind: "upsert", workspace: snapshot }), 50);
+          },
+        }),
+      },
+      agents: {
+        list: async (opts?: { filter?: { workspaceId?: string } }) => ({
+          entries: [
+            {
+              agent: {
+                id: `agent-${opts?.filter?.workspaceId ?? "x"}`,
+                workspaceId: opts?.filter?.workspaceId ?? wsRaces.id,
+                cwd: `/tmp/${opts?.filter?.workspaceId ?? wsRaces.id}`,
+                background: false,
+                archivedAt: null,
+                status: "idle",
+                updatedAt: "2026-12-10T11:50:00.000Z",
+                labels: {},
+              },
+            },
+          ],
+        }),
+        ref: () => ({
+          send: async (text: string) => {
+            if (failNextPr2Send && text.includes("#402")) {
+              failNextPr2Send = false;
+              throw new Error("transient pr2 send failure");
+            }
+            sentMessages.push(text);
+          },
+        }),
+      },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      authStore,
+    );
+    monitor.updateSettings({
+      ...DEFAULT_HOST_SETTINGS,
+      pollIntervalSeconds: 60,
+      inactivitySettleDays: 0,
+    });
+
+    try {
+      // 1. Startup coalesces pending baselines + uninitialized babysit PRs into 1 GraphQL probe,
+      // and initial PR #301 conflict delivery does not revert baselines or wipe PR #402's cursor.
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(startupProbeCalls).toBe(1);
+      expect(sentMessages).toHaveLength(1);
+      expect(sentMessages[0]).toContain("PR #301 has merge conflicts");
+      const snoozeAfterInit = readWorkspaceSnooze(wsRaces.metadata);
+      expect(snoozeAfterInit?.github?.status).toBe("watching");
+      expect(snoozeAfterInit?.github?.targets?.[0]?.baseline).not.toBeNull();
+      expect(snoozeAfterInit?.github?.targets?.[1]?.baseline).not.toBeNull();
+      expect(
+        getBabysitCursorForTarget(readWorkspaceBabysit(wsRaces.metadata), gitHubTargetIdentity(pr2)),
+      ).not.toBeNull();
+
+      // 2. Simultaneous reviews on PR #301 + PR #402 (with PR #402 failing transiently) AND
+      // a review on ready PR #503 (whose sibling PR #604 has baseline: null):
+      // - PR #402's pre-send write must NOT clobber PR #301's updated baseline.
+      // - PR #503 must still be babysat and stay snoozed despite PR #604's pending baseline.
+      phase = "simultaneous_reviews";
+      failNextPr2Send = true;
+      await vi.advanceTimersByTimeAsync(60_500);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(sentMessages.some((m) => m.includes("First PR review."))).toBe(true);
+      expect(sentMessages.some((m) => m.includes("Ready sibling PR review."))).toBe(true);
+      expect(readWorkspaceSnooze(wsPartial.metadata)).not.toBeNull();
+      expect(
+        readWorkspaceSnooze(wsRaces.metadata)?.github?.targets?.[0]?.baseline?.lastReviewAt,
+      ).toBe("2026-12-10T12:04:00.000Z");
+
+      // Next poll retries PR #402 cleanly without waking on PR #301.
+      await vi.advanceTimersByTimeAsync(60_500);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(sentMessages.some((m) => m.includes("Second PR review."))).toBe(true);
+      expect(readWorkspaceSnooze(wsRaces.metadata)?.github?.status).toBe("watching");
+
+      // 3. PR #301 gets a new merge conflict AND a bare approval in the same poll:
+      // babysit sends the conflict notice AND the bare approval still wakes the workspace.
+      phase = "conflict_and_approval";
+      await vi.advanceTimersByTimeAsync(60_500);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(sentMessages.at(-1)).toContain("PR #301 has merge conflicts");
+      expect(readWorkspaceSnooze(wsRaces.metadata)).toBeNull();
+      expect(readSidebarState(wsRaces.metadata).woke?.summary).toContain("Approved by @approver");
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("prunes zero-count Stage-2 connections and batches multi-PR manual GitHub checks into one GraphQL call", async () => {
+    const pr1 = parseGitHubUrl("https://github.com/org/repo-a/pull/901")!;
+    const pr2 = parseGitHubUrl("https://github.com/org/repo-b/pull/902")!;
+    const baseProbe = {
+      target: pr1,
+      state: "OPEN",
+      isDraft: false,
+      updatedAt: "2026-12-10T12:05:00.000Z",
+      headSha: "sha-901",
+      commentsCount: 0,
+      reviewsCount: 0,
+      reviewThreadsCount: 0,
+      checksState: null,
+    };
+    const prevMemory = {
+      updatedAt: "2026-12-10T12:00:00.000Z",
+      headSha: "sha-901",
+      state: "OPEN",
+      commentsCount: 0,
+      reviewsCount: 0,
+      reviewThreadsCount: 0,
+      checksState: null,
+    };
+    const baseline = {
+      capturedAt: "2026-12-10T12:00:00.000Z",
+      prState: "OPEN",
+      updatedAt: "2026-12-10T12:00:00.000Z",
+      headSha: "sha-901",
+      lastCommentAt: "2026-12-10T12:00:00.000Z",
+      lastReviewAt: "2026-12-10T12:00:00.000Z",
+      checksState: null,
+    };
+    const babysitCursor = {
+      targetKey: gitHubTargetIdentity(pr1),
+      lastReviewAt: "2026-12-10T12:00:00.000Z",
+      lastCommentAt: "2026-12-10T12:00:00.000Z",
+      deliveredIds: [],
+      lastRebaseNotifiedHeadSha: null,
+    };
+
+    // Zero comments/reviews/threads: updatedAt bumps (e.g. label/title edits) skip Stage-2 completely!
+    expect(analyzeProbeDelta(baseProbe, undefined, baseline, DEFAULT_GITHUB_TRIGGERS)).toEqual({
+      kind: "none",
+    });
+    expect(analyzeProbeDelta(baseProbe, prevMemory, baseline, DEFAULT_GITHUB_TRIGGERS)).toEqual({
+      kind: "none",
+    });
+    expect(planBabysitDetailFetch(baseProbe, undefined, babysitCursor)).toBeNull();
+    expect(planBabysitDetailFetch(baseProbe, prevMemory, babysitCursor)).toBeNull();
+
+    // Only reviewsCount > 0 after restart: prunes comments & reviewThreads from Stage-2!
+    expect(
+      planBabysitDetailFetch({ ...baseProbe, reviewsCount: 2 }, undefined, babysitCursor),
+    ).toEqual({
+      includeComments: false,
+      includeReviews: true,
+      includeReviewThreads: false,
+    });
+
+    // MERGED PR watches omit headRefOid (headSha: null); must not trigger a phantom commits fetch!
+    const mergedBaseline = { ...baseline, prState: "MERGED", headSha: "sha-merged" };
+    const mergedProbe = {
+      ...baseProbe,
+      state: "MERGED",
+      updatedAt: "2026-12-10T12:00:00.000Z",
+      headSha: null,
+      checksState: null,
+    };
+    expect(
+      analyzeProbeDelta(mergedProbe, undefined, mergedBaseline, {
+        ...DEFAULT_GITHUB_TRIGGERS,
+        commits: true,
+        checks: true,
+      }),
+    ).toEqual({ kind: "none" });
+    expect(
+      analyzeProbeDelta(
+        mergedProbe,
+        { ...prevMemory, state: "MERGED", headSha: "sha-merged" },
+        mergedBaseline,
+        { ...DEFAULT_GITHUB_TRIGGERS, commits: true, checks: true },
+      ),
+    ).toEqual({ kind: "none" });
+
+    // Manual "Check GitHub now" on a 2-PR snooze batches both PRs + viewer login into 1 GraphQL request.
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    const queries: string[] = [];
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      fetchCalls += 1;
+      const query = (JSON.parse(String(init?.body ?? "{}")) as { query?: string }).query ?? "";
+      queries.push(query);
+      const emptyDetail = {
+        state: "OPEN",
+        isDraft: false,
+        updatedAt: "2026-12-10T12:00:00.000Z",
+        mergedAt: null,
+        closedAt: null,
+        headRefOid: "sha-901",
+        baseRefName: "main",
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        reviewDecision: "pending",
+        comments: { nodes: [] },
+        reviews: { nodes: [] },
+        reviewThreads: { nodes: [] },
+        commits: { nodes: [] },
+      };
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { remaining: 4990, resetAt: "2026-12-10T13:00:00.000Z" },
+            viewer: { login: "alice" },
+            r0: { d0: emptyDetail },
+            r1: { d1: emptyDetail },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch;
+
+    const ws = {
+      id: "ws-manual-check",
+      name: "ws-manual-check",
+      title: "Manual check",
+      projectId: "proj-1",
+      projectKind: "git" as const,
+      projectRootPath: "/tmp/manual",
+      workspaceDirectory: "/tmp/manual",
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      status: "done" as const,
+      statusEnteredAt: "2026-12-10T11:00:00.000Z",
+      lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+      activityAt: "2026-12-10T11:00:00.000Z",
+      metadata: {
+        [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, babysit: false, githubTargets: [pr1, pr2] },
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: "2026-12-10T12:00:00.000Z",
+          snoozedUntil: null,
+          github: {
+            target: pr1,
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline,
+            targets: [
+              { target: pr1, baseline },
+              { target: pr2, baseline },
+            ],
+            status: "watching",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        } satisfies WorkspaceSnooze,
+      } as Record<string, unknown>,
+    };
+
+    const authStore = new GitHubAuthStore();
+    vi.spyOn(authStore, "resolveAuthDetailed").mockResolvedValue({
+      auth: { host: "github.com", token: "tok", source: "gh" },
+      error: null,
+    });
+    vi.spyOn(authStore, "resolveGitEmail").mockResolvedValue("alice@example.com");
+
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [{ ...ws, metadata: { ...ws.metadata } }],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            ws.metadata = { ...ws.metadata, ...patch };
+            workspaceListener?.({ kind: "upsert", workspace: { ...ws, metadata: { ...ws.metadata } } });
+          },
+        }),
+      },
+      agents: { list: async () => ({ entries: [] }) },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      authStore,
+    );
+    monitor.updateSettings({ ...DEFAULT_HOST_SETTINGS, pollIntervalSeconds: 600, inactivitySettleDays: 0 });
+
+    try {
+      await monitor.start();
+      const prevSnooze = readWorkspaceSnooze(ws.metadata)!;
+      ws.metadata = {
+        ...ws.metadata,
+        [SNOOZE_META_KEY]: {
+          ...prevSnooze,
+          github: { ...prevSnooze.github!, checkRequestedAt: "2026-12-10T12:06:00.000Z" },
+        },
+      };
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws, metadata: { ...ws.metadata } } });
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(fetchCalls).toBe(1);
+      expect(queries[0]).toContain("viewer { login }");
+      expect(queries[0]).toContain("d0: pullRequest(number: 901)");
+      expect(queries[0]).toContain("d1: pullRequest(number: 902)");
+      expect(readWorkspaceSnooze(ws.metadata)?.github?.checkRequestedAt).toBeNull();
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps snoozed when enabling babysit on a multi-PR snooze that already has unread secondary PR reviews", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    vi.setSystemTime(new Date("2026-12-10T12:03:00.000Z"));
+
+    const pr1 = parseGitHubUrl("https://github.com/org/repo-a/pull/711")!;
+    const pr2 = parseGitHubUrl("https://github.com/org/repo-b/pull/712")!;
+    const baseline = {
+      capturedAt: "2026-12-10T12:00:00.000Z",
+      prState: "OPEN",
+      updatedAt: "2026-12-10T11:55:00.000Z",
+      headSha: "sha-1",
+      lastCommentAt: "2026-12-10T12:00:00.000Z",
+      lastReviewAt: "2026-12-10T12:00:00.000Z",
+      checksState: null,
+    };
+    const ws = {
+      id: "ws-late-babysit",
+      name: "ws-late-babysit",
+      title: "Late babysit enable",
+      projectId: "proj-1",
+      projectKind: "git" as const,
+      projectRootPath: "/tmp/late",
+      workspaceDirectory: "/tmp/late",
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      status: "done" as const,
+      statusEnteredAt: "2026-12-10T11:00:00.000Z",
+      lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+      activityAt: "2026-12-10T11:00:00.000Z",
+      metadata: {
+        [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, babysit: true, githubTargets: [pr1, pr2] },
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: "2026-12-10T12:00:00.000Z",
+          snoozedUntil: null,
+          github: {
+            target: pr1,
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline,
+            targets: [
+              { target: pr1, baseline },
+              { target: pr2, baseline },
+            ],
+            status: "watching",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        } satisfies WorkspaceSnooze,
+      } as Record<string, unknown>,
+    };
+
+    const sentMessages: string[] = [];
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const query = (JSON.parse(String(init?.body ?? "{}")) as { query?: string }).query ?? "";
+      const isDetail = query.includes("d0:");
+      const pr1Node = {
+        state: "OPEN",
+        isDraft: false,
+        updatedAt: "2026-12-10T11:55:00.000Z",
+        mergedAt: null,
+        closedAt: null,
+        headRefOid: "sha-1",
+        baseRefName: "main",
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        ...(isDetail
+          ? { reviewDecision: "pending", comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes: [] } }
+          : { comments: { totalCount: 0 }, reviews: { totalCount: 0 }, reviewThreads: { totalCount: 0 } }),
+      };
+      const pr2Node = {
+        state: "OPEN",
+        isDraft: false,
+        updatedAt: "2026-12-10T12:02:00.000Z",
+        mergedAt: null,
+        closedAt: null,
+        headRefOid: "sha-1",
+        baseRefName: "main",
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        ...(isDetail
+          ? {
+              reviewDecision: "pending",
+              comments: { nodes: [] },
+              reviewThreads: { nodes: [] },
+              reviews: {
+                nodes: [
+                  {
+                    id: "rev-712",
+                    state: "COMMENTED",
+                    body: "Unread review before babysit cursor init.",
+                    submittedAt: "2026-12-10T12:02:00.000Z",
+                    url: "https://github.com/org/repo-b/pull/712#pullrequestreview-1",
+                    author: { __typename: "User", login: "reviewer" },
+                    comments: { nodes: [] },
+                  },
+                ],
+              },
+            }
+          : { comments: { totalCount: 0 }, reviews: { totalCount: 1 }, reviewThreads: { totalCount: 0 } }),
+      };
+      const data: Record<string, unknown> = {
+        rateLimit: { remaining: 4990, resetAt: "2026-12-10T13:00:00.000Z" },
+        ...(query.includes("viewer { login }") ? { viewer: { login: "alice" } } : {}),
+      };
+      for (const block of query.split(/\n  (?=r\d+: repository)/).slice(1)) {
+        const repoAlias = /^(r\d+):/.exec(block)![1]!;
+        const repoName = /name: "([^"]+)"/.exec(block)![1]!;
+        const memberAlias = /\b([td]\d+): pullRequest/.exec(block)![1]!;
+        data[repoAlias] = { [memberAlias]: repoName === "repo-a" ? pr1Node : pr2Node };
+      }
+      return new Response(JSON.stringify({ data }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof globalThis.fetch;
+
+    const authStore = new GitHubAuthStore();
+    vi.spyOn(authStore, "resolveAuthDetailed").mockResolvedValue({
+      auth: { host: "github.com", token: "tok", source: "gh" },
+      error: null,
+    });
+
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [ws],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            ws.metadata = { ...ws.metadata, ...patch };
+            workspaceListener?.({ kind: "upsert", workspace: { ...ws } });
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "agent-late",
+                workspaceId: ws.id,
+                cwd: ws.workspaceDirectory,
+                background: false,
+                archivedAt: null,
+                status: "idle",
+                updatedAt: "2026-12-10T11:50:00.000Z",
+                labels: {},
+              },
+            },
+          ],
+        }),
+        ref: () => ({
+          send: async (text: string) => {
+            sentMessages.push(text);
+          },
+        }),
+      },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      authStore,
+    );
+    monitor.updateSettings({ ...DEFAULT_HOST_SETTINGS, pollIntervalSeconds: 60, inactivitySettleDays: 0 });
+
+    try {
+      // Startup initializes missing babysit cursors from watchBaseline (12:00) instead of jumping to 12:02.
+      await monitor.start();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Next poll delivers the 12:02 review on PR #712 via babysit and KEEPS the workspace snoozed!
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(1);
+      expect(sentMessages[0]).toContain("Unread review before babysit cursor init.");
+      expect(readWorkspaceSnooze(ws.metadata)?.github?.status).toBe("watching");
+    } finally {
+      await monitor.stop();
+      globalThis.fetch = originalFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles resolved threads, delayed-broadcast manual checks, slow overlapping sends, and fallback rollback without unsnoozing or duplicating prompts", async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    vi.setSystemTime(new Date("2026-12-10T12:05:00.000Z"));
+
+    const pr = parseGitHubUrl("https://github.com/org/repo/pull/950")!;
+    const baseline = {
+      capturedAt: "2026-12-10T12:00:00.000Z",
+      prState: "OPEN",
+      updatedAt: "2026-12-10T12:00:00.000Z",
+      headSha: "sha-950",
+      lastCommentAt: "2026-12-10T12:00:00.000Z",
+      lastReviewAt: "2026-12-10T12:00:00.000Z",
+      checksState: null,
+    };
+    const ws = {
+      id: "ws-edge-babysit",
+      name: "ws-edge-babysit",
+      title: "Edge babysit",
+      projectId: "proj-1",
+      projectKind: "git" as const,
+      projectRootPath: "/tmp/edge",
+      workspaceDirectory: "/tmp/edge",
+      background: false,
+      archivingAt: null,
+      pinnedAt: null,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      status: "done" as const,
+      statusEnteredAt: "2026-12-10T11:00:00.000Z",
+      lastUserMessageAt: "2026-12-10T11:00:00.000Z",
+      activityAt: "2026-12-10T11:00:00.000Z",
+      metadata: {
+        [STATE_META_KEY]: { ...DEFAULT_SIDEBAR_STATE, babysit: true },
+        [SNOOZE_META_KEY]: {
+          mode: "github",
+          snoozedAt: "2026-12-10T12:00:00.000Z",
+          snoozedUntil: null,
+          github: {
+            target: pr,
+            triggers: DEFAULT_GITHUB_TRIGGERS,
+            baseline,
+            status: "watching",
+            checkRequestedAt: null,
+            lastError: null,
+          },
+        } satisfies WorkspaceSnooze,
+        [BABYSIT_META_KEY]: {
+          targetKey: gitHubTargetIdentity(pr),
+          lastReviewAt: "2026-12-10T12:00:00.000Z",
+          lastCommentAt: "2026-12-10T12:00:00.000Z",
+          deliveredIds: [],
+          lastRebaseNotifiedHeadSha: null,
+        },
+      } as Record<string, unknown>,
+    };
+
+    let scenario: "resolved" | "manual_delayed" | "fallback_then_recover" = "resolved";
+    let agentAvailable = true;
+    let holdBroadcasts = false;
+    let slowSendRelease: (() => void) | null = null;
+    const sentMessages: string[] = [];
+
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const query = (JSON.parse(String(init?.body ?? "{}")) as { query?: string }).query ?? "";
+      const isDetail = query.includes("d0:");
+      const node =
+        scenario === "resolved"
+          ? {
+              state: "OPEN",
+              isDraft: false,
+              updatedAt: "2026-12-10T12:02:00.000Z",
+              mergedAt: null,
+              closedAt: null,
+              headRefOid: "sha-950",
+              baseRefName: "main",
+              mergeable: "MERGEABLE",
+              mergeStateStatus: "CLEAN",
+              ...(isDetail
+                ? {
+                    reviewDecision: "pending",
+                    comments: { nodes: [] },
+                    reviews: { nodes: [] },
+                    reviewThreads: {
+                      nodes: [
+                        {
+                          isResolved: true,
+                          comments: {
+                            nodes: [
+                              {
+                                id: "c-resolved-950",
+                                body: "Resolved nit",
+                                createdAt: "2026-12-10T12:02:00.000Z",
+                                url: "https://github.com/org/repo/pull/950#discussion_r1",
+                                path: "a.ts",
+                                line: 1,
+                                author: { __typename: "User", login: "reviewer" },
+                                pullRequestReview: null,
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  }
+                : { comments: { totalCount: 0 }, reviews: { totalCount: 0 }, reviewThreads: { totalCount: 1 } }),
+            }
+          : scenario === "manual_delayed"
+            ? {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T12:04:00.000Z",
+                mergedAt: null,
+                closedAt: null,
+                headRefOid: "sha-950",
+                baseRefName: "main",
+                mergeable: "MERGEABLE",
+                mergeStateStatus: "CLEAN",
+                ...(isDetail
+                  ? {
+                      reviewDecision: "pending",
+                      comments: { nodes: [] },
+                      reviewThreads: { nodes: [] },
+                      reviews: {
+                        nodes: [
+                          {
+                            id: "rev-manual-950",
+                            state: "CHANGES_REQUESTED",
+                            body: "Fix manual check race.",
+                            submittedAt: "2026-12-10T12:04:00.000Z",
+                            url: "https://github.com/org/repo/pull/950#pullrequestreview-2",
+                            author: { __typename: "User", login: "reviewer" },
+                            comments: { nodes: [] },
+                          },
+                        ],
+                      },
+                    }
+                  : { comments: { totalCount: 0 }, reviews: { totalCount: 1 }, reviewThreads: { totalCount: 1 } }),
+              }
+            : {
+                state: "OPEN",
+                isDraft: false,
+                updatedAt: "2026-12-10T12:08:00.000Z",
+                mergedAt: null,
+                closedAt: null,
+                headRefOid: "sha-950",
+                baseRefName: "main",
+                mergeable: "MERGEABLE",
+                mergeStateStatus: "CLEAN",
+                ...(isDetail
+                  ? {
+                      reviewDecision: "pending",
+                      comments: {
+                        nodes: [
+                          {
+                            id: "c-recover-950",
+                            body: "Deliver once agent returns.",
+                            createdAt: "2026-12-10T12:08:00.000Z",
+                            url: "https://github.com/org/repo/pull/950#issuecomment-3",
+                            author: { __typename: "User", login: "reviewer" },
+                          },
+                        ],
+                      },
+                      reviews: { nodes: [] },
+                      reviewThreads: { nodes: [] },
+                    }
+                  : { comments: { totalCount: 1 }, reviews: { totalCount: 1 }, reviewThreads: { totalCount: 1 } }),
+              };
+
+      const memberAlias = isDetail ? "d0" : "t0";
+      return new Response(
+        JSON.stringify({
+          data: {
+            rateLimit: { remaining: 4990, resetAt: "2026-12-10T13:00:00.000Z" },
+            ...(query.includes("viewer { login }") ? { viewer: { login: "alice" } } : {}),
+            r0: { [memberAlias]: node },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch;
+
+    const authStore = new GitHubAuthStore();
+    vi.spyOn(authStore, "resolveAuthDetailed").mockResolvedValue({
+      auth: { host: "github.com", token: "tok", source: "gh" },
+      error: null,
+    });
+
+    let workspaceListener: ((update: unknown) => void) | null = null;
+    const fakePaseo = {
+      workspaces: {
+        subscribe: (cb: (update: unknown) => void) => {
+          workspaceListener = cb;
+          return () => {
+            workspaceListener = null;
+          };
+        },
+        list: async () => ({
+          entries: [{ ...ws, metadata: { ...ws.metadata } }],
+          subscription: { release: async () => {} },
+        }),
+        ref: () => ({
+          setMetadata: async (patch: Record<string, unknown>) => {
+            ws.metadata = { ...ws.metadata, ...patch };
+            if (!holdBroadcasts) {
+              workspaceListener?.({ kind: "upsert", workspace: { ...ws, metadata: { ...ws.metadata } } });
+            }
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: agentAvailable
+            ? [
+                {
+                  agent: {
+                    id: "agent-edge",
+                    workspaceId: ws.id,
+                    cwd: ws.workspaceDirectory,
+                    background: false,
+                    archivedAt: null,
+                    status: "idle",
+                    updatedAt: "2026-12-10T11:50:00.000Z",
+                    labels: {},
+                  },
+                },
+              ]
+            : [],
+        }),
+        ref: () => ({
+          send: async (text: string) => {
+            if (slowSendRelease === null && scenario === "manual_delayed") {
+              await new Promise<void>((resolve) => {
+                slowSendRelease = resolve;
+              });
+            }
+            sentMessages.push(text);
+          },
+        }),
+      },
+      projects: { list: async () => ({ projects: [] }), subscribe: () => () => {} },
+    };
+
+    const monitor = new WorkspaceMonitor(
+      fakePaseo as unknown as ConstructorParameters<typeof WorkspaceMonitor>[0],
+      authStore,
+    );
+    monitor.updateSettings({ ...DEFAULT_HOST_SETTINGS, pollIntervalSeconds: 60, inactivitySettleDays: 0 });
+
+    try {
+      await monitor.start();
+
+      // 1. Resolved review thread comment: no prompt sent, workspace stays snoozed!
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(0);
+      expect(readWorkspaceSnooze(ws.metadata)?.github?.status).toBe("watching");
+
+      // 2. Manual "Check GitHub now" with delayed broadcasts + overlapping check during slow send:
+      // must NOT unsnooze and must NOT send a duplicate prompt!
+      scenario = "manual_delayed";
+      holdBroadcasts = true;
+      const snoozeBeforeCheck = readWorkspaceSnooze(ws.metadata)!;
+      const withCheck1: WorkspaceSnooze = {
+        ...snoozeBeforeCheck,
+        github: { ...snoozeBeforeCheck.github!, checkRequestedAt: "2026-12-10T12:06:00.000Z" },
+      };
+      ws.metadata = { ...ws.metadata, [SNOOZE_META_KEY]: withCheck1 };
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws, metadata: { ...ws.metadata } } });
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Trigger a second overlapping manual check while the first send() is still blocked.
+      const withCheck2: WorkspaceSnooze = {
+        ...withCheck1,
+        github: { ...withCheck1.github!, checkRequestedAt: "2026-12-10T12:06:01.000Z" },
+      };
+      ws.metadata = { ...ws.metadata, [SNOOZE_META_KEY]: withCheck2 };
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws, metadata: { ...ws.metadata } } });
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Release the blocked send(); both checks finish without unsnoozing or duplicating!
+      slowSendRelease?.();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(sentMessages).toHaveLength(1);
+      expect(sentMessages[0]).toContain("Fix manual check race.");
+      expect(readWorkspaceSnooze(ws.metadata)).not.toBeNull();
+      expect(readWorkspaceSnooze(ws.metadata)?.github?.checkRequestedAt).toBeNull();
+
+      // 3. Fallback when comment/review snooze wake triggers are off rolls back babysitProbeMemory
+      // so the comment is delivered as soon as an agent returns!
+      holdBroadcasts = false;
+      scenario = "fallback_then_recover";
+      agentAvailable = false;
+      const curSnooze = readWorkspaceSnooze(ws.metadata)!;
+      ws.metadata = {
+        ...ws.metadata,
+        [SNOOZE_META_KEY]: {
+          ...curSnooze,
+          github: {
+            ...curSnooze.github!,
+            triggers: { ...DEFAULT_GITHUB_TRIGGERS, comments: false, reviews: false },
+          },
+        },
+      };
+      workspaceListener?.({ kind: "upsert", workspace: { ...ws, metadata: { ...ws.metadata } } });
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(1);
+      expect(readWorkspaceSnooze(ws.metadata)).not.toBeNull();
+
+      // Agent returns on the next poll -> comment is now delivered!
+      agentAvailable = true;
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(sentMessages).toHaveLength(2);
+      expect(sentMessages[1]).toContain("Deliver once agent returns.");
     } finally {
       await monitor.stop();
       globalThis.fetch = originalFetch;

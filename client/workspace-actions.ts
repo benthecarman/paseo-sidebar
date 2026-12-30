@@ -3,6 +3,7 @@ import {
   BABYSIT_META_KEY,
   compactMetadataPatch,
   dedupeGitHubTargets,
+  gitHubTargetIdentity,
   nextBabysitOverride,
   PR_META_KEY,
   resolveEffectiveBabysit,
@@ -108,6 +109,10 @@ export async function snoozeWorkspaceGitHub(
       lastError: null,
     },
   };
+  const normalizedTargetIds = new Set(normalizedTargets.map(gitHubTargetIdentity));
+  const keepPreviousManualTarget =
+    previousState.githubTarget !== null &&
+    normalizedTargetIds.has(gitHubTargetIdentity(previousState.githubTarget));
   const nextState: WorkspaceSidebarState = {
     ...previousState,
     action: false,
@@ -116,7 +121,11 @@ export async function snoozeWorkspaceGitHub(
     woke: null,
     hidden: false,
     hiddenAt: null,
-    githubTarget: options.saveTargetOverride ? primaryTarget : previousState.githubTarget,
+    githubTarget: options.saveTargetOverride
+      ? primaryTarget
+      : keepPreviousManualTarget
+        ? previousState.githubTarget
+        : null,
     githubTargets: isMultiTarget ? normalizedTargets : null,
     ...(options.babysitOverride !== undefined ? { babysit: options.babysitOverride } : {}),
   };
@@ -392,30 +401,41 @@ export async function setManualGitHubTarget(
   ref: WorkspaceRef,
   state: WorkspaceSidebarState,
   target: GitHubTarget | null,
+  targets?: ReadonlyArray<GitHubTarget> | null,
 ): Promise<void> {
+  const normalizedTargets = targets && targets.length > 0 ? dedupeGitHubTargets(targets) : null;
+  const isMultiTarget = normalizedTargets !== null && normalizedTargets.length > 1;
+  const nextGithubTarget = isMultiTarget ? normalizedTargets[0]! : (normalizedTargets?.[0] ?? target);
+  const nextGithubTargets = isMultiTarget ? normalizedTargets : null;
+
+  const prevTargetsSig = (state.githubTargets ?? []).map(gitHubTargetIdentity).join("|");
+  const nextTargetsSig = (nextGithubTargets ?? []).map(gitHubTargetIdentity).join("|");
+  const targetUnchanged =
+    state.githubTarget?.kind === nextGithubTarget?.kind &&
+    state.githubTarget?.url === nextGithubTarget?.url &&
+    state.githubTarget?.number === nextGithubTarget?.number &&
+    prevTargetsSig === nextTargetsSig;
+  // Saving the same link(s) would only rebroadcast the workspace to every client.
+  if (targetUnchanged) return;
+
   const patch: MetadataPatch = {
     [STATE_META_KEY]: {
       ...state,
-      githubTarget: target,
+      githubTarget: nextGithubTarget,
+      githubTargets: nextGithubTargets,
     } satisfies WorkspaceSidebarState,
   };
-  const targetUnchanged =
-    state.githubTarget?.kind === target?.kind &&
-    state.githubTarget?.url === target?.url &&
-    state.githubTarget?.number === target?.number;
-  // Saving the same link would only rebroadcast the workspace to every client.
-  if (targetUnchanged) return;
-  if (target && target.kind === "pr") {
+  if (nextGithubTarget && nextGithubTarget.kind === "pr") {
     patch[PR_META_KEY] = {
-      number: target.number,
-      url: target.url,
+      number: nextGithubTarget.number,
+      url: nextGithubTarget.url,
       state: "OPEN",
       isDraft: false,
       isMerged: false,
       checksState: null,
       reviewDecision: null,
-      repoOwner: target.owner,
-      repoName: target.repo,
+      repoOwner: nextGithubTarget.owner,
+      repoName: nextGithubTarget.repo,
       isManualOverride: true,
       stateChangedAt: null,
     };

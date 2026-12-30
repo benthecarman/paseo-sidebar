@@ -408,20 +408,24 @@ export function WorkspaceMenuModal({
 
       <MenuItem
         icon="Link"
-        label={state.githubTarget ? "Edit linked PR / Issue URL…" : "Link PR / Issue URL…"}
+        label={
+          state.githubTarget || (state.githubTargets && state.githubTargets.length > 0)
+            ? "Edit linked PR / Issue URL…"
+            : "Link PR / Issue URL…"
+        }
         theme={theme}
         onHoverIn={closeSubmenu}
         onPress={runAndClose(onOpenLinkModal)}
       />
 
-      {pr?.url || state.githubTarget?.url ? (
+      {pr?.url || state.githubTarget?.url || state.githubTargets?.[0]?.url ? (
         <MenuItem
           icon="ExternalLink"
           label="Open on GitHub"
           theme={theme}
           onHoverIn={closeSubmenu}
           onPress={runAndClose(() => {
-            const url = state.githubTarget?.url ?? pr?.url;
+            const url = state.githubTarget?.url ?? state.githubTargets?.[0]?.url ?? pr?.url;
             if (url) void openExternal(url);
           })}
         />
