@@ -42,10 +42,10 @@ export interface MonitorRuntimeContext {
   settleWorkspace(
     workspaceId: string,
     state: WorkspaceSidebarState,
-    reason: Exclude<SettledReason, "manual">,
+    reason: SettledReason,
     isPinned: boolean,
     extraPatch?: Record<string, unknown>,
-  ): Promise<void>;
+  ): Promise<boolean>;
   evaluateAutoSettleForWorkspace(
     workspace: PaseoWorkspace,
     getActiveAgents?: () => Promise<PaseoActiveAgentEntries | null>,

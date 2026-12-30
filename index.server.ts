@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { checkGitHubAuthRpc, ensureMonitorRpc, getBabysitSettingsRpc } from "./shared/rpc";
 import { DEFAULT_HOST_SETTINGS, sidebarHostSettings } from "./shared/settings";
+import { createSidebarAgentTools } from "./server/agent-tools";
 import { GitHubAuthStore } from "./server/github-auth";
 import { logError } from "./server/runtime-globals";
 import { TITLE_GENERATOR_ROLE_META_KEY } from "./server/title-generator";
@@ -70,6 +71,28 @@ export default function contribute(server: PluginServerContext) {
     return { babysitByDefault: currentSettings.babysitByDefault };
   });
 
+  const agentTools = createSidebarAgentTools({
+    ensureMonitor,
+    waitForSettingsReady: () => settingsReady,
+    getSettings: () => currentSettings,
+  });
+
+  server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    ensureMonitor(paseo);
+    if (request.background || request.purpose === "history") return;
+    if (request.capabilities && !request.capabilities.tools) return;
+    const disabled = new Set(request.capabilities?.disabledTools ?? []);
+    const existingNames = new Set((request.tools ?? []).map((t) => t.name));
+    const toolsToAdd = agentTools.filter(
+      (tool) => !disabled.has(tool.name) && !existingNames.has(tool.name),
+    );
+    if (toolsToAdd.length === 0) return;
+    return {
+      ...request,
+      tools: [...(request.tools ?? []), ...toolsToAdd],
+    };
+  });
+
   // Bootstrap the workspace monitor from lifecycle notifications too, so even
   // before Settings is opened, the daemon watches workspaces immediately on any event.
   server.addHook("workspace.create.after", async (_payload, { paseo }) => {
@@ -83,12 +106,24 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
     const activeMonitor = ensureMonitor(paseo);
     if (!agent.background && agent.workspaceId) {
-      activeMonitor.onAgentTurnStarted(agent.workspaceId);
+      activeMonitor.onAgentTurnStarted(agent.workspaceId, {
+        id: agent.id,
+        parentAgentId: agent.parentAgentId,
+      });
     }
   });
 
-  server.addHook("agent.turn.after", async (_payload, { paseo }) => {
-    ensureMonitor(paseo);
+  server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+    const activeMonitor = ensureMonitor(paseo);
+    activeMonitor.onAgentTurnEnded(agent, outcome);
+  });
+
+  server.addHook("agent.close.after", async ({ agent }) => {
+    monitor?.onAgentClosedOrArchived(agent.id);
+  });
+
+  server.addHook("agent.archive.after", async ({ agent }) => {
+    monitor?.onAgentClosedOrArchived(agent.id);
   });
 
   // Defense-in-depth: immediately deny and interrupt any permission request from a

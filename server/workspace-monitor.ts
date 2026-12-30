@@ -1,6 +1,7 @@
 import type {
   PluginNotificationSendInput,
   PluginNotifications,
+  PluginTurnOutcome,
 } from "@getpaseo/plugin/server";
 import { parseGitHubUrl } from "../shared/github-url";
 import {
@@ -60,6 +61,19 @@ const MAX_NOTIFICATION_TITLE_CHARS = 160;
 const MAX_NOTIFICATION_BODY_CHARS = 500;
 const MAX_NOTIFICATION_KEY_CHARS = 128;
 
+export type PostTurnSidebarAction = "settle" | "move_to_action";
+export interface PendingPostTurnActionInfo {
+  readonly workspaceId: string;
+  readonly agentId: string;
+  readonly action: PostTurnSidebarAction;
+  readonly requestedAt: string;
+}
+interface PendingPostTurnActionEntry extends PendingPostTurnActionInfo {
+  readonly requestedAtMs: number;
+  readonly baselineKey: string;
+  turnCompleted: boolean;
+}
+
 function truncateNotificationText(text: string, maxChars: number): string {
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) return trimmed;
@@ -96,6 +110,7 @@ export class WorkspaceMonitor {
   private readonly unsnoozeInFlight = new Set<string>();
   private readonly babysitResumeCheckInFlight = new Set<string>();
   private readonly locallySettledIds = new Set<string>();
+  private readonly pendingPostTurnActions = new Map<string, PendingPostTurnActionEntry>();
   /**
    * Values this monitor wrote that the workspace store may not reflect yet,
    * per workspace and metadata key. Lets `safeSetMetadata` skip writes that
@@ -112,6 +127,7 @@ export class WorkspaceMonitor {
   private readonly autoSettleRunner: AutoSettleRunner;
   private readonly autoArchiveRunner: AutoArchiveRunner;
   private readonly notifications: PluginNotifications | null;
+  private readonly nowMs: () => number;
 
   private settings: SidebarHostValues = DEFAULT_HOST_SETTINGS;
   private disposed = false;
@@ -122,9 +138,13 @@ export class WorkspaceMonitor {
   constructor(
     private readonly paseo: PaseoApi,
     public readonly authStore: GitHubAuthStore,
-    options?: { readonly notifications?: PluginNotifications },
+    options?: {
+      readonly notifications?: PluginNotifications;
+      readonly now?: () => number;
+    },
   ) {
     this.notifications = options?.notifications ?? null;
+    this.nowMs = options?.now ?? (() => Date.now());
 
     const ctx: MonitorRuntimeContext = {
       paseo: this.paseo,
@@ -207,6 +227,119 @@ export class WorkspaceMonitor {
     return this.settings;
   }
 
+  getWorkspace(workspaceId: string): PaseoWorkspace | undefined {
+    return this.workspaces.get(workspaceId);
+  }
+
+  seedWorkspaceIfMissing(workspace: PaseoWorkspace): void {
+    if (!this.workspaces.has(workspace.id)) this.workspaces.set(workspace.id, workspace);
+  }
+
+  writeMetadata(workspaceId: string, patch: Record<string, unknown>): Promise<boolean> {
+    return this.safeSetMetadata(workspaceId, patch);
+  }
+
+  getPendingPostTurnAction(workspaceId: string): PendingPostTurnActionInfo | null {
+    const e = this.pendingPostTurnActions.get(workspaceId);
+    return e ? { workspaceId: e.workspaceId, agentId: e.agentId, action: e.action, requestedAt: e.requestedAt } : null;
+  }
+
+  private postTurnBaselineKey(workspace: PaseoWorkspace | undefined): string {
+    if (!workspace) return "";
+    const state = readSidebarState(workspace.metadata);
+    const snooze = readWorkspaceSnooze(workspace.metadata);
+    return [
+      workspace.pinnedAt ?? "",
+      snooze?.snoozedAt ?? "",
+      state.hiddenAt ?? "",
+      state.settledAt ?? "",
+      state.unsettledAt ?? "",
+      state.actionAt ?? "",
+    ].join("|");
+  }
+
+  private isPendingPostTurnSuperseded(
+    workspace: PaseoWorkspace,
+    entry: PendingPostTurnActionEntry,
+  ): boolean {
+    const lastPromptMs = workspace.lastUserMessageAt ? Date.parse(workspace.lastUserMessageAt) : 0;
+    return (
+      (Number.isFinite(lastPromptMs) && lastPromptMs > entry.requestedAtMs) ||
+      workspace.status === "needs_input" ||
+      workspace.status === "failed" ||
+      this.postTurnBaselineKey(workspace) !== entry.baselineKey
+    );
+  }
+
+  schedulePostTurnAction(
+    workspaceId: string,
+    agentId: string,
+    action: PostTurnSidebarAction,
+    workspaceSnapshot?: PaseoWorkspace,
+  ): PendingPostTurnActionInfo {
+    const nowMs = this.nowMs();
+    const requestedAt = new Date(nowMs).toISOString();
+    this.pendingPostTurnActions.set(workspaceId, {
+      workspaceId,
+      agentId,
+      action,
+      requestedAt,
+      requestedAtMs: nowMs,
+      baselineKey: this.postTurnBaselineKey(workspaceSnapshot ?? this.workspaces.get(workspaceId)),
+      turnCompleted: false,
+    });
+    return { workspaceId, agentId, action, requestedAt };
+  }
+
+  cancelPendingPostTurnAction(workspaceId: string): void {
+    this.pendingPostTurnActions.delete(workspaceId);
+  }
+
+  applyManualSettle(workspace: PaseoWorkspace): Promise<boolean> {
+    this.pendingPostTurnActions.delete(workspace.id);
+    return this.settleWorkspace(
+      workspace.id,
+      readSidebarState(workspace.metadata),
+      "manual",
+      workspace.pinnedAt != null,
+    );
+  }
+
+  async applyMoveToAction(workspace: PaseoWorkspace): Promise<boolean> {
+    this.pendingPostTurnActions.delete(workspace.id);
+    if (workspace.pinnedAt != null) {
+      try {
+        await this.paseo.workspaces.ref(workspace.id).setPinned(false);
+      } catch (error) {
+        logError(`Failed to unpin workspace ${workspace.id} when moving to Action`, error);
+        return false;
+      }
+    }
+    this.githubPoller.clearSnoozeTracking(workspace.id);
+    const state = readSidebarState(workspace.metadata);
+    const preservedTargets = this.resolvePreservedMultiTargets(workspace, state);
+    const ok = await this.safeSetMetadata(workspace.id, {
+      [SNOOZE_META_KEY]: null,
+      [STATE_META_KEY]: {
+        ...state,
+        ...(preservedTargets ? { githubTargets: preservedTargets } : {}),
+        action: true,
+        actionAt: new Date(this.nowMs()).toISOString(),
+        actionOrderKey: null,
+        settled: false,
+        settledAt: null,
+        settledReason: null,
+        hidden: false,
+        hiddenAt: null,
+        pinOrderKey: null,
+        activeOrderKey: null,
+        woke: null,
+      } satisfies WorkspaceSidebarState,
+    });
+    if (ok) this.githubPoller.schedulePoll();
+    return ok;
+  }
+
   async start(): Promise<void> {
     if (this.disposed) return;
 
@@ -263,6 +396,7 @@ export class WorkspaceMonitor {
 
   async stop(): Promise<void> {
     this.disposed = true;
+    this.pendingPostTurnActions.clear();
     this.githubPoller.stop();
     this.autoSettleRunner.stop();
     this.autoArchiveRunner.stop();
@@ -278,8 +412,16 @@ export class WorkspaceMonitor {
     this.onWorkspaceRemoved(workspaceId);
   }
 
-  onAgentTurnStarted(workspaceId: string): void {
+  onAgentTurnStarted(
+    workspaceId: string,
+    agent?: { readonly id: string; readonly parentAgentId?: string | null },
+  ): void {
     if (this.disposed) return;
+    const pending = this.pendingPostTurnActions.get(workspaceId);
+    if (pending) {
+      if (!agent) this.pendingPostTurnActions.delete(workspaceId);
+      else if (agent.id === pending.agentId && pending.turnCompleted) pending.turnCompleted = false;
+    }
     const workspace = this.workspaces.get(workspaceId);
     if (!workspace || workspace.background || workspace.archivingAt != null) return;
     const state = readSidebarState(workspace.metadata);
@@ -293,11 +435,35 @@ export class WorkspaceMonitor {
     }
   }
 
+  onAgentTurnEnded(
+    agent: { readonly id: string; readonly workspaceId: string | null; readonly background: boolean },
+    outcome: PluginTurnOutcome,
+  ): void {
+    if (this.disposed || agent.background || !agent.workspaceId) return;
+    const entry = this.pendingPostTurnActions.get(agent.workspaceId);
+    if (!entry || entry.agentId !== agent.id) return;
+    if (outcome.kind !== "completed") {
+      this.cancelPendingPostTurnAction(agent.workspaceId);
+      return;
+    }
+    entry.turnCompleted = true;
+    void this.tryFlushPendingPostTurnAction(agent.workspaceId);
+  }
+
+  onAgentClosedOrArchived(agentId: string): void {
+    for (const [workspaceId, entry] of this.pendingPostTurnActions) {
+      if (entry.agentId === agentId && !entry.turnCompleted) {
+        this.cancelPendingPostTurnAction(workspaceId);
+      }
+    }
+  }
+
   async triggerAutoArchiveSweep(nowMs?: number): Promise<void> {
     return this.autoArchiveRunner.triggerSweep(nowMs);
   }
 
   private onWorkspaceRemoved(workspaceId: string): void {
+    this.pendingPostTurnActions.delete(workspaceId);
     this.workspaces.delete(workspaceId);
     this.unconfirmedWrites.delete(workspaceId);
     this.githubPoller.clearWorkspace(workspaceId);
@@ -314,10 +480,26 @@ export class WorkspaceMonitor {
     this.workspaces.set(workspace.id, workspace);
     this.confirmWrites(workspace);
     if (workspace.background || workspace.archivingAt != null) {
+      this.pendingPostTurnActions.delete(workspace.id);
       this.githubPoller.clearSnoozeTracking(workspace.id);
       this.githubPoller.clearBabysitTracking(workspace.id);
       this.locallySettledIds.delete(workspace.id);
       return;
+    }
+
+    const pendingPostTurn = this.pendingPostTurnActions.get(workspace.id);
+    let flushingPendingPostTurn = false;
+    if (pendingPostTurn) {
+      if (this.isPendingPostTurnSuperseded(workspace, pendingPostTurn)) {
+        this.pendingPostTurnActions.delete(workspace.id);
+      } else if (
+        pendingPostTurn.turnCompleted &&
+        workspace.status !== "running" &&
+        workspace.status !== "waiting"
+      ) {
+        flushingPendingPostTurn = true;
+        void this.tryFlushPendingPostTurnAction(workspace.id);
+      }
     }
 
     const state = readSidebarState(workspace.metadata);
@@ -380,7 +562,7 @@ export class WorkspaceMonitor {
     ) {
       this.lastTitleRegenHandled.set(workspace.id, state.regenerateTitleRequestedAt);
       const requestedMs = Date.parse(state.regenerateTitleRequestedAt);
-      if (!Number.isFinite(requestedMs) || Date.now() - requestedMs > 120_000) {
+      if (!Number.isFinite(requestedMs) || this.nowMs() - requestedMs > 120_000) {
         void this.safeSetMetadata(workspace.id, {
           [STATE_META_KEY]: {
             ...state,
@@ -442,7 +624,13 @@ export class WorkspaceMonitor {
       this.githubPoller.handleCheckRequestIfNew(workspace.id, snooze.github.checkRequestedAt);
     }
 
-    if (!snoozeHandledPrFastPath && !state.settled && !state.hidden && !state.autoSettleDisabled) {
+    if (
+      !snoozeHandledPrFastPath &&
+      !flushingPendingPostTurn &&
+      !state.settled &&
+      !state.hidden &&
+      !state.autoSettleDisabled
+    ) {
       void this.autoSettleRunner.evaluateForWorkspace(workspace);
     } else if (
       state.settled &&
@@ -947,33 +1135,55 @@ export class WorkspaceMonitor {
     }
   }
 
+  private async tryFlushPendingPostTurnAction(workspaceId: string): Promise<void> {
+    if (this.disposed) return;
+    const entry = this.pendingPostTurnActions.get(workspaceId);
+    if (!entry?.turnCompleted) return;
+    const workspace = this.workspaces.get(workspaceId);
+    if (!workspace) return;
+    if (workspace.background || workspace.archivingAt != null || this.isPendingPostTurnSuperseded(workspace, entry)) {
+      this.pendingPostTurnActions.delete(workspaceId);
+      return;
+    }
+    if (workspace.status === "running" || workspace.status === "waiting") return;
+    this.pendingPostTurnActions.delete(workspaceId);
+    const ok = entry.action === "settle"
+      ? await this.applyManualSettle(workspace)
+      : await this.applyMoveToAction(workspace);
+    if (!ok) {
+      logError(`Failed to apply deferred post-turn ${entry.action} for workspace ${workspaceId}`, "write failed");
+    }
+  }
+
   private async settleWorkspace(
     workspaceId: string,
     state: WorkspaceSidebarState,
-    reason: Exclude<SettledReason, "manual">,
+    reason: SettledReason,
     isPinned: boolean,
     extraPatch?: Record<string, unknown>,
-  ): Promise<void> {
-    this.githubPoller.clearSnoozeTracking(workspaceId);
-    this.githubPoller.clearBabysitTracking(workspaceId);
+  ): Promise<boolean> {
     if (isPinned) {
       try {
         await this.paseo.workspaces.ref(workspaceId).setPinned(false);
       } catch (error) {
-        logError(`Failed to unpin workspace ${workspaceId} on auto-settle`, error);
+        logError(`Failed to unpin workspace ${workspaceId} on settle`, error);
+        if (reason === "manual") return false;
       }
     }
+    this.githubPoller.clearSnoozeTracking(workspaceId);
+    this.githubPoller.clearBabysitTracking(workspaceId);
     const workspace = this.workspaces.get(workspaceId);
     const preservedTargets = this.resolvePreservedMultiTargets(workspace, state);
     const nextState: WorkspaceSidebarState = {
       ...state,
       ...(preservedTargets ? { githubTargets: preservedTargets } : {}),
       settled: true,
-      settledAt: new Date().toISOString(),
+      settledAt: new Date(this.nowMs()).toISOString(),
       settledReason: reason,
       action: false,
       actionAt: null,
       actionOrderKey: null,
+      ...(reason === "manual" ? { hidden: false, hiddenAt: null } : {}),
       pinOrderKey: null,
       activeOrderKey: null,
       woke: null,
@@ -987,12 +1197,13 @@ export class WorkspaceMonitor {
     });
     if (!ok) {
       this.locallySettledIds.delete(workspaceId);
-      return;
+      return false;
     }
     this.githubPoller.schedulePoll();
     if (hasAnyAutoArchiveRule(this.settings)) {
       void this.autoArchiveRunner.triggerSweep();
     }
+    return true;
   }
 
   private async handleRegenerateTitle(workspaceId: string, requestedAt: string): Promise<void> {
@@ -1072,14 +1283,19 @@ export class WorkspaceMonitor {
   ): Promise<boolean> {
     if (this.disposed) return false;
     patch = compactMetadataPatch(patch);
+    const hasCachedWorkspace = this.workspaces.has(workspaceId);
     const stored = this.workspaces.get(workspaceId)?.metadata;
     let pending = this.unconfirmedWrites.get(workspaceId);
     const changed: Record<string, unknown> = {};
     const changedJson = new Map<string, string>();
     for (const [key, value] of Object.entries(patch)) {
       const json = stableJson(value);
-      const current = pending?.get(key)?.json ?? stableJson(stored?.[key]);
-      if (json === current) continue;
+      const pendingEntry = pending?.get(key);
+      if (pendingEntry) {
+        if (json === pendingEntry.json) continue;
+      } else if (hasCachedWorkspace && json === stableJson(stored?.[key])) {
+        continue;
+      }
       changed[key] = value;
       changedJson.set(key, json);
     }
