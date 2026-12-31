@@ -445,6 +445,27 @@ export async function setManualGitHubTarget(
   await writeMeta(paseo, ref, patch);
 }
 
+export async function restoreWorkspaceSidebarSnapshot(
+  paseo: PluginPaseoApi,
+  ref: WorkspaceRef,
+  snapshot: {
+    readonly previousPinned: boolean;
+    readonly previousState: WorkspaceSidebarState;
+    readonly previousSnooze: WorkspaceSnooze | null;
+    readonly previousBabysit: unknown;
+  },
+  currentPinned?: boolean,
+): Promise<void> {
+  if (currentPinned === undefined || currentPinned !== snapshot.previousPinned) {
+    await paseo.workspaces.ref(ref).setPinned(snapshot.previousPinned);
+  }
+  await writeMeta(paseo, ref, {
+    [STATE_META_KEY]: snapshot.previousState,
+    [SNOOZE_META_KEY]: snapshot.previousSnooze,
+    [BABYSIT_META_KEY]: snapshot.previousBabysit ?? null,
+  });
+}
+
 export interface ReorderableSectionItem {
   readonly ref: WorkspaceRef;
   readonly state: WorkspaceSidebarState;

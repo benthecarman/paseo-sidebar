@@ -1,5 +1,7 @@
 import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
+  useActionHandler,
+  useActionScope,
   useHosts,
   usePaseo,
   useRpc,
@@ -21,6 +23,7 @@ import {
 } from "react";
 import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import {
+  BABYSIT_META_KEY,
   DEFAULT_SIDEBAR_STATE,
   SNOOZE_META_KEY,
   STATE_META_KEY,
@@ -39,6 +42,18 @@ import {
   createSidebarWorkspaceQuery,
   type SidebarSection,
 } from "../shared/sections";
+import {
+  buildPrimaryShelfTargets,
+  buildVisibleShortcutTargets,
+  resolveAdjacentWorkspace,
+  resolveNextWorkspaceAfterLeavingPrimary,
+  resolveToggleSettleDecision,
+  resolveWorkspaceByIndex,
+  SIDEBAR_ACTION_IDS,
+  SIDEBAR_JUMP_ACTION_IDS,
+  SIDEBAR_SCOPE_NAME,
+  SidebarUndoStack,
+} from "../shared/shortcuts";
 import {
   DEFAULT_HOST_SETTINGS,
   DEFAULT_LAYOUT_SETTINGS,
@@ -59,6 +74,7 @@ import {
   moveWorkspaceInSection,
   requestImmediateGitHubCheck,
   requestRegenerateTitle,
+  restoreWorkspaceSidebarSnapshot,
   setManualGitHubTarget,
   settleWorkspace,
   snoozeWorkspaceGitHub,
@@ -350,8 +366,39 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const toggleSettledShelf = useCallback(() => toggleShelf("settled"), [toggleShelf]);
   const toggleHiddenShelf = useCallback(() => toggleShelf("hidden"), [toggleShelf]);
 
-  const actionDepsRef = useRef({ paseo, navigation: view.navigation, toast, stickyReview });
-  actionDepsRef.current = { paseo, navigation: view.navigation, toast, stickyReview };
+  const actionDepsRef = useRef({
+    paseo,
+    navigation: view.navigation,
+    toast,
+    stickyReview,
+    wakeOnAgentAttention: hostValues.wakeOnAgentAttention,
+  });
+  actionDepsRef.current = {
+    paseo,
+    navigation: view.navigation,
+    toast,
+    stickyReview,
+    wakeOnAgentAttention: hostValues.wakeOnAgentAttention,
+  };
+
+  const undoStackRef = useRef<SidebarUndoStack | null>(null);
+  if (undoStackRef.current === null) {
+    undoStackRef.current = new SidebarUndoStack();
+  }
+
+  const shortcutStateRef = useRef<{
+    activeWorkspace: WorkspaceRef | null;
+    activeKey: string | null;
+    visibleTargets: readonly WorkspaceRef[];
+    primaryTargets: readonly WorkspaceRef[];
+  }>({
+    activeWorkspace: null,
+    activeKey: null,
+    visibleTargets: EMPTY_REFS,
+    primaryTargets: EMPTY_REFS,
+  });
+
+  const activeSnapshotRef = useRef<PluginWorkspaceSnapshot | null>(null);
 
   const runAction = useCallback(async (fn: () => Promise<void>) => {
     try {
@@ -360,6 +407,100 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       actionDepsRef.current.toast.error(error instanceof Error ? error.message : String(error));
     }
   }, []);
+
+  const readUndoSourceForRef = useCallback((ref: WorkspaceRef) => {
+    if (activeSnapshotRef.current?.ref.key === ref.key) {
+      const snap = activeSnapshotRef.current;
+      return {
+        ref: snap.ref,
+        title: snap.title ?? snap.name,
+        pinnedAt: snap.pinnedAt,
+        metadata: snap.metadata,
+      };
+    }
+    const raw = actionDepsRef.current.paseo.workspaces.ref(ref).current();
+    if (!raw) return null;
+    return {
+      ref,
+      title: raw.title ?? raw.name,
+      pinnedAt: raw.pinnedAt ?? null,
+      metadata: optimisticMetadata.apply(ref.key, raw.metadata) ?? raw.metadata,
+    };
+  }, []);
+
+  const readCurrentPinnedForRef = useCallback(
+    async (ref: WorkspaceRef): Promise<boolean | undefined> => {
+      if (activeSnapshotRef.current?.ref.key === ref.key) {
+        return activeSnapshotRef.current.pinnedAt !== null;
+      }
+      const handle = actionDepsRef.current.paseo.workspaces.ref(ref);
+      const raw = handle.current() ?? (await handle.refresh().catch(() => null));
+      return raw ? raw.pinnedAt !== null : undefined;
+    },
+    [],
+  );
+
+  const loadActiveOverlaidSnapshot = useCallback(
+    async (ref: WorkspaceRef): Promise<PluginWorkspaceSnapshot | null> => {
+      if (activeSnapshotRef.current?.ref.key === ref.key) {
+        return overlayWorkspaceSnapshot(activeSnapshotRef.current);
+      }
+      const handle = actionDepsRef.current.paseo.workspaces.ref(ref);
+      const raw = handle.current() ?? (await handle.refresh().catch(() => null));
+      if (!raw) return null;
+      const metadata = optimisticMetadata.apply(ref.key, raw.metadata) ?? raw.metadata;
+      return {
+        ref,
+        id: raw.id,
+        hostId: ref.hostId,
+        name: raw.name,
+        title: raw.title,
+        branch: raw.branch,
+        directory: raw.workspaceDirectory,
+        pinnedAt: raw.pinnedAt,
+        indicator: "idle",
+        lastPromptAt: null,
+        metadata,
+      } as unknown as PluginWorkspaceSnapshot;
+    },
+    [],
+  );
+
+  const planNextAfterLeavingPrimary = useCallback((ref: WorkspaceRef): WorkspaceRef | null => {
+    if (ref.key !== shortcutStateRef.current.activeKey) return null;
+    return resolveNextWorkspaceAfterLeavingPrimary(
+      shortcutStateRef.current.primaryTargets,
+      ref.key,
+    );
+  }, []);
+
+  const recordUndoSnapshot = useCallback(
+    (
+      snapshot: {
+        readonly ref: WorkspaceRef;
+        readonly title: string | null;
+        readonly name?: string;
+        readonly pinnedAt: string | null | undefined;
+        readonly metadata?: Readonly<Record<string, unknown>> | null;
+      } | null,
+      actionLabel: string,
+      navigateBackOnUndo = false,
+    ) => {
+      if (!snapshot) return;
+      undoStackRef.current?.push({
+        ref: snapshot.ref,
+        title: snapshot.title ?? snapshot.name ?? snapshot.ref.id,
+        actionLabel,
+        previousPinned: snapshot.pinnedAt !== null,
+        previousState: readSidebarState(snapshot.metadata),
+        previousSnooze: readWorkspaceSnooze(snapshot.metadata),
+        previousBabysit: snapshot.metadata?.[BABYSIT_META_KEY] ?? null,
+        navigateBackOnUndo,
+        recordedAtMs: Date.now(),
+      });
+    },
+    [],
+  );
 
   // Permanently stable row callbacks so memoized WorkspaceRows never re-render on unrelated updates.
   const callbacks = useMemo<WorkspaceRowCallbacks>(
@@ -371,32 +512,58 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
         actionDepsRef.current.navigation.openWorkspace(ref);
       },
       onMoveToAction: (ref, isPinned, state) => {
-        void runAction(() =>
-          moveToActionWorkspace(actionDepsRef.current.paseo, ref, isPinned, state),
-        );
+        void runAction(async () => {
+          const before = readUndoSourceForRef(ref);
+          await moveToActionWorkspace(actionDepsRef.current.paseo, ref, isPinned, state);
+          recordUndoSnapshot(before, "Moved to Action");
+        });
       },
       onMoveToReview: (ref, state) => {
-        void runAction(() => moveToReviewWorkspace(actionDepsRef.current.paseo, ref, state));
+        void runAction(async () => {
+          const before = readUndoSourceForRef(ref);
+          await moveToReviewWorkspace(actionDepsRef.current.paseo, ref, state);
+          recordUndoSnapshot(before, "Moved to Review");
+        });
       },
       onSnooze: (ref, anchor) => setSnoozeTarget({ ref, anchor, initialMode: "menu" }),
       onWake: (ref, state) => {
-        void runAction(() => wakeWorkspace(actionDepsRef.current.paseo, ref, state));
+        void runAction(async () => {
+          const before = readUndoSourceForRef(ref);
+          await wakeWorkspace(actionDepsRef.current.paseo, ref, state);
+          recordUndoSnapshot(before, "Woke");
+        });
       },
       onSettle: (ref, isPinned, state) => {
-        void runAction(() => settleWorkspace(actionDepsRef.current.paseo, ref, isPinned, state));
+        void runAction(async () => {
+          const before = readUndoSourceForRef(ref);
+          const nextRef = planNextAfterLeavingPrimary(ref);
+          await settleWorkspace(actionDepsRef.current.paseo, ref, isPinned, state);
+          recordUndoSnapshot(before, "Settled", nextRef !== null);
+          if (nextRef) {
+            actionDepsRef.current.navigation.openWorkspace(nextRef);
+          }
+        });
       },
       onUnsettle: (ref, state) => {
-        void runAction(() => unsettleWorkspace(actionDepsRef.current.paseo, ref, state));
+        void runAction(async () => {
+          const before = readUndoSourceForRef(ref);
+          await unsettleWorkspace(actionDepsRef.current.paseo, ref, state);
+          recordUndoSnapshot(before, "Un-settled");
+        });
       },
       onUnhide: (ref, state) => {
-        void runAction(() => unhideWorkspace(actionDepsRef.current.paseo, ref, state));
+        void runAction(async () => {
+          const before = readUndoSourceForRef(ref);
+          await unhideWorkspace(actionDepsRef.current.paseo, ref, state);
+          recordUndoSnapshot(before, "Unhid");
+        });
       },
       onOpenMenu: (ref, section, anchor) => setMenuTarget({ ref, section, anchor }),
       onRowNode: (key, node) => {
         hoverTrackerRef.current?.registerRowNode(key, node);
       },
     }),
-    [runAction],
+    [planNextAfterLeavingPrimary, readUndoSourceForRef, recordUndoSnapshot, runAction],
   );
 
   const { colors } = stableTheme;
@@ -468,6 +635,232 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   );
   const remainingSettled = Math.max(0, buckets.settled.length - visibleSettled.length);
 
+  const visibleShortcutTargets = useMemo(
+    () =>
+      buildVisibleShortcutTargets({
+        buckets,
+        visibleSettled,
+        triageShelves,
+        collapsedShelves: layoutValues.collapsedShelves,
+        activeKey,
+      }),
+    [buckets, visibleSettled, triageShelves, layoutValues.collapsedShelves, activeKey],
+  );
+
+  const primaryShelfTargets = useMemo(
+    () =>
+      buildPrimaryShelfTargets({
+        buckets,
+        triageShelves,
+        collapsedShelves: layoutValues.collapsedShelves,
+        activeKey,
+      }),
+    [buckets, triageShelves, layoutValues.collapsedShelves, activeKey],
+  );
+
+  shortcutStateRef.current = {
+    activeWorkspace,
+    activeKey,
+    visibleTargets: visibleShortcutTargets,
+    primaryTargets: primaryShelfTargets,
+  };
+
+  // Activate the Better Sidebar scope while mounted (and no modal is open) so scoped
+  // keybindings walk Better Sidebar's shelf order and overtake Paseo's default sidebar keys.
+  const sidebarScope = useActionScope(SIDEBAR_SCOPE_NAME, { active: !hasOpenModal });
+
+  const handleNavigateAdjacent = useCallback((direction: -1 | 1) => {
+    const { visibleTargets, activeKey: currentKey } = shortcutStateRef.current;
+    const target = resolveAdjacentWorkspace(visibleTargets, currentKey, direction);
+    if (target) {
+      actionDepsRef.current.navigation.openWorkspace(target);
+    }
+  }, []);
+
+  const handleJumpIndex = useCallback((oneBasedIndex: number) => {
+    const { visibleTargets, activeKey: currentKey } = shortcutStateRef.current;
+    const target = resolveWorkspaceByIndex(visibleTargets, oneBasedIndex);
+    if (target && target.key !== currentKey) {
+      actionDepsRef.current.navigation.openWorkspace(target);
+    }
+  }, []);
+
+  useActionHandler(
+    SIDEBAR_ACTION_IDS.previousWorkspace,
+    () => handleNavigateAdjacent(-1),
+    { scope: sidebarScope },
+  );
+  useActionHandler(
+    SIDEBAR_ACTION_IDS.nextWorkspace,
+    () => handleNavigateAdjacent(1),
+    { scope: sidebarScope },
+  );
+  useActionHandler(SIDEBAR_JUMP_ACTION_IDS[0], () => handleJumpIndex(1), { scope: sidebarScope });
+  useActionHandler(SIDEBAR_JUMP_ACTION_IDS[1], () => handleJumpIndex(2), { scope: sidebarScope });
+  useActionHandler(SIDEBAR_JUMP_ACTION_IDS[2], () => handleJumpIndex(3), { scope: sidebarScope });
+  useActionHandler(SIDEBAR_JUMP_ACTION_IDS[3], () => handleJumpIndex(4), { scope: sidebarScope });
+  useActionHandler(SIDEBAR_JUMP_ACTION_IDS[4], () => handleJumpIndex(5), { scope: sidebarScope });
+  useActionHandler(SIDEBAR_JUMP_ACTION_IDS[5], () => handleJumpIndex(6), { scope: sidebarScope });
+  useActionHandler(SIDEBAR_JUMP_ACTION_IDS[6], () => handleJumpIndex(7), { scope: sidebarScope });
+  useActionHandler(SIDEBAR_JUMP_ACTION_IDS[7], () => handleJumpIndex(8), { scope: sidebarScope });
+  useActionHandler(SIDEBAR_JUMP_ACTION_IDS[8], () => handleJumpIndex(9), { scope: sidebarScope });
+
+  useActionHandler(
+    SIDEBAR_ACTION_IDS.toggleSettle,
+    () => {
+      const targetRef = shortcutStateRef.current.activeWorkspace;
+      if (!targetRef) return { handled: false } as const;
+      return runAction(async () => {
+        const snapshot = await loadActiveOverlaidSnapshot(targetRef);
+        if (!snapshot) return;
+        const state = readSidebarState(snapshot.metadata);
+        const snooze = readWorkspaceSnooze(snapshot.metadata);
+        const title = snapshot.title ?? snapshot.name;
+        const decision = resolveToggleSettleDecision({
+          snapshot,
+          state,
+          snooze,
+          nowMs: Date.now(),
+          wakeOnAgentAttention: actionDepsRef.current.wakeOnAgentAttention,
+        });
+        if (decision === "wake") {
+          await wakeWorkspace(actionDepsRef.current.paseo, snapshot.ref, state);
+          recordUndoSnapshot(snapshot, "Woke");
+          actionDepsRef.current.toast.show(`Woke "${title}"`, { durationMs: 4500 });
+          return;
+        }
+        if (decision === "unsettle") {
+          await unsettleWorkspace(actionDepsRef.current.paseo, snapshot.ref, state);
+          recordUndoSnapshot(snapshot, "Un-settled");
+          actionDepsRef.current.toast.show(`Un-settled "${title}"`, { durationMs: 4500 });
+          return;
+        }
+        const nextRef = planNextAfterLeavingPrimary(snapshot.ref);
+        await settleWorkspace(
+          actionDepsRef.current.paseo,
+          snapshot.ref,
+          snapshot.pinnedAt !== null,
+          state,
+        );
+        recordUndoSnapshot(snapshot, "Settled", nextRef !== null);
+        if (nextRef) {
+          actionDepsRef.current.navigation.openWorkspace(nextRef);
+        }
+        actionDepsRef.current.toast.show(`Settled "${title}"`, { durationMs: 4500 });
+      });
+    },
+    { scope: sidebarScope },
+  );
+
+  useActionHandler(
+    SIDEBAR_ACTION_IDS.togglePin,
+    () => {
+      const targetRef = shortcutStateRef.current.activeWorkspace;
+      if (!targetRef) return { handled: false } as const;
+      return runAction(async () => {
+        const snapshot = await loadActiveOverlaidSnapshot(targetRef);
+        if (!snapshot) return;
+        const state = readSidebarState(snapshot.metadata);
+        const wasPinned = snapshot.pinnedAt !== null;
+        const title = snapshot.title ?? snapshot.name;
+        await togglePinWorkspace(actionDepsRef.current.paseo, snapshot.ref, wasPinned, state);
+        const label = wasPinned ? "Unpinned" : "Pinned";
+        recordUndoSnapshot(snapshot, label);
+        actionDepsRef.current.toast.show(`${label} "${title}"`, { durationMs: 4500 });
+      });
+    },
+    { scope: sidebarScope },
+  );
+
+  useActionHandler(
+    SIDEBAR_ACTION_IDS.toggleHide,
+    () => {
+      const targetRef = shortcutStateRef.current.activeWorkspace;
+      if (!targetRef) return { handled: false } as const;
+      return runAction(async () => {
+        const snapshot = await loadActiveOverlaidSnapshot(targetRef);
+        if (!snapshot) return;
+        const state = readSidebarState(snapshot.metadata);
+        const title = snapshot.title ?? snapshot.name;
+        if (state.hidden) {
+          await unhideWorkspace(actionDepsRef.current.paseo, snapshot.ref, state);
+          recordUndoSnapshot(snapshot, "Unhid");
+          actionDepsRef.current.toast.show(`Unhid "${title}"`, { durationMs: 4500 });
+          return;
+        }
+        const nextRef = planNextAfterLeavingPrimary(snapshot.ref);
+        await hideWorkspace(
+          actionDepsRef.current.paseo,
+          snapshot.ref,
+          snapshot.pinnedAt !== null,
+          state,
+        );
+        recordUndoSnapshot(snapshot, "Hid", nextRef !== null);
+        if (nextRef) {
+          actionDepsRef.current.navigation.openWorkspace(nextRef);
+        }
+        actionDepsRef.current.toast.show(`Hid "${title}"`, { durationMs: 4500 });
+      });
+    },
+    { scope: sidebarScope },
+  );
+
+  useActionHandler(
+    SIDEBAR_ACTION_IDS.toggleAction,
+    () => {
+      const targetRef = shortcutStateRef.current.activeWorkspace;
+      if (!targetRef) return { handled: false } as const;
+      return runAction(async () => {
+        const snapshot = await loadActiveOverlaidSnapshot(targetRef);
+        if (!snapshot) return;
+        const state = readSidebarState(snapshot.metadata);
+        const title = snapshot.title ?? snapshot.name;
+        if (state.action) {
+          await moveToReviewWorkspace(actionDepsRef.current.paseo, snapshot.ref, state);
+          recordUndoSnapshot(snapshot, "Moved to Review");
+          actionDepsRef.current.toast.show(`Moved "${title}" to Review`, { durationMs: 4500 });
+          return;
+        }
+        await moveToActionWorkspace(
+          actionDepsRef.current.paseo,
+          snapshot.ref,
+          snapshot.pinnedAt !== null,
+          state,
+        );
+        recordUndoSnapshot(snapshot, "Moved to Action");
+        actionDepsRef.current.toast.show(`Moved "${title}" to Action`, { durationMs: 4500 });
+      });
+    },
+    { scope: sidebarScope },
+  );
+
+  useActionHandler(
+    SIDEBAR_ACTION_IDS.undoLastAction,
+    () => {
+      const entry = undoStackRef.current?.pop(Date.now()) ?? null;
+      if (!entry) {
+        actionDepsRef.current.toast.show("Nothing to undo", { durationMs: 2500 });
+        return;
+      }
+      return runAction(async () => {
+        const currentPinned = await readCurrentPinnedForRef(entry.ref);
+        await restoreWorkspaceSidebarSnapshot(
+          actionDepsRef.current.paseo,
+          entry.ref,
+          entry,
+          currentPinned,
+        );
+        if (entry.navigateBackOnUndo) {
+          actionDepsRef.current.navigation.openWorkspace(entry.ref);
+        }
+        actionDepsRef.current.toast.show(`Undid: ${entry.actionLabel} "${entry.title}"`, {
+          durationMs: 4000,
+        });
+      });
+    },
+    { scope: sidebarScope },
+  );
+
   const hasBelowPinned = triageShelves
     ? buckets.action.length > 0 || buckets.review.length > 0 || buckets.running.length > 0
     : buckets.active.length > 0;
@@ -496,6 +889,9 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       {/* Targeted lightweight background observers (active workspace, 1 timer, title errors) */}
       {soonestTimeSnoozeRef ? (
         <SnoozeWakeScheduler reference={soonestTimeSnoozeRef} nowMs={nowMs} onWake={setNowMs} />
+      ) : null}
+      {activeWorkspace ? (
+        <ActiveSnapshotObserver reference={activeWorkspace} snapshotRef={activeSnapshotRef} />
       ) : null}
       {activeWorkspace && !stickyReview ? (
         <ActiveWokeClearer reference={activeWorkspace} paseo={paseo} />
@@ -711,7 +1107,10 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           hostValues={hostValues}
           theme={stableTheme}
           paseo={paseo}
+          navigation={view.navigation}
           runAction={runAction}
+          recordUndo={recordUndoSnapshot}
+          planNextAfterLeavingPrimary={planNextAfterLeavingPrimary}
           onClose={() => setSnoozeTarget(null)}
         />
       ) : null}
@@ -735,8 +1134,11 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
           hostValues={hostValues}
           theme={stableTheme}
           paseo={paseo}
+          navigation={view.navigation}
           toast={toast}
           runAction={runAction}
+          recordUndo={recordUndoSnapshot}
+          planNextAfterLeavingPrimary={planNextAfterLeavingPrimary}
           onClose={() => setMenuTarget(null)}
           onOpenSnooze={(ref, initialMode) =>
             setSnoozeTarget({ ref, anchor: null, initialMode })
@@ -781,6 +1183,30 @@ const SnoozeWakeScheduler = memo(function SnoozeWakeScheduler({
     return () => clearTimeout(handle);
   }, [untilMs, nowMs, onWake]);
 
+  return null;
+});
+
+/**
+ * Keeps a ref to the currently active workspace's live overlaid snapshot without re-rendering
+ * the full sidebar when only that workspace updates.
+ */
+const ActiveSnapshotObserver = memo(function ActiveSnapshotObserver({
+  reference,
+  snapshotRef,
+}: {
+  readonly reference: WorkspaceRef;
+  readonly snapshotRef: { current: PluginWorkspaceSnapshot | null };
+}) {
+  const snapshot = useOverlaidWorkspace(reference);
+  snapshotRef.current = snapshot;
+  useEffect(() => {
+    snapshotRef.current = snapshot;
+    return () => {
+      if (snapshotRef.current?.ref.key === reference.key) {
+        snapshotRef.current = null;
+      }
+    };
+  }, [reference.key, snapshot, snapshotRef]);
   return null;
 });
 
@@ -879,7 +1305,10 @@ function SnoozeModalHost({
   hostValues,
   theme,
   paseo,
+  navigation,
   runAction,
+  recordUndo,
+  planNextAfterLeavingPrimary,
   onClose,
 }: {
   readonly target: {
@@ -891,7 +1320,14 @@ function SnoozeModalHost({
   readonly hostValues: SidebarHostValues;
   readonly theme: PluginTheme;
   readonly paseo: ReturnType<typeof usePaseo>;
+  readonly navigation: PluginSidebarViewProps["navigation"];
   readonly runAction: (fn: () => Promise<void>) => Promise<void>;
+  readonly recordUndo: (
+    snapshot: PluginWorkspaceSnapshot | null,
+    actionLabel: string,
+    navigateBackOnUndo?: boolean,
+  ) => void;
+  readonly planNextAfterLeavingPrimary: (ref: WorkspaceRef) => WorkspaceRef | null;
   readonly onClose: () => void;
 }) {
   const snapshot = useOverlaidWorkspace(target.ref);
@@ -918,11 +1354,21 @@ function SnoozeModalHost({
       theme={theme}
       onSnoozeTime={async (snoozedUntil) => {
         if (!snapshot) return;
-        await runAction(() => snoozeWorkspaceTime(paseo, snapshot.ref, state, snoozedUntil));
+        await runAction(async () => {
+          const nextRef = planNextAfterLeavingPrimary(snapshot.ref);
+          await snoozeWorkspaceTime(paseo, snapshot.ref, state, snoozedUntil);
+          recordUndo(snapshot, "Snoozed", nextRef !== null);
+          if (nextRef) navigation.openWorkspace(nextRef);
+        });
       }}
       onSnoozeGitHub={async (input) => {
         if (!snapshot) return;
-        await runAction(() => snoozeWorkspaceGitHub(paseo, snapshot.ref, state, input));
+        await runAction(async () => {
+          const nextRef = planNextAfterLeavingPrimary(snapshot.ref);
+          await snoozeWorkspaceGitHub(paseo, snapshot.ref, state, input);
+          recordUndo(snapshot, "Snoozed", nextRef !== null);
+          if (nextRef) navigation.openWorkspace(nextRef);
+        });
       }}
     />
   );
@@ -936,8 +1382,11 @@ function WorkspaceMenuModalHost({
   hostValues,
   theme,
   paseo,
+  navigation,
   toast,
   runAction,
+  recordUndo,
+  planNextAfterLeavingPrimary,
   onClose,
   onOpenSnooze,
   onOpenLinkModal,
@@ -953,8 +1402,15 @@ function WorkspaceMenuModalHost({
   readonly hostValues: SidebarHostValues;
   readonly theme: PluginTheme;
   readonly paseo: ReturnType<typeof usePaseo>;
+  readonly navigation: PluginSidebarViewProps["navigation"];
   readonly toast: ReturnType<typeof useToast>;
   readonly runAction: (fn: () => Promise<void>) => Promise<void>;
+  readonly recordUndo: (
+    snapshot: PluginWorkspaceSnapshot | null,
+    actionLabel: string,
+    navigateBackOnUndo?: boolean,
+  ) => void;
+  readonly planNextAfterLeavingPrimary: (ref: WorkspaceRef) => WorkspaceRef | null;
   readonly onClose: () => void;
   readonly onOpenSnooze: (ref: WorkspaceRef, initialMode: SnoozeModalInitialMode) => void;
   readonly onOpenLinkModal: (ref: WorkspaceRef) => void;
@@ -1019,19 +1475,25 @@ function WorkspaceMenuModalHost({
         theme={theme}
         onTogglePin={() => {
           if (!snapshot) return;
-          void runAction(() =>
-            togglePinWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state),
-          );
+          void runAction(async () => {
+            const wasPinned = snapshot.pinnedAt !== null;
+            await togglePinWorkspace(paseo, snapshot.ref, wasPinned, state);
+            recordUndo(snapshot, wasPinned ? "Unpinned" : "Pinned");
+          });
         }}
         onMoveToAction={() => {
           if (!snapshot) return;
-          void runAction(() =>
-            moveToActionWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state),
-          );
+          void runAction(async () => {
+            await moveToActionWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state);
+            recordUndo(snapshot, "Moved to Action");
+          });
         }}
         onMoveToReview={() => {
           if (!snapshot) return;
-          void runAction(() => moveToReviewWorkspace(paseo, snapshot.ref, state));
+          void runAction(async () => {
+            await moveToReviewWorkspace(paseo, snapshot.ref, state);
+            recordUndo(snapshot, "Moved to Review");
+          });
         }}
         onMoveUp={() => {
           if (
@@ -1071,21 +1533,29 @@ function WorkspaceMenuModalHost({
             onOpenSnooze(snapshot.ref, "custom-github");
             return;
           }
-          void runAction(() =>
-            snoozeWorkspaceGitHub(paseo, snapshot.ref, state, {
+          void runAction(async () => {
+            const nextRef = planNextAfterLeavingPrimary(snapshot.ref);
+            await snoozeWorkspaceGitHub(paseo, snapshot.ref, state, {
               target: detectedTargets[0]!,
               targets: detectedTargets,
               triggers: hostValues.defaultTriggers,
               fallbackUntil: null,
-            }),
-          );
+            });
+            recordUndo(snapshot, "Snoozed", nextRef !== null);
+            if (nextRef) navigation.openWorkspace(nextRef);
+          });
         }}
         onOpenCustomGitHubSnooze={() => {
           if (snapshot) onOpenSnooze(snapshot.ref, "custom-github");
         }}
         onSnoozeTimePreset={(snoozedUntil) => {
           if (!snapshot) return;
-          void runAction(() => snoozeWorkspaceTime(paseo, snapshot.ref, state, snoozedUntil));
+          void runAction(async () => {
+            const nextRef = planNextAfterLeavingPrimary(snapshot.ref);
+            await snoozeWorkspaceTime(paseo, snapshot.ref, state, snoozedUntil);
+            recordUndo(snapshot, "Snoozed", nextRef !== null);
+            if (nextRef) navigation.openWorkspace(nextRef);
+          });
         }}
         onOpenCustomSnooze={() => {
           if (snapshot) onOpenSnooze(snapshot.ref, "custom-time");
@@ -1095,7 +1565,10 @@ function WorkspaceMenuModalHost({
         }}
         onWake={() => {
           if (!snapshot) return;
-          void runAction(() => wakeWorkspace(paseo, snapshot.ref, state));
+          void runAction(async () => {
+            await wakeWorkspace(paseo, snapshot.ref, state);
+            recordUndo(snapshot, "Woke");
+          });
         }}
         onCheckGitHubNow={() => {
           if (!snapshot || !snooze) return;
@@ -1106,23 +1579,35 @@ function WorkspaceMenuModalHost({
         }}
         onSettle={() => {
           if (!snapshot) return;
-          void runAction(() =>
-            settleWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state),
-          );
+          void runAction(async () => {
+            const nextRef = planNextAfterLeavingPrimary(snapshot.ref);
+            await settleWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state);
+            recordUndo(snapshot, "Settled", nextRef !== null);
+            if (nextRef) navigation.openWorkspace(nextRef);
+          });
         }}
         onUnsettle={() => {
           if (!snapshot) return;
-          void runAction(() => unsettleWorkspace(paseo, snapshot.ref, state));
+          void runAction(async () => {
+            await unsettleWorkspace(paseo, snapshot.ref, state);
+            recordUndo(snapshot, "Un-settled");
+          });
         }}
         onHide={() => {
           if (!snapshot) return;
-          void runAction(() =>
-            hideWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state),
-          );
+          void runAction(async () => {
+            const nextRef = planNextAfterLeavingPrimary(snapshot.ref);
+            await hideWorkspace(paseo, snapshot.ref, snapshot.pinnedAt !== null, state);
+            recordUndo(snapshot, "Hid", nextRef !== null);
+            if (nextRef) navigation.openWorkspace(nextRef);
+          });
         }}
         onUnhide={() => {
           if (!snapshot) return;
-          void runAction(() => unhideWorkspace(paseo, snapshot.ref, state));
+          void runAction(async () => {
+            await unhideWorkspace(paseo, snapshot.ref, state);
+            recordUndo(snapshot, "Unhid");
+          });
         }}
         onToggleBabysit={() => {
           if (!snapshot) return;
