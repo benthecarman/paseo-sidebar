@@ -14,6 +14,10 @@ import {
   SIDEBAR_SCOPE_NAME,
 } from "./shared/shortcuts";
 import {
+  NewWorkspaceComposerObserver,
+  NewWorkspaceSetupObserver,
+} from "./client/draft-store";
+import {
   createInboxSidebarSettingsScreen,
   INBOX_SIDEBAR_VIEW_ID,
 } from "./client/settings-screen";
@@ -54,6 +58,20 @@ export default function contribute(client: PluginClientContext) {
       title: "Better Sidebar",
       icon: "Inbox",
       Component: createInboxSidebarSettingsScreen(client.sidebarView),
+    }),
+  );
+
+  // Invisible New Workspace observers powering sidebar click-away drafts.
+  track(
+    client.addComposerItem({
+      id: "new-workspace-draft-observer",
+      Component: NewWorkspaceComposerObserver,
+    }),
+  );
+  track(
+    client.addNewWorkspaceItem({
+      id: "new-workspace-setup-observer",
+      Component: NewWorkspaceSetupObserver,
     }),
   );
 

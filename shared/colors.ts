@@ -47,6 +47,17 @@ function parseRgbChannels(color: string): readonly [number, number, number] | nu
 }
 
 /**
+ * Returns an `rgba(...)` variant of a hex or rgb(a) color string with the requested alpha.
+ * Falls back to the original color string if it cannot be parsed.
+ */
+export function withAlpha(color: string, alpha: number): string {
+  const rgb = parseRgbChannels(color);
+  if (!rgb) return color;
+  const clamped = Math.max(0, Math.min(1, alpha));
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${clamped})`;
+}
+
+/**
  * Returns true when a theme's primary surface color is dark.
  * Falls back to true (dark) if the color string cannot be parsed.
  */

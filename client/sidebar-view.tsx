@@ -1,13 +1,16 @@
 import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
+  openExternalUrl,
   useActionHandler,
   useActionScope,
   useHosts,
   usePaseo,
+  useProjects,
   useRpc,
   useSettings,
   useWorkspaces,
   type PluginSidebarViewProps,
+  type ProjectRef,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
@@ -22,6 +25,13 @@ import {
   useState,
 } from "react";
 import { Platform, Pressable, ScrollView, Text, View } from "react-native";
+import {
+  DRAFT_ORIGIN_META_KEY,
+  draftTargetKey,
+  formatDraftPreview,
+  sidebarDraftsSettings,
+  type SidebarDraft,
+} from "../shared/drafts";
 import {
   BABYSIT_META_KEY,
   DEFAULT_SIDEBAR_STATE,
@@ -64,6 +74,8 @@ import {
 } from "../shared/settings";
 import { rowHighlightColors } from "../shared/colors";
 import { resolveSidebarTypography, sameThemeFontSizes } from "../shared/typography";
+import { DraftRow } from "./draft-row";
+import { sidebarDraftBridge, useSidebarDrafts } from "./draft-store";
 import { LinkGitHubModal } from "./link-github-modal";
 import { SnoozeModal, type SnoozeModalInitialMode } from "./snooze-modal";
 import {
@@ -176,8 +188,11 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const toast = useToast();
   const ensureMonitor = useRpc(ensureMonitorRpc);
   const hosts = useHosts();
+  const projects = useProjects();
   const layoutSettings = useSettings(sidebarLayoutSettings);
   const hostSettings = useSettings(sidebarHostSettings);
+  const draftsSettings = useSettings(sidebarDraftsSettings);
+  const draftStore = useSidebarDrafts();
   const stableTheme = useStableTheme(view.theme);
 
   const layoutValues =
@@ -192,6 +207,59 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   useEffect(() => {
     void ensureMonitor({}).catch(() => {});
   }, [ensureMonitor]);
+
+  // Serialize per-device draft persistence so rapid edits never conflict on revision.
+  const draftsSettingsRef = useRef(draftsSettings);
+  draftsSettingsRef.current = draftsSettings;
+  const pendingDraftsSaveRef = useRef<readonly SidebarDraft[] | null>(null);
+  const isSavingDraftsRef = useRef(false);
+
+  const flushPendingDraftsSave = useCallback(() => {
+    if (isSavingDraftsRef.current) return;
+    const next = pendingDraftsSaveRef.current;
+    const current = draftsSettingsRef.current;
+    if (!next || current.status !== "ready") return;
+    pendingDraftsSaveRef.current = null;
+    isSavingDraftsRef.current = true;
+    void current
+      .save({ drafts: [...next] }, current.revision)
+      .catch(() => {})
+      .finally(() => {
+        isSavingDraftsRef.current = false;
+        if (pendingDraftsSaveRef.current) {
+          setTimeout(flushPendingDraftsSave, 0);
+        }
+      });
+  }, []);
+
+  useEffect(() => {
+    if (draftsSettings.status !== "ready") return;
+    sidebarDraftBridge.bindPersistence(draftsSettings.values.drafts, (nextDrafts) => {
+      pendingDraftsSaveRef.current = nextDrafts;
+      flushPendingDraftsSave();
+    });
+    flushPendingDraftsSave();
+  }, [
+    draftsSettings.status,
+    draftsSettings.status === "ready" ? draftsSettings.revision : null,
+    flushPendingDraftsSave,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      sidebarDraftBridge.bindPersistence(null, null);
+    };
+  }, []);
+
+  const projectRefByHostAndId = useMemo(() => {
+    const map = new Map<string, ProjectRef>();
+    for (const ref of projects) {
+      map.set(`${ref.hostId}:${ref.id}`, ref);
+    }
+    return map;
+  }, [projects]);
+  const projectRefByHostAndIdRef = useRef(projectRefByHostAndId);
+  projectRefByHostAndIdRef.current = projectRefByHostAndId;
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [settledLimit, setSettledLimit] = useState(SETTLED_PAGE_SIZE);
@@ -319,9 +387,16 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     return map;
   }, [hosts]);
 
-  // Only show host badge on rows when visible workspaces actually span multiple hosts.
+  // Only show host badge on rows when visible workspaces or drafts span multiple hosts.
   const showHostLabels = useMemo(() => {
     let firstHostId: string | null = null;
+    for (const draft of draftStore.drafts) {
+      if (firstHostId === null) {
+        firstHostId = draft.hostId;
+      } else if (draft.hostId !== firstHostId) {
+        return true;
+      }
+    }
     const shelves = [
       buckets.pinned,
       buckets.active,
@@ -342,7 +417,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       }
     }
     return false;
-  }, [buckets]);
+  }, [buckets, draftStore.drafts]);
 
   const layoutSettingsRef = useRef(layoutSettings);
   layoutSettingsRef.current = layoutSettings;
@@ -391,15 +466,21 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     undoStackRef.current = new SidebarUndoStack();
   }
 
+  type SidebarNavTarget =
+    | { readonly kind: "draft"; readonly key: string; readonly draft: SidebarDraft }
+    | { readonly kind: "workspace"; readonly key: string; readonly ref: WorkspaceRef };
+
   const shortcutStateRef = useRef<{
     activeWorkspace: WorkspaceRef | null;
     activeKey: string | null;
-    visibleTargets: readonly WorkspaceRef[];
+    activeNavKey: string | null;
+    visibleNavTargets: readonly SidebarNavTarget[];
     primaryTargets: readonly WorkspaceRef[];
   }>({
     activeWorkspace: null,
     activeKey: null,
-    visibleTargets: EMPTY_REFS,
+    activeNavKey: null,
+    visibleNavTargets: [],
     primaryTargets: EMPTY_REFS,
   });
 
@@ -581,6 +662,10 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   const hasOpenModal = snoozeTarget !== null || menuTarget !== null || linkTargetRef !== null;
 
   useEffect(() => {
+    sidebarDraftBridge.setActiveWorkspaceKey(activeKey);
+  }, [activeKey]);
+
+  useEffect(() => {
     if (Platform.OS !== "web" || view.layout.compact) {
       hoverTrackerRef.current?.clearHover();
       return;
@@ -653,16 +738,32 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     [buckets, visiblePrimaryBatch, visibleSettled, triageShelves, layoutValues.collapsedShelves, activeKey],
   );
 
+  const visibleNavTargets = useMemo<readonly SidebarNavTarget[]>(() => {
+    const out: SidebarNavTarget[] = [];
+    for (const draft of draftStore.drafts) {
+      out.push({ kind: "draft", key: draftTargetKey(draft.id), draft });
+    }
+    for (const ref of visibleShortcutTargets) {
+      out.push({ kind: "workspace", key: ref.key, ref });
+    }
+    return out;
+  }, [draftStore.drafts, visibleShortcutTargets]);
+
+  const activeNavKey =
+    draftStore.isNewWorkspaceVisible && draftStore.activeDraftId
+      ? draftTargetKey(draftStore.activeDraftId)
+      : activeKey;
+
   const showShortcutBadges = useShortcutBadgesVisible(!view.layout.compact && !hasOpenModal);
   const shortcutNumberByKey = useMemo(() => {
     if (!showShortcutBadges) return null;
     const map = new Map<string, number>();
-    const limit = Math.min(9, visibleShortcutTargets.length);
+    const limit = Math.min(9, visibleNavTargets.length);
     for (let index = 0; index < limit; index += 1) {
-      map.set(visibleShortcutTargets[index]!.key, index + 1);
+      map.set(visibleNavTargets[index]!.key, index + 1);
     }
     return map;
-  }, [showShortcutBadges, visibleShortcutTargets]);
+  }, [showShortcutBadges, visibleNavTargets]);
 
   const primaryShelfTargets = useMemo(
     () =>
@@ -678,7 +779,8 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   shortcutStateRef.current = {
     activeWorkspace,
     activeKey,
-    visibleTargets: visibleShortcutTargets,
+    activeNavKey,
+    visibleNavTargets,
     primaryTargets: primaryShelfTargets,
   };
 
@@ -686,21 +788,85 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
   // keybindings walk Better Sidebar's shelf order and overtake Paseo's default sidebar keys.
   const sidebarScope = useActionScope(SIDEBAR_SCOPE_NAME, { active: !hasOpenModal });
 
-  const handleNavigateAdjacent = useCallback((direction: -1 | 1) => {
-    const { visibleTargets, activeKey: currentKey } = shortcutStateRef.current;
-    const target = resolveAdjacentWorkspace(visibleTargets, currentKey, direction);
-    if (target) {
-      actionDepsRef.current.navigation.openWorkspace(target);
+  const handleOpenDraft = useCallback((draft: SidebarDraft) => {
+    const result = sidebarDraftBridge.requestRestore(draft);
+    if (result.status === "restored-live") {
+      if (result.targetMismatch) {
+        actionDepsRef.current.toast.show(
+          'Restored draft — switch project to "No project" if needed',
+          { durationMs: 4000 },
+        );
+      }
+      return;
     }
+
+    if (draft.projectId) {
+      const projectRef = projectRefByHostAndIdRef.current.get(
+        `${draft.hostId}:${draft.projectId}`,
+      );
+      if (projectRef) {
+        actionDepsRef.current.navigation.openProject(projectRef);
+        return;
+      }
+      actionDepsRef.current.toast.error(
+        `Project "${draft.projectName ?? draft.projectId}" is unavailable (host may be offline).`,
+      );
+      return;
+    }
+
+    void openExternalUrl("paseo://new").catch(() => {
+      actionDepsRef.current.toast.show(
+        "Press Ctrl+N to open New Workspace and restore this draft",
+        { durationMs: 4500 },
+      );
+    });
   }, []);
 
-  const handleJumpIndex = useCallback((oneBasedIndex: number) => {
-    const { visibleTargets, activeKey: currentKey } = shortcutStateRef.current;
-    const target = resolveWorkspaceByIndex(visibleTargets, oneBasedIndex);
-    if (target && target.key !== currentKey) {
-      actionDepsRef.current.navigation.openWorkspace(target);
-    }
+  const handleDiscardDraft = useCallback((draftId: string) => {
+    const discarded = sidebarDraftBridge.discardDraft(draftId);
+    if (!discarded) return;
+    undoStackRef.current?.push({
+      kind: "draft-discard",
+      draft: discarded,
+      actionLabel: "Discarded draft",
+      recordedAtMs: Date.now(),
+    });
+    const label = formatDraftPreview(discarded.prompt).slice(0, 48);
+    actionDepsRef.current.toast.show(`Discarded draft "${label}"`, { durationMs: 4500 });
   }, []);
+
+  const openNavTarget = useCallback(
+    (target: SidebarNavTarget) => {
+      if (target.kind === "draft") {
+        handleOpenDraft(target.draft);
+      } else {
+        actionDepsRef.current.navigation.openWorkspace(target.ref);
+      }
+    },
+    [handleOpenDraft],
+  );
+
+  const handleNavigateAdjacent = useCallback(
+    (direction: -1 | 1) => {
+      const { visibleNavTargets: targets, activeNavKey: currentKey } = shortcutStateRef.current;
+      const target = resolveAdjacentWorkspace(targets, currentKey, direction);
+      if (target) {
+        openNavTarget(target);
+      }
+    },
+    [openNavTarget],
+  );
+
+  const handleJumpIndex = useCallback(
+    (oneBasedIndex: number) => {
+      const { visibleNavTargets: targets, activeNavKey: currentKey } = shortcutStateRef.current;
+      const target = resolveWorkspaceByIndex(targets, oneBasedIndex);
+      if (target && target.key !== currentKey) {
+        openNavTarget(target);
+      }
+    },
+    [openNavTarget],
+  );
 
   useActionHandler(
     SIDEBAR_ACTION_IDS.previousWorkspace,
@@ -859,6 +1025,12 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
         actionDepsRef.current.toast.show("Nothing to undo", { durationMs: 2500 });
         return;
       }
+      if (entry.kind === "draft-discard") {
+        sidebarDraftBridge.restoreDiscardedDraft(entry.draft);
+        const label = formatDraftPreview(entry.draft.prompt).slice(0, 48);
+        actionDepsRef.current.toast.show(`Restored draft "${label}"`, { durationMs: 4000 });
+        return;
+      }
       return runAction(async () => {
         const currentPinned = await readCurrentPinnedForRef(entry.ref);
         await restoreWorkspaceSidebarSnapshot(
@@ -914,9 +1086,44 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       {activeWorkspace && !stickyReview ? (
         <ActiveWokeClearer reference={activeWorkspace} paseo={paseo} />
       ) : null}
+      {draftStore.drafts.length > 0 ? (
+        <DraftSubmissionWatcher drafts={draftStore.drafts} paseo={paseo} />
+      ) : null}
       <TitleErrorToaster refs={buckets.titleErrors} toast={toast} />
 
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: 6 }}>
+        {/* 0. Saved New Workspace Drafts (amber T3-style cards at top) */}
+        {draftStore.drafts.length > 0 ? (
+          <View style={{ marginBottom: 4 }}>
+            {draftStore.drafts.map((draft) => {
+              const projectRef = draft.projectId
+                ? (projectRefByHostAndId.get(`${draft.hostId}:${draft.projectId}`) ?? null)
+                : null;
+              const draftKey = draftTargetKey(draft.id);
+              return (
+                <DraftRow
+                  key={draft.id}
+                  draft={draft}
+                  projectRef={projectRef}
+                  hostLabel={
+                    showHostLabels
+                      ? (hostLabelsById.get(draft.hostId) ?? (draft.hostLabel || null))
+                      : null
+                  }
+                  isSelected={
+                    draftStore.isNewWorkspaceVisible && draftStore.activeDraftId === draft.id
+                  }
+                  compact={view.layout.compact}
+                  theme={stableTheme}
+                  shortcutNumber={shortcutNumberByKey?.get(draftKey) ?? null}
+                  onOpen={handleOpenDraft}
+                  onDiscard={handleDiscardDraft}
+                />
+              );
+            })}
+          </View>
+        ) : null}
+
         {/* 1. Pinned (no header, subtle bottom divider when followed by primary shelves) */}
         {buckets.pinned.map((ref) => renderRow(ref, "pinned"))}
         {buckets.pinned.length > 0 && hasBelowPinned ? (
@@ -1217,6 +1424,17 @@ const ActiveSnapshotObserver = memo(function ActiveSnapshotObserver({
 }) {
   const snapshot = useOverlaidWorkspace(reference);
   snapshotRef.current = snapshot;
+  const submittedOriginId =
+    typeof snapshot?.metadata?.[DRAFT_ORIGIN_META_KEY] === "string"
+      ? (snapshot.metadata[DRAFT_ORIGIN_META_KEY] as string)
+      : null;
+
+  useEffect(() => {
+    if (submittedOriginId) {
+      sidebarDraftBridge.markDraftSubmitted(submittedOriginId);
+    }
+  }, [submittedOriginId]);
+
   useEffect(() => {
     snapshotRef.current = snapshot;
     return () => {
@@ -1225,6 +1443,44 @@ const ActiveSnapshotObserver = memo(function ActiveSnapshotObserver({
       }
     };
   }, [reference.key, snapshot, snapshotRef]);
+  return null;
+});
+
+/**
+ * Watches for any newly created workspace carrying a saved draft's origin ID (including
+ * background submissions when the user clicked away before creation finished) and clears
+ * the corresponding draft automatically. Mounted only while saved drafts exist.
+ */
+const DraftSubmissionWatcher = memo(function DraftSubmissionWatcher({
+  drafts,
+  paseo,
+}: {
+  readonly drafts: readonly SidebarDraft[];
+  readonly paseo: ReturnType<typeof usePaseo>;
+}) {
+  const draftIdsKey = drafts.map((d) => d.id).join("\0");
+  const matchedRefs = useWorkspaces(
+    useMemo(() => {
+      const idSet = new Set(drafts.map((d) => d.id));
+      return {
+        where: (ws: PluginWorkspaceSnapshot) => {
+          const origin = ws.metadata?.[DRAFT_ORIGIN_META_KEY];
+          return typeof origin === "string" && idSet.has(origin);
+        },
+      };
+    }, [draftIdsKey]),
+  );
+
+  useEffect(() => {
+    for (const ref of matchedRefs) {
+      const current = paseo.workspaces.ref(ref).current();
+      const origin = current?.metadata?.[DRAFT_ORIGIN_META_KEY];
+      if (typeof origin === "string") {
+        sidebarDraftBridge.markDraftSubmitted(origin);
+      }
+    }
+  }, [matchedRefs, paseo]);
+
   return null;
 });
 

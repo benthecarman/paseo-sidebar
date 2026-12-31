@@ -9,6 +9,10 @@ vi.mock("../client/settings-screen", () => ({
 vi.mock("../client/sidebar-view", () => ({
   InboxSidebarView: () => null,
 }));
+vi.mock("../client/draft-store", () => ({
+  NewWorkspaceComposerObserver: () => null,
+  NewWorkspaceSetupObserver: () => null,
+}));
 vi.mock("react-native", () => ({
   Platform: { OS: "web" },
 }));
@@ -438,6 +442,8 @@ describe("index.client contribute registrations", () => {
     const mockClient = {
       addSidebarView: vi.fn(() => () => removed.push("view")),
       addSettingsScreen: vi.fn(() => () => removed.push("settings")),
+      addComposerItem: vi.fn(() => () => removed.push("composer-item")),
+      addNewWorkspaceItem: vi.fn(() => () => removed.push("new-workspace-item")),
       addAction: vi.fn((entry) => {
         actions.push(entry);
         return () => removed.push(`action:${entry.id}`);
@@ -515,6 +521,8 @@ describe("index.client contribute registrations", () => {
     cleanup();
     expect(removed).toContain("view");
     expect(removed).toContain("settings");
+    expect(removed).toContain("composer-item");
+    expect(removed).toContain("new-workspace-item");
     expect(removed).toContain(`key:${SIDEBAR_ACTION_IDS.toggleSettle}`);
     expect(removed).toContain(`action:${SIDEBAR_ACTION_IDS.undoLastAction}`);
   });

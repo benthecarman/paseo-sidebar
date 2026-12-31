@@ -1,4 +1,5 @@
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import type { SidebarDraft } from "./drafts";
 import type { WorkspaceSidebarState, WorkspaceSnooze } from "./metadata";
 import { isSettledWorkspaceResumed } from "./sections";
 import type { SidebarLayoutValues } from "./settings";
@@ -170,11 +171,11 @@ export function buildPrimaryShelfTargets(input: {
   return out;
 }
 
-export function resolveAdjacentWorkspace(
-  targets: readonly WorkspaceRef[],
+export function resolveAdjacentWorkspace<T extends { readonly key: string }>(
+  targets: readonly T[],
   activeKey: string | null,
   direction: -1 | 1,
-): WorkspaceRef | null {
+): T | null {
   if (targets.length === 0) return null;
   const currentIndex = activeKey ? targets.findIndex((ref) => ref.key === activeKey) : -1;
   if (currentIndex === -1) {
@@ -185,10 +186,10 @@ export function resolveAdjacentWorkspace(
   return targets[nextIndex] ?? null;
 }
 
-export function resolveWorkspaceByIndex(
-  targets: readonly WorkspaceRef[],
+export function resolveWorkspaceByIndex<T>(
+  targets: readonly T[],
   oneBasedIndex: number,
-): WorkspaceRef | null {
+): T | null {
   if (!Number.isInteger(oneBasedIndex) || oneBasedIndex < 1) return null;
   return targets[oneBasedIndex - 1] ?? null;
 }
@@ -253,7 +254,8 @@ export function resolveToggleSettleDecision(input: {
   return "settle";
 }
 
-export interface SidebarUndoEntry {
+export interface WorkspaceSidebarUndoEntry {
+  readonly kind?: "workspace";
   readonly ref: WorkspaceRef;
   readonly title: string;
   readonly actionLabel: string;
@@ -264,6 +266,15 @@ export interface SidebarUndoEntry {
   readonly navigateBackOnUndo: boolean;
   readonly recordedAtMs: number;
 }
+
+export interface DraftDiscardUndoEntry {
+  readonly kind: "draft-discard";
+  readonly draft: SidebarDraft;
+  readonly actionLabel: string;
+  readonly recordedAtMs: number;
+}
+
+export type SidebarUndoEntry = WorkspaceSidebarUndoEntry | DraftDiscardUndoEntry;
 
 export class SidebarUndoStack {
   private entries: SidebarUndoEntry[] = [];
