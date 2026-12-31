@@ -43,6 +43,7 @@ function toAutoSettleWorkspaceInput(workspace: PaseoWorkspace): AutoSettleWorksp
     status: workspace.status,
     background: workspace.background,
     archivingAt: workspace.archivingAt,
+    pinned: Boolean(workspace.pinnedAt),
     createdAt: workspace.createdAt,
     lastPromptAt: workspace.lastUserMessageAt,
     statusEnteredAt: workspace.statusEnteredAt,
