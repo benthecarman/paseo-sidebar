@@ -9,8 +9,12 @@ vi.mock("../client/settings-screen", () => ({
 vi.mock("../client/sidebar-view", () => ({
   InboxSidebarView: () => null,
 }));
+vi.mock("react-native", () => ({
+  Platform: { OS: "web" },
+}));
 
 import contribute from "../index.client";
+import { nextShortcutBadgesVisible } from "../client/web";
 import { restoreWorkspaceSidebarSnapshot } from "../client/workspace-actions";
 import {
   BABYSIT_META_KEY,
@@ -20,6 +24,7 @@ import {
   type WorkspaceSidebarState,
   type WorkspaceSnooze,
 } from "../shared/metadata";
+import { isActionWorkspaceResumed, isSettledWorkspaceResumed } from "../shared/sections";
 import type { SidebarLayoutValues } from "../shared/settings";
 
 type CollapsedShelves = SidebarLayoutValues["collapsedShelves"];
@@ -128,15 +133,29 @@ describe("sidebar shortcut navigation helpers", () => {
     expect(targets.map((r) => r.id)).toEqual(["p1", "act1", "rev1", "run1"]);
   });
 
-  it("steps adjacent workspaces with wrap-around and handles missing/single items", () => {
+  it("steps adjacent workspaces in sidebar order without wrapping at the ends", () => {
     const list = [p1, a1, a2];
     expect(resolveAdjacentWorkspace(list, p1.key, 1)?.id).toBe("a1");
-    expect(resolveAdjacentWorkspace(list, a2.key, 1)?.id).toBe("p1");
-    expect(resolveAdjacentWorkspace(list, p1.key, -1)?.id).toBe("a2");
+    expect(resolveAdjacentWorkspace(list, a1.key, 1)?.id).toBe("a2");
+    expect(resolveAdjacentWorkspace(list, a2.key, 1)).toBeNull();
+    expect(resolveAdjacentWorkspace(list, a2.key, -1)?.id).toBe("a1");
+    expect(resolveAdjacentWorkspace(list, p1.key, -1)).toBeNull();
     expect(resolveAdjacentWorkspace(list, null, 1)?.id).toBe("p1");
     expect(resolveAdjacentWorkspace(list, null, -1)?.id).toBe("a2");
     expect(resolveAdjacentWorkspace([p1], p1.key, 1)).toBeNull();
     expect(resolveAdjacentWorkspace([], null, 1)).toBeNull();
+  });
+
+  it("matches rendered primary batch when active rows are progressively mounted", () => {
+    const targets = buildVisibleShortcutTargets({
+      buckets,
+      visiblePrimaryBatch: [a1],
+      visibleSettled: [set1],
+      triageShelves: false,
+      collapsedShelves: ALL_COLLAPSED,
+      activeKey: a1.key,
+    });
+    expect(targets.map((r) => r.id)).toEqual(["p1", "a1"]);
   });
 
   it("jumps to 1-indexed workspace targets", () => {
@@ -235,6 +254,73 @@ describe("resolveToggleSettleDecision", () => {
         nowMs,
       }),
     ).toBe("settle");
+  });
+
+  it("does not unsettle or remove from Action when viewing an old failed session without a new prompt", () => {
+    const settledState: WorkspaceSidebarState = {
+      ...DEFAULT_SIDEBAR_STATE,
+      settled: true,
+      settledAt: "2026-12-31T10:00:00.000Z",
+      settledReason: "manual",
+    };
+    const actionState: WorkspaceSidebarState = {
+      ...DEFAULT_SIDEBAR_STATE,
+      action: true,
+      actionAt: "2026-12-31T10:00:00.000Z",
+    };
+
+    expect(
+      isSettledWorkspaceResumed({
+        state: settledState,
+        indicator: "failed",
+        lastPromptAt: "2026-12-30T10:00:00.000Z",
+      }),
+    ).toBe(false);
+    expect(
+      isActionWorkspaceResumed({
+        state: actionState,
+        indicator: "failed",
+        lastPromptAt: "2026-12-30T10:00:00.000Z",
+      }),
+    ).toBe(false);
+    expect(
+      resolveToggleSettleDecision({
+        snapshot: { indicator: "failed", lastPromptAt: "2026-12-30T10:00:00.000Z" },
+        state: settledState,
+        snooze: null,
+        nowMs,
+      }),
+    ).toBe("unsettle");
+  });
+});
+
+describe("nextShortcutBadgesVisible", () => {
+  it("shows badges while holding Ctrl on Windows/Linux and hides on Shift, other keys, release, or blur", () => {
+    expect(
+      nextShortcutBadgesVisible("keydown", { key: "Control", ctrlKey: true }, false),
+    ).toBe(true);
+    expect(
+      nextShortcutBadgesVisible("keydown", { key: "7", ctrlKey: true }, false),
+    ).toBe(true);
+    expect(
+      nextShortcutBadgesVisible("keydown", { key: "Shift", ctrlKey: true, shiftKey: true }, false),
+    ).toBe(false);
+    expect(
+      nextShortcutBadgesVisible("keydown", { key: "k", ctrlKey: true }, false),
+    ).toBe(false);
+    expect(
+      nextShortcutBadgesVisible("keyup", { key: "Control", ctrlKey: false }, false),
+    ).toBe(false);
+    expect(nextShortcutBadgesVisible("blur", null, false)).toBe(false);
+  });
+
+  it("uses Cmd on macOS", () => {
+    expect(
+      nextShortcutBadgesVisible("keydown", { key: "Meta", metaKey: true }, true),
+    ).toBe(true);
+    expect(
+      nextShortcutBadgesVisible("keydown", { key: "Control", ctrlKey: true }, true),
+    ).toBe(false);
   });
 });
 

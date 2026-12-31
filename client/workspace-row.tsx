@@ -381,6 +381,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   triageShelves = false,
   stickyReview = false,
   babysitByDefault = false,
+  shortcutNumber = null,
   callbacks,
 }: {
   readonly reference: WorkspaceRef;
@@ -394,6 +395,7 @@ export const WorkspaceRow = memo(function WorkspaceRow({
   readonly triageShelves?: boolean;
   readonly stickyReview?: boolean;
   readonly babysitByDefault?: boolean;
+  readonly shortcutNumber?: number | null;
   readonly callbacks: WorkspaceRowCallbacks;
 }) {
   const row = useOverlaidWorkspace(reference, selectRowData);
@@ -680,7 +682,13 @@ export const WorkspaceRow = memo(function WorkspaceRow({
             />
           ) : null}
 
-          {showQuickActions ? (
+          {shortcutNumber !== null ? (
+            <ShortcutNumberBadge
+              number={shortcutNumber}
+              colors={colors}
+              typography={typography}
+            />
+          ) : showQuickActions ? (
             <View style={quickActionsStyle}>
               {section === "snoozed" ? (
                 <ActionIconButton
@@ -1073,7 +1081,13 @@ export const WorkspaceRow = memo(function WorkspaceRow({
           </Text>
         </View>
 
-        {showQuickActions ? (
+        {shortcutNumber !== null ? (
+          <ShortcutNumberBadge
+            number={shortcutNumber}
+            colors={colors}
+            typography={typography}
+          />
+        ) : showQuickActions ? (
           <View style={quickActionsStyle}>
             {triageShelves ? (
               section === "action" ? (
@@ -1227,6 +1241,45 @@ function GitHubMetaLink({
 const underlineTextStyle: TextStyle = {
   textDecorationLine: "underline",
 };
+
+function ShortcutNumberBadge({
+  number,
+  colors,
+  typography,
+}: {
+  readonly number: number;
+  readonly colors: PluginTheme["colors"];
+  readonly typography: SidebarTypography;
+}) {
+  return (
+    <View
+      pointerEvents="none"
+      style={{
+        minWidth: 18,
+        height: 18,
+        paddingHorizontal: 4,
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: 4,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface0,
+        flexShrink: 0,
+      }}
+    >
+      <Text
+        style={{
+          color: colors.foregroundMuted,
+          fontSize: typography.captionSize,
+          lineHeight: typography.captionLineHeight,
+          fontWeight: "500",
+        }}
+      >
+        {number}
+      </Text>
+    </View>
+  );
+}
 
 function ActionIconButton({
   icon,

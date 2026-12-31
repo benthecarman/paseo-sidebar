@@ -54,6 +54,7 @@ export interface SidebarShortcutBuckets {
 
 export interface BuildVisibleShortcutTargetsInput {
   readonly buckets: SidebarShortcutBuckets;
+  readonly visiblePrimaryBatch?: readonly WorkspaceRef[];
   readonly visibleSettled: readonly WorkspaceRef[];
   readonly triageShelves: boolean;
   readonly collapsedShelves: CollapsedShelves;
@@ -100,7 +101,14 @@ function appendShelf(
 export function buildVisibleShortcutTargets(
   input: BuildVisibleShortcutTargetsInput,
 ): WorkspaceRef[] {
-  const { buckets, visibleSettled, triageShelves, collapsedShelves, activeKey } = input;
+  const {
+    buckets,
+    visiblePrimaryBatch,
+    visibleSettled,
+    triageShelves,
+    collapsedShelves,
+    activeKey,
+  } = input;
   const out: WorkspaceRef[] = [];
   const seen = new Set<string>();
 
@@ -108,10 +116,16 @@ export function buildVisibleShortcutTargets(
 
   if (triageShelves) {
     appendShelf(out, seen, buckets.action, collapsedShelves.action, activeKey);
-    appendShelf(out, seen, buckets.review, collapsedShelves.review, activeKey);
+    appendShelf(
+      out,
+      seen,
+      collapsedShelves.review ? buckets.review : (visiblePrimaryBatch ?? buckets.review),
+      collapsedShelves.review,
+      activeKey,
+    );
     appendShelf(out, seen, buckets.running, collapsedShelves.running, activeKey);
   } else {
-    appendUnique(out, seen, buckets.active);
+    appendUnique(out, seen, visiblePrimaryBatch ?? buckets.active);
   }
 
   appendShelf(out, seen, buckets.snoozed, collapsedShelves.snoozed, activeKey);
@@ -166,8 +180,8 @@ export function resolveAdjacentWorkspace(
   if (currentIndex === -1) {
     return direction === 1 ? targets[0]! : targets[targets.length - 1]!;
   }
-  if (targets.length === 1) return null;
-  const nextIndex = (currentIndex + direction + targets.length) % targets.length;
+  const nextIndex = currentIndex + direction;
+  if (nextIndex < 0 || nextIndex >= targets.length) return null;
   return targets[nextIndex] ?? null;
 }
 

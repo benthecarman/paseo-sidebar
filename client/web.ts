@@ -1,5 +1,5 @@
 import { openExternalUrl } from "@getpaseo/plugin/client";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Platform } from "react-native";
 import { isSafeHttpsUrl } from "../shared/safe-content";
 import type { HoverDocumentLike, HoverWindowLike } from "./hover-tracker";
@@ -15,7 +15,19 @@ declare const window: {
   cancelAnimationFrame?(handle: number): void;
 };
 
-declare const document: HoverDocumentLike | undefined;
+declare const document:
+  | (HoverDocumentLike & {
+      readonly hidden?: boolean;
+      addEventListener?(type: string, listener: () => void): void;
+      removeEventListener?(type: string, listener: () => void): void;
+    })
+  | undefined;
+
+declare const navigator:
+  | {
+      readonly platform?: string;
+    }
+  | undefined;
 
 interface WebMouseEventLike {
   readonly clientX?: number;
@@ -28,6 +40,10 @@ interface WebMouseEventLike {
 
 interface WebKeyEventLike {
   readonly key?: string;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly shiftKey?: boolean;
+  readonly altKey?: boolean;
 }
 
 export interface MenuAnchorPoint {
@@ -150,4 +166,81 @@ export function useWebMenuDismiss(open: boolean, onClose: () => void): void {
       window.removeEventListener("resize", onResize);
     };
   }, [open, onClose]);
+}
+
+function isMacWebPlatform(): boolean {
+  if (typeof navigator === "undefined" || typeof navigator.platform !== "string") return false;
+  return /mac/i.test(navigator.platform);
+}
+
+/**
+ * Pure key-event reducer for whether the sidebar 1-9 jump shortcut badges should be shown.
+ * On Linux/Windows: holding Ctrl alone (optionally pressing 1-9). On macOS: holding Cmd alone.
+ */
+export function nextShortcutBadgesVisible(
+  type: "keydown" | "keyup" | "blur",
+  event: WebKeyEventLike | null,
+  isMac: boolean,
+): boolean {
+  if (type === "blur" || !event) return false;
+  const primaryKey = isMac ? "Meta" : "Control";
+  const primaryHeld = isMac ? Boolean(event.metaKey) : Boolean(event.ctrlKey);
+  const otherModifierHeld = isMac
+    ? Boolean(event.ctrlKey || event.altKey || event.shiftKey)
+    : Boolean(event.metaKey || event.altKey || event.shiftKey);
+
+  if (type === "keyup") {
+    if (event.key === primaryKey || !primaryHeld || otherModifierHeld) return false;
+    return true;
+  }
+
+  if (!primaryHeld || otherModifierHeld) return false;
+  const key = event.key ?? "";
+  return key === primaryKey || /^[1-9]$/.test(key);
+}
+
+/**
+ * Tracks whether the user is holding the workspace-jump modifier key (Ctrl on Linux/Windows,
+ * Cmd on macOS) on web/Electron so Better Sidebar can show 1-9 badges on the first 9 rows.
+ */
+export function useShortcutBadgesVisible(enabled: boolean): boolean {
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    if (!enabled || Platform.OS !== "web" || typeof window === "undefined") {
+      setVisible(false);
+      return;
+    }
+    const isMac = isMacWebPlatform();
+    const onKeyDown = (event: WebKeyEventLike) => {
+      setVisible((prev) => {
+        const next = nextShortcutBadgesVisible("keydown", event, isMac);
+        return prev === next ? prev : next;
+      });
+    };
+    const onKeyUp = (event: WebKeyEventLike) => {
+      setVisible((prev) => {
+        const next = nextShortcutBadgesVisible("keyup", event, isMac);
+        return prev === next ? prev : next;
+      });
+    };
+    const onBlur = () => setVisible(false);
+    const onVisibilityChange = () => {
+      if (document?.hidden) setVisible(false);
+    };
+
+    window.addEventListener("keydown", onKeyDown, { capture: true });
+    window.addEventListener("keyup", onKeyUp, { capture: true });
+    window.addEventListener("blur", onBlur);
+    document?.addEventListener?.("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, { capture: true });
+      window.removeEventListener("keyup", onKeyUp, { capture: true });
+      window.removeEventListener("blur", onBlur);
+      document?.removeEventListener?.("visibilitychange", onVisibilityChange);
+      setVisible(false);
+    };
+  }, [enabled]);
+
+  return enabled && visible;
 }

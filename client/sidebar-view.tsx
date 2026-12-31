@@ -91,7 +91,12 @@ import { WorkspaceMenuModal } from "./workspace-menu-modal";
 import { optimisticMetadata } from "../shared/optimistic-metadata";
 import { overlayWorkspaceSnapshot, useOptimisticMetadataVersion, useOverlaidWorkspace } from "./optimistic-workspace";
 import { WorkspaceRow, type WorkspaceRowCallbacks } from "./workspace-row";
-import { getWebHoverEnvironment, webHoverProps, type MenuAnchorPoint } from "./web";
+import {
+  getWebHoverEnvironment,
+  useShortcutBadgesVisible,
+  webHoverProps,
+  type MenuAnchorPoint,
+} from "./web";
 
 declare function setTimeout(handler: () => void, timeoutMs: number): unknown;
 declare function clearTimeout(handle: unknown): void;
@@ -639,13 +644,25 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
     () =>
       buildVisibleShortcutTargets({
         buckets,
+        visiblePrimaryBatch,
         visibleSettled,
         triageShelves,
         collapsedShelves: layoutValues.collapsedShelves,
         activeKey,
       }),
-    [buckets, visibleSettled, triageShelves, layoutValues.collapsedShelves, activeKey],
+    [buckets, visiblePrimaryBatch, visibleSettled, triageShelves, layoutValues.collapsedShelves, activeKey],
   );
+
+  const showShortcutBadges = useShortcutBadgesVisible(!view.layout.compact && !hasOpenModal);
+  const shortcutNumberByKey = useMemo(() => {
+    if (!showShortcutBadges) return null;
+    const map = new Map<string, number>();
+    const limit = Math.min(9, visibleShortcutTargets.length);
+    for (let index = 0; index < limit; index += 1) {
+      map.set(visibleShortcutTargets[index]!.key, index + 1);
+    }
+    return map;
+  }, [showShortcutBadges, visibleShortcutTargets]);
 
   const primaryShelfTargets = useMemo(
     () =>
@@ -880,6 +897,7 @@ export function InboxSidebarView(view: PluginSidebarViewProps) {
       triageShelves={triageShelves}
       stickyReview={stickyReview}
       babysitByDefault={hostValues.babysitByDefault}
+      shortcutNumber={shortcutNumberByKey?.get(ref.key) ?? null}
       callbacks={callbacks}
     />
   );

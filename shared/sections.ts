@@ -85,8 +85,7 @@ export function isSettledWorkspaceResumed(input: {
   if (
     input.indicator === "running" ||
     input.indicator === "waiting" ||
-    input.indicator === "needs_input" ||
-    input.indicator === "failed"
+    input.indicator === "needs_input"
   ) {
     return true;
   }
@@ -104,8 +103,7 @@ export function isActionWorkspaceResumed(input: {
   if (
     input.indicator === "running" ||
     input.indicator === "waiting" ||
-    input.indicator === "needs_input" ||
-    input.indicator === "failed"
+    input.indicator === "needs_input"
   ) {
     return true;
   }
