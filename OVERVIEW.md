@@ -18,7 +18,7 @@ Select **Better Sidebar** under **Settings > Sidebar > Sidebar view**, toggle **
 
 ## Setup
 
-- Requires Paseo daemon 0.19.2 or newer and Paseo app 0.21.0 or newer.
+- Requires Paseo daemon 0.23.0 or newer and Paseo app 0.21.0 or newer.
 - Works on desktop, web, iOS, and Android across one or more connected Paseo hosts.
 - Uses existing `gh` CLI authentication (`gh auth token`) on the daemon host by default, including GitHub Enterprise hosts. Optionally configure a GitHub personal access token in **Settings > Plugins > Better Sidebar**.
 - Does not download or install any external software.

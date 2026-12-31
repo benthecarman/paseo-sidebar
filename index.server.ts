@@ -27,9 +27,13 @@ export default function contribute(server: PluginServerContext) {
     })
     .catch((error) => logError("Failed to read host settings", error));
 
-  const ensureMonitor = (paseo: Parameters<typeof createMonitor>[0]) => {
+  // The monitor outlives any one call, so it uses the plugin's own client. An
+  // RPC handler's `context.paseo` stops working once that handler returns.
+  const ensureMonitor = () => {
     if (!monitor) {
-      monitor = createMonitor(paseo, authStore, server.notifications);
+      monitor = new WorkspaceMonitor(server.paseo, authStore, {
+        notifications: server.notifications,
+      });
       monitor.updateSettings(currentSettings);
     }
     if (!started) {
@@ -54,20 +58,20 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(ensureMonitorRpc, async (_input, { paseo }) => {
-    ensureMonitor(paseo);
+  server.handle(ensureMonitorRpc, async (_input) => {
+    ensureMonitor();
     return { started: true };
   });
 
-  server.handle(checkGitHubAuthRpc, async ({ host }, { paseo }) => {
+  server.handle(checkGitHubAuthRpc, async ({ host }) => {
     await settingsReady;
-    ensureMonitor(paseo);
+    ensureMonitor();
     return authStore.checkAuth(host, currentSettings);
   });
 
-  server.handle(getBabysitSettingsRpc, async (_input, { paseo }) => {
+  server.handle(getBabysitSettingsRpc, async (_input) => {
     await settingsReady;
-    ensureMonitor(paseo);
+    ensureMonitor();
     return { babysitByDefault: currentSettings.babysitByDefault };
   });
 
@@ -77,8 +81,8 @@ export default function contribute(server: PluginServerContext) {
     getSettings: () => currentSettings,
   });
 
-  server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-    ensureMonitor(paseo);
+  server.addHook("agent.open.before", async ({ request }) => {
+    ensureMonitor();
     if (request.background || request.purpose === "history") return;
     if (request.capabilities && !request.capabilities.tools) return;
     const disabled = new Set(request.capabilities?.disabledTools ?? []);
@@ -95,16 +99,16 @@ export default function contribute(server: PluginServerContext) {
 
   // Bootstrap the workspace monitor from lifecycle notifications too, so even
   // before Settings is opened, the daemon watches workspaces immediately on any event.
-  server.addHook("workspace.create.after", async (_payload, { paseo }) => {
-    ensureMonitor(paseo);
+  server.addHook("workspace.create.after", async (_payload) => {
+    ensureMonitor();
   });
 
-  server.addHook("workspace.archive.after", async ({ workspace }, { paseo }) => {
-    ensureMonitor(paseo).onWorkspaceArchived(workspace.id);
+  server.addHook("workspace.archive.after", async ({ workspace }) => {
+    ensureMonitor().onWorkspaceArchived(workspace.id);
   });
 
-  server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
-    const activeMonitor = ensureMonitor(paseo);
+  server.addHook("agent.turn.before", async ({ agent }) => {
+    const activeMonitor = ensureMonitor();
     if (!agent.background && agent.workspaceId) {
       activeMonitor.onAgentTurnStarted(agent.workspaceId, {
         id: agent.id,
@@ -113,8 +117,8 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
-    const activeMonitor = ensureMonitor(paseo);
+  server.addHook("agent.turn.after", async ({ agent, outcome }) => {
+    const activeMonitor = ensureMonitor();
     activeMonitor.onAgentTurnEnded(agent, outcome);
   });
 
@@ -153,12 +157,4 @@ export default function contribute(server: PluginServerContext) {
       monitor = null;
     }
   };
-}
-
-function createMonitor(
-  paseo: ConstructorParameters<typeof WorkspaceMonitor>[0],
-  authStore: GitHubAuthStore,
-  notifications?: PluginServerContext["notifications"],
-): WorkspaceMonitor {
-  return new WorkspaceMonitor(paseo, authStore, { notifications });
 }

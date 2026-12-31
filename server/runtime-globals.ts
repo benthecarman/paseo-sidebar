@@ -61,7 +61,9 @@ export const cancelTimer = (handle: TimerHandle | null | undefined): void => {
   if (handle != null) clearTimeout(handle);
 };
 
+export const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
 export const logError = (prefix: string, error: unknown): void => {
-  const message = error instanceof Error ? error.message : String(error);
-  console.error(`[paseo-sidebar] ${prefix}: ${message}`);
+  console.error(`[paseo-sidebar] ${prefix}: ${errorMessage(error)}`);
 };

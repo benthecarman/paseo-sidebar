@@ -10,6 +10,8 @@ import type { BranchPrResolver } from "./branch-pr-resolver";
 import type { GitHubAuthStore } from "./github-auth";
 
 export type PaseoApi = PluginHandlerContext["paseo"];
+
+export type WriteResult = { readonly ok: true } | { readonly ok: false; readonly error: string };
 export type PaseoWorkspace = Awaited<ReturnType<PaseoApi["workspaces"]["list"]>>["entries"][number];
 export type PaseoProject = Awaited<ReturnType<PaseoApi["projects"]["list"]>>["projects"][number];
 export type PaseoActiveAgentEntries = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"];

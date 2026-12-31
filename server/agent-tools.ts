@@ -29,12 +29,13 @@ import {
 import { isActionWorkspaceResumed, resolveWorkspaceSection } from "../shared/sections";
 import type { SidebarHostValues } from "../shared/settings";
 import { resolveSnoozePresets, type SnoozePresetId } from "../shared/snooze";
-import type { PaseoApi, PaseoWorkspace } from "./monitor-types";
+import type { PaseoWorkspace } from "./monitor-types";
 import {
   buildPlaceholderManualPrSummary,
   doesPrSummaryMatchTarget,
   normalizeRuntimePrSummary,
 } from "./pr-sync";
+import { errorMessage } from "./runtime-globals";
 import type { WorkspaceMonitor } from "./workspace-monitor";
 
 const MAX_SNOOZE_MINUTES = 365 * 24 * 60;
@@ -61,7 +62,7 @@ export const SIDEBAR_AGENT_TOOL_NAMES = [
 ] as const;
 
 export interface SidebarAgentToolsDeps {
-  ensureMonitor(paseo: PaseoApi): WorkspaceMonitor;
+  ensureMonitor(): WorkspaceMonitor;
   waitForSettingsReady(): Promise<void>;
   getSettings(): SidebarHostValues;
   now?: () => Date;
@@ -127,6 +128,8 @@ const err = (text: string): AgentToolResult => ({
   text,
   structuredContent: { status: "error", message: text },
 });
+
+const writeErr = (text: string, result: { readonly error: string }) => err(`${text}: ${result.error}`);
 
 const ok = (text: string, structured: Record<string, unknown>): AgentToolResult => ({
   text,
@@ -198,7 +201,7 @@ async function resolveWorkspace(
   requestedId?: string,
 ): Promise<ResolvedTarget | AgentToolResult> {
   await deps.waitForSettingsReady();
-  const monitor = deps.ensureMonitor(context.paseo);
+  const monitor = deps.ensureMonitor();
   const workspaceId = requestedId?.trim() || context.agent.workspaceId;
   if (!workspaceId) {
     return err("No workspace is associated with this agent. Pass workspaceId to target a specific workspace.");
@@ -360,7 +363,8 @@ export function createSidebarAgentTools(deps: SidebarAgentToolsDeps): AgentToolD
               : {}),
           };
           monitor.cancelPendingPostTurnAction(workspace.id);
-          if (!(await monitor.writeMetadata(workspace.id, patch))) return err(`Failed to snooze "${label}".`);
+          const wrote = await monitor.writeMetadata(workspace.id, patch);
+          if (!wrote.ok) return writeErr(`Failed to snooze "${label}"`, wrote);
           return ok(`Snoozed "${label}" until ${timer}${input.babysit === false ? " (PR babysit: off)" : ""}.`, {
             workspaceId: workspace.id,
             mode: "time",
@@ -420,7 +424,8 @@ export function createSidebarAgentTools(deps: SidebarAgentToolsDeps): AgentToolD
           ...(input.babysit === false ? { [BABYSIT_META_KEY]: null } : {}),
         };
         monitor.cancelPendingPostTurnAction(workspace.id);
-        if (!(await monitor.writeMetadata(workspace.id, patch))) return err(`Failed to snooze "${label}" on GitHub.`);
+        const wrote = await monitor.writeMetadata(workspace.id, patch);
+        if (!wrote.ok) return writeErr(`Failed to snooze "${label}" on GitHub`, wrote);
         const details = [
           `watching ${fmtTargets(targets)}`,
           `triggers: ${formatTriggersSummary(triggers)}`,
@@ -468,7 +473,8 @@ export function createSidebarAgentTools(deps: SidebarAgentToolsDeps): AgentToolD
             deferredUntilTurnComplete: false,
           });
         }
-        if (!(await monitor.applyManualSettle(workspace))) return err(`Failed to settle "${label}".`);
+        const wrote = await monitor.applyManualSettle(workspace);
+        if (!wrote.ok) return writeErr(`Failed to settle "${label}"`, wrote);
         return ok(`Settled "${label}".`, { workspaceId: workspace.id, status: "settled", deferredUntilTurnComplete: false });
       });
     },
@@ -490,7 +496,7 @@ export function createSidebarAgentTools(deps: SidebarAgentToolsDeps): AgentToolD
             await context.paseo.workspaces.ref(workspace.id).setPinned(pinned);
             return null;
           } catch (error) {
-            return err(`Failed to ${pinned ? "pin" : "unpin"} "${label}": ${error instanceof Error ? error.message : String(error)}`);
+            return err(`Failed to ${pinned ? "pin" : "unpin"} "${label}": ${errorMessage(error)}`);
           }
         };
 
@@ -508,9 +514,10 @@ export function createSidebarAgentTools(deps: SidebarAgentToolsDeps): AgentToolD
           if (BUSY_STATUSES.has(workspace.status)) {
             return err(`Workspace "${label}" is currently ${workspace.status} and cannot move to Action until it finishes.`);
           }
-          return (await monitor.applyMoveToAction(workspace))
+          const moved = await monitor.applyMoveToAction(workspace);
+          return moved.ok
             ? ok(`Moved "${label}" to Action.`, { workspaceId: workspace.id, action: input.action, status: "moved", deferredUntilTurnComplete: false })
-            : err(`Failed to move "${label}" to Action.`);
+            : writeErr(`Failed to move "${label}" to Action`, moved);
         }
 
         if (input.action === "pin" || input.action === "unpin") {
@@ -522,7 +529,7 @@ export function createSidebarAgentTools(deps: SidebarAgentToolsDeps): AgentToolD
               const wrote = await monitor.writeMetadata(workspace.id, {
                 [STATE_META_KEY]: { ...state, settled: false, settledAt: null, settledReason: null, hidden: false, hiddenAt: null, unsettledAt: nowIso },
               });
-              if (!wrote) return err(`Pinned "${label}", but failed to update sidebar state.`);
+              if (!wrote.ok) return writeErr(`Pinned "${label}", but failed to update sidebar state`, wrote);
             }
           }
           return ok(`${input.action === "pin" ? "Pinned" : "Unpinned"} "${label}".`, {
@@ -575,9 +582,10 @@ export function createSidebarAgentTools(deps: SidebarAgentToolsDeps): AgentToolD
           },
         };
         const { patch, msg } = patches[input.action];
-        return (await monitor.writeMetadata(workspace.id, patch))
+        const wrote = await monitor.writeMetadata(workspace.id, patch);
+        return wrote.ok
           ? ok(msg, { workspaceId: workspace.id, action: input.action, status: "moved" })
-          : err(`Failed to apply "${input.action}" to "${label}".`);
+          : writeErr(`Failed to apply "${input.action}" to "${label}"`, wrote);
       });
     },
   });
@@ -674,7 +682,8 @@ export function createSidebarAgentTools(deps: SidebarAgentToolsDeps): AgentToolD
           changes.push("triggered immediate GitHub poll");
         }
 
-        if (!(await monitor.writeMetadata(workspace.id, patch))) return err(`Failed to update options for "${label}".`);
+        const wrote = await monitor.writeMetadata(workspace.id, patch);
+        if (!wrote.ok) return writeErr(`Failed to update options for "${label}"`, wrote);
         return ok(`Updated sidebar options for "${label}": ${changes.join("; ")}.`, { workspaceId: workspace.id, changes });
       });
     },

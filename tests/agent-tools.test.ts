@@ -20,6 +20,7 @@ import {
   type WorkspaceSidebarState,
   type WorkspaceSnooze,
 } from "../shared/metadata";
+import { ensureMonitorRpc } from "../shared/rpc";
 import { DEFAULT_HOST_SETTINGS, type SidebarHostValues } from "../shared/settings";
 import { createSidebarAgentTools, SIDEBAR_AGENT_TOOL_NAMES } from "../server/agent-tools";
 import { GitHubAuthStore } from "../server/github-auth";
@@ -74,6 +75,7 @@ function createHarness(options?: {
   workspaces?: PaseoWorkspace[];
   settings?: Partial<SidebarHostValues>;
   failSetPinned?: boolean;
+  failSetMetadata?: boolean;
 }) {
   const workspacesById = new Map<string, PaseoWorkspace>(
     (options?.workspaces ?? [makeWorkspace()]).map((ws) => [ws.id, { ...ws, metadata: { ...(ws.metadata ?? {}) } }]),
@@ -102,6 +104,7 @@ function createHarness(options?: {
           return ws ? { ...ws, metadata: { ...(ws.metadata ?? {}) } } : null;
         },
         setMetadata: async (patch: Record<string, unknown>) => {
+          if (options?.failSetMetadata) throw new Error("metadata RPC failed");
           setMetadataCalls.push({ workspaceId: id, patch });
           const cur = workspacesById.get(id);
           if (!cur) return;
@@ -168,9 +171,72 @@ describe("Sidebar agent tools", () => {
     }
   });
 
+  it("runs the monitor on server.paseo, not the RPC handler's caller-scoped client", async () => {
+    const handlers = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
+    const hooks = new Map<string, (...args: unknown[]) => Promise<unknown>>();
+    const service = createHarness();
+    const caller = createHarness();
+    const serviceList = vi.spyOn(service.paseo.workspaces, "list");
+    const callerList = vi.spyOn(caller.paseo.workspaces, "list");
+    const cleanup = await contributeServer({
+      paseo: service.paseo,
+      registerSettings: () => ({ read: async () => ({ status: "ready", values: DEFAULT_HOST_SETTINGS }), subscribe: () => () => {} }),
+      handle: (contract: { name: string }, handler: (input: unknown, context: unknown) => Promise<unknown>) => {
+        handlers.set(contract.name, handler);
+      },
+      addHook: (name: string, handler: (...args: unknown[]) => Promise<unknown>) => {
+        hooks.set(name, handler);
+        return () => {};
+      },
+      notifications: { send: vi.fn() },
+    } as unknown as PluginServerContext);
+
+    await handlers.get(ensureMonitorRpc.name)!({}, { paseo: caller.paseo });
+    await vi.waitFor(() => expect(serviceList).toHaveBeenCalledOnce());
+    expect(callerList).not.toHaveBeenCalled();
+
+    const opened = (await hooks.get("agent.open.before")!(
+      { request: { tools: [] } },
+      { paseo: service.paseo },
+    )) as PluginSessionOpenRequest;
+    const configure = opened.tools.find((t) => t.name === "sidebar_configure")!;
+    const result = await configure.execute(configure.input.parse({ autoSettle: false }), {
+      agent: makeAgent(),
+      paseo: service.paseo,
+      notifications: { send: vi.fn() },
+      signal: new AbortController().signal,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(service.setMetadataCalls).toHaveLength(1);
+    expect(caller.setMetadataCalls).toHaveLength(0);
+    await cleanup();
+  });
+
+  it("reports the underlying error when a write fails", async () => {
+    const { callTool } = createHarness({
+      workspaces: [makeWorkspace(), makeWorkspace({ id: "ws-2", status: "done" })],
+      failSetMetadata: true,
+    });
+    const calls: Array<[string, unknown]> = [
+      ["sidebar_snooze", { durationMinutes: 5 }],
+      ["sidebar_snooze", { githubUrls: ["https://github.com/o/r/pull/1"] }],
+      ["sidebar_configure", { autoSettle: false }],
+      ["sidebar_shelf", { action: "hide" }],
+      ["sidebar_shelf", { action: "move_to_action", workspaceId: "ws-2" }],
+      ["sidebar_settle", { workspaceId: "ws-2" }],
+    ];
+    for (const [name, input] of calls) {
+      const result = await callTool(name, input);
+      expect(result.isError).toBe(true);
+      expect(result.text).toMatch(/^Failed to .*: metadata RPC failed$/);
+    }
+  });
+
   it("attaches tools via agent.open.before, gating background/history/disabledTools and deduping", async () => {
     const hooks = new Map<string, (...args: unknown[]) => Promise<unknown>>();
+    const { paseo, tools } = createHarness();
     const server = {
+      paseo,
       registerSettings: () => ({ read: async () => ({ status: "ready", values: DEFAULT_HOST_SETTINGS }), subscribe: () => () => {} }),
       handle: vi.fn(),
       addHook: (name: string, handler: (...args: unknown[]) => Promise<unknown>) => {
@@ -182,7 +248,6 @@ describe("Sidebar agent tools", () => {
 
     const cleanup = contributeServer(server);
     const openHook = hooks.get("agent.open.before")!;
-    const { paseo, tools } = createHarness();
     const baseReq: PluginSessionOpenRequest = {
       agentId: "agent-1",
       workspaceId: "ws-1",

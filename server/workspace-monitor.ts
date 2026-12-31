@@ -47,6 +47,7 @@ import {
   type PaseoApi,
   type PaseoProject,
   type PaseoWorkspace,
+  type WriteResult,
 } from "./monitor-types";
 import {
   buildPlaceholderManualPrSummary,
@@ -54,7 +55,7 @@ import {
   normalizeRuntimePrSummary,
 } from "./pr-sync";
 import { resolveBabysitPrTargets } from "./pr-babysitter";
-import { logError } from "./runtime-globals";
+import { errorMessage, logError } from "./runtime-globals";
 import { generateWorkspaceTitle } from "./title-generator";
 
 const MAX_NOTIFICATION_TITLE_CHARS = 160;
@@ -159,7 +160,7 @@ export class WorkspaceMonitor {
       wakeWorkspace: (workspaceId, state, woke, extraPatch) =>
         this.wakeWorkspace(workspaceId, state, woke, extraPatch),
       settleWorkspace: (workspaceId, state, reason, isPinned, extraPatch) =>
-        this.settleWorkspace(workspaceId, state, reason, isPinned, extraPatch),
+        this.settleWorkspace(workspaceId, state, reason, isPinned, extraPatch).then((r) => r.ok),
       evaluateAutoSettleForWorkspace: (workspace, getActiveAgents, overridePr) =>
         this.autoSettleRunner.evaluateForWorkspace(workspace, getActiveAgents, overridePr),
       fetchActiveAgentsForAutoSettle: () => this.autoSettleRunner.fetchActiveAgents(),
@@ -235,10 +236,6 @@ export class WorkspaceMonitor {
     if (!this.workspaces.has(workspace.id)) this.workspaces.set(workspace.id, workspace);
   }
 
-  writeMetadata(workspaceId: string, patch: Record<string, unknown>): Promise<boolean> {
-    return this.safeSetMetadata(workspaceId, patch);
-  }
-
   getPendingPostTurnAction(workspaceId: string): PendingPostTurnActionInfo | null {
     const e = this.pendingPostTurnActions.get(workspaceId);
     return e ? { workspaceId: e.workspaceId, agentId: e.agentId, action: e.action, requestedAt: e.requestedAt } : null;
@@ -295,7 +292,7 @@ export class WorkspaceMonitor {
     this.pendingPostTurnActions.delete(workspaceId);
   }
 
-  applyManualSettle(workspace: PaseoWorkspace): Promise<boolean> {
+  applyManualSettle(workspace: PaseoWorkspace): Promise<WriteResult> {
     this.pendingPostTurnActions.delete(workspace.id);
     return this.settleWorkspace(
       workspace.id,
@@ -305,20 +302,20 @@ export class WorkspaceMonitor {
     );
   }
 
-  async applyMoveToAction(workspace: PaseoWorkspace): Promise<boolean> {
+  async applyMoveToAction(workspace: PaseoWorkspace): Promise<WriteResult> {
     this.pendingPostTurnActions.delete(workspace.id);
     if (workspace.pinnedAt != null) {
       try {
         await this.paseo.workspaces.ref(workspace.id).setPinned(false);
       } catch (error) {
         logError(`Failed to unpin workspace ${workspace.id} when moving to Action`, error);
-        return false;
+        return { ok: false, error: errorMessage(error) };
       }
     }
     this.githubPoller.clearSnoozeTracking(workspace.id);
     const state = readSidebarState(workspace.metadata);
     const preservedTargets = this.resolvePreservedMultiTargets(workspace, state);
-    const ok = await this.safeSetMetadata(workspace.id, {
+    const result = await this.writeMetadata(workspace.id, {
       [SNOOZE_META_KEY]: null,
       [STATE_META_KEY]: {
         ...state,
@@ -336,8 +333,8 @@ export class WorkspaceMonitor {
         woke: null,
       } satisfies WorkspaceSidebarState,
     });
-    if (ok) this.githubPoller.schedulePoll();
-    return ok;
+    if (result.ok) this.githubPoller.schedulePoll();
+    return result;
   }
 
   async start(): Promise<void> {
@@ -1147,11 +1144,11 @@ export class WorkspaceMonitor {
     }
     if (workspace.status === "running" || workspace.status === "waiting") return;
     this.pendingPostTurnActions.delete(workspaceId);
-    const ok = entry.action === "settle"
+    const result = entry.action === "settle"
       ? await this.applyManualSettle(workspace)
       : await this.applyMoveToAction(workspace);
-    if (!ok) {
-      logError(`Failed to apply deferred post-turn ${entry.action} for workspace ${workspaceId}`, "write failed");
+    if (!result.ok) {
+      logError(`Failed to apply deferred post-turn ${entry.action} for workspace ${workspaceId}`, result.error);
     }
   }
 
@@ -1161,16 +1158,16 @@ export class WorkspaceMonitor {
     reason: SettledReason,
     isPinned: boolean,
     extraPatch?: Record<string, unknown>,
-  ): Promise<boolean> {
+  ): Promise<WriteResult> {
     if (reason !== "manual" && (isPinned || Boolean(this.workspaces.get(workspaceId)?.pinnedAt))) {
-      return false;
+      return { ok: false, error: "Workspace is pinned." };
     }
     if (isPinned) {
       try {
         await this.paseo.workspaces.ref(workspaceId).setPinned(false);
       } catch (error) {
         logError(`Failed to unpin workspace ${workspaceId} on settle`, error);
-        if (reason === "manual") return false;
+        if (reason === "manual") return { ok: false, error: errorMessage(error) };
       }
     }
     this.githubPoller.clearSnoozeTracking(workspaceId);
@@ -1192,21 +1189,21 @@ export class WorkspaceMonitor {
       woke: null,
     };
     this.locallySettledIds.add(workspaceId);
-    const ok = await this.safeSetMetadata(workspaceId, {
+    const result = await this.writeMetadata(workspaceId, {
       ...(extraPatch ?? {}),
       [SNOOZE_META_KEY]: null,
       [BABYSIT_META_KEY]: null,
       [STATE_META_KEY]: nextState,
     });
-    if (!ok) {
+    if (!result.ok) {
       this.locallySettledIds.delete(workspaceId);
-      return false;
+      return result;
     }
     this.githubPoller.schedulePoll();
     if (hasAnyAutoArchiveRule(this.settings)) {
       void this.autoArchiveRunner.triggerSweep();
     }
-    return true;
+    return result;
   }
 
   private async handleRegenerateTitle(workspaceId: string, requestedAt: string): Promise<void> {
@@ -1284,7 +1281,12 @@ export class WorkspaceMonitor {
     workspaceId: string,
     patch: Record<string, unknown>,
   ): Promise<boolean> {
-    if (this.disposed) return false;
+    return (await this.writeMetadata(workspaceId, patch)).ok;
+  }
+
+  /** Never rejects: failures are logged and returned so callers can report the cause. */
+  async writeMetadata(workspaceId: string, patch: Record<string, unknown>): Promise<WriteResult> {
+    if (this.disposed) return { ok: false, error: "The sidebar plugin is stopping." };
     patch = compactMetadataPatch(patch);
     const hasCachedWorkspace = this.workspaces.has(workspaceId);
     const stored = this.workspaces.get(workspaceId)?.metadata;
@@ -1302,7 +1304,7 @@ export class WorkspaceMonitor {
       changed[key] = value;
       changedJson.set(key, json);
     }
-    if (changedJson.size === 0) return true;
+    if (changedJson.size === 0) return { ok: true };
 
     if (!pending) {
       pending = new Map();
@@ -1332,11 +1334,11 @@ export class WorkspaceMonitor {
           changed as Parameters<ReturnType<PaseoApi["workspaces"]["ref"]>["setMetadata"]>[0],
         );
       settle(true);
-      return true;
+      return { ok: true };
     } catch (error) {
       settle(false);
       logError(`Failed to write metadata for workspace ${workspaceId}`, error);
-      return false;
+      return { ok: false, error: errorMessage(error) };
     }
   }
 }
