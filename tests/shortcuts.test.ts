@@ -459,7 +459,19 @@ describe("index.client contribute registrations", () => {
 
     expect(keybindings).toEqual([
       { action: SIDEBAR_ACTION_IDS.previousWorkspace, combo: "Mod+Shift+[", when: { scope: SIDEBAR_SCOPE_NAME } },
+      {
+        id: "sidebar.previous.bracket",
+        action: SIDEBAR_ACTION_IDS.previousWorkspace,
+        combo: "Mod+[",
+        when: { scope: SIDEBAR_SCOPE_NAME },
+      },
       { action: SIDEBAR_ACTION_IDS.nextWorkspace, combo: "Mod+Shift+]", when: { scope: SIDEBAR_SCOPE_NAME } },
+      {
+        id: "sidebar.next.bracket",
+        action: SIDEBAR_ACTION_IDS.nextWorkspace,
+        combo: "Mod+]",
+        when: { scope: SIDEBAR_SCOPE_NAME },
+      },
       ...SIDEBAR_JUMP_ACTION_IDS.map((action, idx) => ({
         action,
         combo: `Mod+${idx + 1}`,

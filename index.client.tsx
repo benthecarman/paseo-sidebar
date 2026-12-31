@@ -92,6 +92,14 @@ export default function contribute(client: PluginClientContext) {
       when: { scope: SIDEBAR_SCOPE_NAME },
     }),
   );
+  track(
+    client.addKeybinding({
+      id: "sidebar.previous.bracket",
+      action: SIDEBAR_ACTION_IDS.previousWorkspace,
+      combo: "Mod+[",
+      when: { scope: SIDEBAR_SCOPE_NAME },
+    }),
+  );
 
   track(
     client.addAction({
@@ -105,6 +113,14 @@ export default function contribute(client: PluginClientContext) {
     client.addKeybinding({
       action: SIDEBAR_ACTION_IDS.nextWorkspace,
       combo: "Mod+Shift+]",
+      when: { scope: SIDEBAR_SCOPE_NAME },
+    }),
+  );
+  track(
+    client.addKeybinding({
+      id: "sidebar.next.bracket",
+      action: SIDEBAR_ACTION_IDS.nextWorkspace,
+      combo: "Mod+]",
       when: { scope: SIDEBAR_SCOPE_NAME },
     }),
   );
