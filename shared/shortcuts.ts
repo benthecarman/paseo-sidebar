@@ -180,8 +180,8 @@ export function resolveAdjacentWorkspace(
   if (currentIndex === -1) {
     return direction === 1 ? targets[0]! : targets[targets.length - 1]!;
   }
-  const nextIndex = currentIndex + direction;
-  if (nextIndex < 0 || nextIndex >= targets.length) return null;
+  if (targets.length === 1) return null;
+  const nextIndex = (currentIndex + direction + targets.length) % targets.length;
   return targets[nextIndex] ?? null;
 }
 

@@ -133,13 +133,13 @@ describe("sidebar shortcut navigation helpers", () => {
     expect(targets.map((r) => r.id)).toEqual(["p1", "act1", "rev1", "run1"]);
   });
 
-  it("steps adjacent workspaces in sidebar order without wrapping at the ends", () => {
+  it("steps adjacent workspaces in sidebar order and wraps around at the ends", () => {
     const list = [p1, a1, a2];
     expect(resolveAdjacentWorkspace(list, p1.key, 1)?.id).toBe("a1");
     expect(resolveAdjacentWorkspace(list, a1.key, 1)?.id).toBe("a2");
-    expect(resolveAdjacentWorkspace(list, a2.key, 1)).toBeNull();
+    expect(resolveAdjacentWorkspace(list, a2.key, 1)?.id).toBe("p1");
     expect(resolveAdjacentWorkspace(list, a2.key, -1)?.id).toBe("a1");
-    expect(resolveAdjacentWorkspace(list, p1.key, -1)).toBeNull();
+    expect(resolveAdjacentWorkspace(list, p1.key, -1)?.id).toBe("a2");
     expect(resolveAdjacentWorkspace(list, null, 1)?.id).toBe("p1");
     expect(resolveAdjacentWorkspace(list, null, -1)?.id).toBe("a2");
     expect(resolveAdjacentWorkspace([p1], p1.key, 1)).toBeNull();
